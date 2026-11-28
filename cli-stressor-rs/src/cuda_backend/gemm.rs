@@ -726,6 +726,258 @@ impl CudaBackend {
         }
         Ok(())
     }
+
+    /// Classic `cublasGemmEx` algorithm index → enum. Values verified against
+    /// the cudarc bindings: ALGO0..23 = 0..23, DEFAULT_TENSOR_OP = 99,
+    /// ALGO0..15_TENSOR_OP = 100..115. These indices only select kernels on
+    /// sm_75 and older — sm_80+ ignores them (CUDA docs).
+    fn classic_algo_from_index(idx: i32) -> Option<cublas_sys::cublasGemmAlgo_t> {
+        if (0..=23).contains(&idx) || (99..=115).contains(&idx) {
+            // SAFETY: the bindgen enum is repr(u32) and idx is within the
+            // verified discriminant set above.
+            Some(unsafe { std::mem::transmute::<i32, cublas_sys::cublasGemmAlgo_t>(idx) })
+        } else {
+            None
+        }
+    }
+
+    /// AB/C data type for the f32-scale classic gemm_ex launchers.
+    fn classic_f32_dtype(kind: PrecisionKind) -> cublas_sys::cudaDataType {
+        match kind {
+            PrecisionKind::FP16 => cublas_sys::cudaDataType::CUDA_R_16F,
+            PrecisionKind::BF16 => cublas_sys::cudaDataType::CUDA_R_16BF,
+            // FP32 and TF32 (TF32 rides the classic math mode, compute 32F).
+            _ => cublas_sys::cudaDataType::CUDA_R_32F,
+        }
+    }
+
+    /// One classic gemm_ex launch with an explicit algorithm: typed launch
+    /// path for the pinned-classic runs and the algo-zoo listing. Matches
+    /// cudarc's typed-f16 semantics (COMPUTE_32F, f32 alpha/beta).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_classic_gemm_ex<T: DeviceRepr + ValidAsZeroBits>(
+        blas: &cudarc::cublas::CudaBlas,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        op_a: cublas_sys::cublasOperation_t,
+        op_b: cublas_sys::cublasOperation_t,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: &cudarc::driver::CudaSlice<T>,
+        lda: i32,
+        b: &cudarc::driver::CudaSlice<T>,
+        ldb: i32,
+        beta: f32,
+        c: &mut cudarc::driver::CudaSlice<T>,
+        ldc: i32,
+        dtype: cublas_sys::cudaDataType,
+        compute: cublas_sys::cublasComputeType_t,
+        algo: cublas_sys::cublasGemmAlgo_t,
+    ) -> Result<(), BackendError> {
+        let (a_ptr, _a_sync) = a.device_ptr(stream);
+        let (b_ptr, _b_sync) = b.device_ptr(stream);
+        let (c_ptr, _c_sync) = c.device_ptr_mut(stream);
+        unsafe {
+            cublas_res::gemm_ex(
+                *blas.handle(),
+                op_a,
+                op_b,
+                m,
+                n,
+                k,
+                &alpha as *const f32 as *const _,
+                a_ptr as *const _,
+                dtype,
+                lda,
+                b_ptr as *const _,
+                dtype,
+                ldb,
+                &beta as *const f32 as *const _,
+                c_ptr as *mut _,
+                dtype,
+                ldc,
+                compute,
+                algo,
+            )
+            .map_err(|err| BackendError::Other(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// `--gemm-classic-algo-list`: time the classic algorithm zoo for a
+    /// freshly met shape (lane 0, 1 warmup + 3 timed iters each). Algorithm
+    /// indices unsupported by this driver/arch fail their warmup launch and
+    /// are skipped. Returns (index, TFLOPS) rows for the caller's summary.
+    #[allow(clippy::too_many_arguments)]
+    fn list_classic_algos<T: DeviceRepr + ValidAsZeroBits>(
+        blas: &cudarc::cublas::CudaBlas,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        size: usize,
+        op_a: cublas_sys::cublasOperation_t,
+        op_b: cublas_sys::cublasOperation_t,
+        a: &cudarc::driver::CudaSlice<T>,
+        b: &cudarc::driver::CudaSlice<T>,
+        c: &mut cudarc::driver::CudaSlice<T>,
+        dtype: cublas_sys::cudaDataType,
+    ) -> Result<Vec<(i32, f64)>, BackendError> {
+        const LIST_ITERS: u32 = 3;
+        println!(
+            "[GEMM-CLASSIC] algo zoo (timed, lane 0, {LIST_ITERS} iters each; indices the \
+             driver rejects are skipped):"
+        );
+        let compute = cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F;
+        let m = size as i32;
+        let mut rows: Vec<(i32, f64)> = Vec::new();
+        for idx in std::iter::once(99i32).chain(0..=23).chain(100..=115) {
+            let Some(algo) = Self::classic_algo_from_index(idx) else {
+                continue;
+            };
+            let launched = Self::launch_classic_gemm_ex(
+                blas, stream, op_a, op_b, m, m, m, 1.0, a, m, b, m, 0.0, c, m, dtype, compute, algo,
+            );
+            if launched.is_err() {
+                continue;
+            }
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let start = Instant::now();
+            for _ in 0..LIST_ITERS {
+                Self::launch_classic_gemm_ex(
+                    blas, stream, op_a, op_b, m, m, m, 1.0, a, m, b, m, 0.0, c, m, dtype, compute,
+                    algo,
+                )?;
+            }
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let tflops = if elapsed > 0.0 {
+                2.0 * (size as f64).powi(3) * LIST_ITERS as f64 / elapsed / 1e12
+            } else {
+                0.0
+            };
+            println!("[GEMM-CLASSIC]   #{idx}: {tflops:8.2} TFLOPS");
+            rows.push((idx, tflops));
+        }
+        Ok(rows)
+    }
+
+    /// Pinned-classic full op (`--gemm-classic-algo N`): the whole stress
+    /// path routed through gemm_ex with the pinned algorithm (the default
+    /// classic path keeps cudarc's typed gemm verbatim for baseline
+    /// comparability). Same buffer/verify discipline as the Lt runner.
+    #[allow(clippy::too_many_arguments)]
+    fn run_classic_pinned<T: DeviceRepr + ValidAsZeroBits>(
+        &mut self,
+        spec: &PrecisionSpec,
+        size: usize,
+        op_a: cublas_sys::cublasOperation_t,
+        op_b: cublas_sys::cublasOperation_t,
+        warmup_iters: u32,
+        burst_iters: u32,
+        stream_mode: StreamMode,
+        rng: &mut StdRng,
+        verify: VerifyConfig,
+        seed: u64,
+        tc_code: u32,
+        ab_code: u32,
+        dtype: cublas_sys::cudaDataType,
+        algo: cublas_sys::cublasGemmAlgo_t,
+        conv: fn(f32) -> T,
+    ) -> Result<f64, BackendError> {
+        let lane_count = Self::lane_count(stream_mode);
+        let m = size as i32;
+        let compute = cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F;
+        let mut a_devs = Vec::with_capacity(lane_count);
+        let mut b_devs = Vec::with_capacity(lane_count);
+        let mut c_devs = Vec::with_capacity(lane_count);
+        for lane in 0..lane_count {
+            let stream = self.stream_for_lane(lane);
+            let a_host = make_random_host_matrix(size, rng.random::<u64>());
+            let b_host = make_random_host_matrix(size, rng.random::<u64>());
+            let a: Vec<T> = a_host.data.iter().map(|v| conv(*v)).collect();
+            let b: Vec<T> = b_host.data.iter().map(|v| conv(*v)).collect();
+            a_devs.push(
+                stream
+                    .clone_htod(&a)
+                    .map_err(|err| BackendError::Other(err.to_string()))?,
+            );
+            b_devs.push(
+                stream
+                    .clone_htod(&b)
+                    .map_err(|err| BackendError::Other(err.to_string()))?,
+            );
+            c_devs.push(
+                stream
+                    .alloc_zeros::<T>(size * size)
+                    .map_err(|err| BackendError::Other(err.to_string()))?,
+            );
+        }
+        let mut launch_lane = |backend: &Self, lane: usize| -> Result<(), BackendError> {
+            let stream = backend.stream_for_lane(lane);
+            let blas = backend.blas_for_lane(lane);
+            Self::launch_classic_gemm_ex(
+                blas,
+                stream,
+                op_a,
+                op_b,
+                m,
+                m,
+                m,
+                1.0,
+                &a_devs[lane],
+                m,
+                &b_devs[lane],
+                m,
+                0.0,
+                &mut c_devs[lane],
+                m,
+                dtype,
+                compute,
+                algo,
+            )
+        };
+        for _ in 0..warmup_iters {
+            for lane in 0..lane_count {
+                launch_lane(self, lane)?;
+            }
+        }
+        for lane in 0..lane_count {
+            self.stream_for_lane(lane)
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+        }
+        let op_start = Instant::now();
+        for _ in 0..burst_iters {
+            for lane in 0..lane_count {
+                launch_lane(self, lane)?;
+            }
+        }
+        for lane in 0..lane_count {
+            self.stream_for_lane(lane)
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+        }
+        self.run_gemm_verify(
+            spec,
+            &a_devs,
+            &b_devs,
+            &c_devs,
+            size,
+            op_a == cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+            op_b == cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+            tc_code,
+            ab_code,
+            ab_code,
+            None,
+            None,
+            seed,
+            verify,
+        )?;
+        Ok(op_start.elapsed().as_secs_f64())
+    }
 }
 
 impl CudaBackend {
@@ -761,6 +1013,14 @@ impl CudaBackend {
         match spec.kind {
             PrecisionKind::BF16 => {
                 if self.gemm_legacy_cublas {
+                let dtype = Self::classic_f32_dtype(spec.kind);
+                if let Some(idx) = self.classic_algo {
+                    let algo = Self::classic_algo_from_index(idx).expect("parse-validated");
+                    return self.run_classic_pinned::<bf16>(
+                        spec, size, op_a, op_b, warmup_iters, burst_iters, stream_mode, &mut rng,
+                        verify, seed, 3, 3, dtype, algo, bf16::from_f32,
+                    );
+                }
                 let cfg = GemmConfig {
                     transa: op_a,
                     transb: op_b,
@@ -804,6 +1064,33 @@ impl CudaBackend {
                             .alloc_zeros::<bf16>(size * size)
                             .map_err(|err| BackendError::Other(err.to_string()))?,
                     );
+                }
+                if self.classic_algo_list
+                    && !self.classic_reported.contains(&(spec.kind, size))
+                {
+                    self.classic_reported.insert((spec.kind, size));
+                    let t0 = Instant::now();
+                    let rows = Self::list_classic_algos(
+                        self.blas_for_lane(0),
+                        self.stream_for_lane(0),
+                        size,
+                        op_a,
+                        op_b,
+                        &a_devs[0],
+                        &b_devs[0],
+                        &mut c_devs[0],
+                        dtype,
+                    )?;
+                    self.add_diagnostic(t0.elapsed());
+                    if let Some((idx, tf)) = rows.iter().copied().max_by(|x, y| x.1.total_cmp(&y.1))
+                    {
+                        let summary = format!(
+                            "classic algo zoo {} {}x{}: best {tf:.2} TFLOPS (algo #{idx}); {} candidates timed",
+                            spec.name, size, size, rows.len()
+                        );
+                        println!("[GEMM-CLASSIC] {summary}");
+                        self.gemm_algo_reports.push(summary);
+                    }
                 }
                 for _ in 0..warmup_iters {
                     for lane in 0..lane_count {
@@ -886,6 +1173,14 @@ impl CudaBackend {
             }
             PrecisionKind::FP16 => {
                 if self.gemm_legacy_cublas {
+                let dtype = Self::classic_f32_dtype(spec.kind);
+                if let Some(idx) = self.classic_algo {
+                    let algo = Self::classic_algo_from_index(idx).expect("parse-validated");
+                    return self.run_classic_pinned::<f16>(
+                        spec, size, op_a, op_b, warmup_iters, burst_iters, stream_mode, &mut rng,
+                        verify, seed, 2, 2, dtype, algo, f16::from_f32,
+                    );
+                }
                 let cfg = GemmConfig {
                     transa: op_a,
                     transb: op_b,
@@ -925,6 +1220,33 @@ impl CudaBackend {
                             .alloc_zeros::<f16>(size * size)
                             .map_err(|err| BackendError::Other(err.to_string()))?,
                     );
+                }
+                if self.classic_algo_list
+                    && !self.classic_reported.contains(&(spec.kind, size))
+                {
+                    self.classic_reported.insert((spec.kind, size));
+                    let t0 = Instant::now();
+                    let rows = Self::list_classic_algos(
+                        self.blas_for_lane(0),
+                        self.stream_for_lane(0),
+                        size,
+                        op_a,
+                        op_b,
+                        &a_devs[0],
+                        &b_devs[0],
+                        &mut c_devs[0],
+                        dtype,
+                    )?;
+                    self.add_diagnostic(t0.elapsed());
+                    if let Some((idx, tf)) = rows.iter().copied().max_by(|x, y| x.1.total_cmp(&y.1))
+                    {
+                        let summary = format!(
+                            "classic algo zoo {} {}x{}: best {tf:.2} TFLOPS (algo #{idx}); {} candidates timed",
+                            spec.name, size, size, rows.len()
+                        );
+                        println!("[GEMM-CLASSIC] {summary}");
+                        self.gemm_algo_reports.push(summary);
+                    }
                 }
                 for _ in 0..warmup_iters {
                     for lane in 0..lane_count {
@@ -1009,6 +1331,14 @@ impl CudaBackend {
             }
             PrecisionKind::FP32 | PrecisionKind::TF32 => {
                 if self.gemm_legacy_cublas {
+                let dtype = Self::classic_f32_dtype(spec.kind);
+                if let Some(idx) = self.classic_algo {
+                    let algo = Self::classic_algo_from_index(idx).expect("parse-validated");
+                    return self.run_classic_pinned::<f32>(
+                        spec, size, op_a, op_b, warmup_iters, burst_iters, stream_mode, &mut rng,
+                        verify, seed, 0, 0, dtype, algo, |v| v,
+                    );
+                }
                 let cfg = GemmConfig {
                     transa: op_a,
                     transb: op_b,
@@ -1046,6 +1376,33 @@ impl CudaBackend {
                             .alloc_zeros::<f32>(size * size)
                             .map_err(|err| BackendError::Other(err.to_string()))?,
                     );
+                }
+                if self.classic_algo_list
+                    && !self.classic_reported.contains(&(spec.kind, size))
+                {
+                    self.classic_reported.insert((spec.kind, size));
+                    let t0 = Instant::now();
+                    let rows = Self::list_classic_algos(
+                        self.blas_for_lane(0),
+                        self.stream_for_lane(0),
+                        size,
+                        op_a,
+                        op_b,
+                        &a_devs[0],
+                        &b_devs[0],
+                        &mut c_devs[0],
+                        dtype,
+                    )?;
+                    self.add_diagnostic(t0.elapsed());
+                    if let Some((idx, tf)) = rows.iter().copied().max_by(|x, y| x.1.total_cmp(&y.1))
+                    {
+                        let summary = format!(
+                            "classic algo zoo {} {}x{}: best {tf:.2} TFLOPS (algo #{idx}); {} candidates timed",
+                            spec.name, size, size, rows.len()
+                        );
+                        println!("[GEMM-CLASSIC] {summary}");
+                        self.gemm_algo_reports.push(summary);
+                    }
                 }
                 for _ in 0..warmup_iters {
                     for lane in 0..lane_count {
@@ -1277,7 +1634,10 @@ impl CudaBackend {
                 let b_type = cublas_sys::cudaDataType::CUDA_R_8I;
                 let c_type = cublas_sys::cudaDataType::CUDA_R_32I;
                 let compute = cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I;
-                let algo = cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+                let algo = match self.classic_algo {
+                    Some(idx) => Self::classic_algo_from_index(idx).expect("parse-validated"),
+                    None => cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                };
 
                 // Quantize the random FP host matrices into signed int8 in
                 // [-127, 127]; values are kept small so the per-element INT8

@@ -51,6 +51,20 @@ pub struct CudaBackend {
     pub(super) gemm_legacy_cublas: bool,
     /// `--fp8-fast-accum`: FP8 GEMM uses CUBLASLT_MATMUL_DESC_FAST_ACCUM.
     pub(super) fp8_fast_accum: bool,
+    /// `--gemm-classic-algo N`: pinned classic-cublasGemmEx algorithm index
+    /// (parse-validated to 0..23 plain / 99 default-tensor / 100..115 tensor
+    /// ops; effective on Turing and older only).
+    pub(super) classic_algo: Option<i32>,
+    /// `--gemm-classic-algo-list`: time the classic algorithm zoo at the
+    /// first encounter of each classic-path shape.
+    pub(super) classic_algo_list: bool,
+    /// (precision, size) shapes already covered by a classic-algo listing.
+    pub(super) classic_reported: HashSet<(PrecisionKind, usize)>,
+    /// `--memcpy-alignment-probe`: byte-offset sweep at the first encounter
+    /// of each memcpy size (walks the driver's copy-kernel / CE-vs-SM
+    /// dispatch variants).
+    pub(super) memcpy_probe: bool,
+    pub(super) memcpy_probe_reported: HashSet<usize>,
     /// Wall time spent on first-encounter diagnostics (candidate listing /
     /// full kernel enumeration). The mixed stress loop drains this and
     /// excludes it from the duration budget — diagnostics must not consume
@@ -114,7 +128,7 @@ impl CudaBackend {
     }
 
     pub fn new_with_device(gpu_index: u32) -> Result<Self, BackendError> {
-        Self::new_with_device_and_mem_mode(gpu_index, MemMode::default(), &Default::default())
+        Self::new_with_device_and_mem_mode(gpu_index, MemMode::default(), &Default::default(), 1)
     }
 
     /// Like [`Self::new_with_device`], but sizes the ride-on-load verify
@@ -125,6 +139,7 @@ impl CudaBackend {
         gpu_index: u32,
         mem_mode: MemMode,
         dll: &super::dll_provision::CudaDllProvision,
+        stream_count: usize,
     ) -> Result<Self, BackendError> {
         // Provision + preload the requested CUDA libraries BEFORE any CUDA
         // API use: the versions/dlls lines below then report exactly the
@@ -197,12 +212,35 @@ impl CudaBackend {
         let stream3 = stream
             .fork()
             .map_err(|err| BackendError::Other(err.to_string()))?;
+        let aux_streams = match stream_count {
+            1 => Vec::new(),
+            2 => vec![stream2],
+            3 => vec![stream2, stream3],
+            // Arbitrary lanes (`--stream-mode 4..8`): fork as many aux
+            // streams as lanes. Each lane carries its own cuBLAS/Lt handle
+            // and operand buffers, so VRAM scales linearly — the caller
+            // warns about that.
+            n => {
+                let mut aux = vec![stream2, stream3];
+                for _ in 3..n as u32 {
+                    aux.push(
+                        stream
+                            .fork()
+                            .map_err(|err| BackendError::Other(err.to_string()))?,
+                    );
+                }
+                aux
+            }
+        };
         let blas =
             CudaBlas::new(stream.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
-        let blas2 =
-            CudaBlas::new(stream2.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
-        let blas3 =
-            CudaBlas::new(stream3.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
+        let mut aux_blas = Vec::with_capacity(aux_streams.len());
+        for aux_stream in &aux_streams {
+            aux_blas.push(
+                CudaBlas::new(aux_stream.clone())
+                    .map_err(|err| BackendError::Other(err.to_string()))?,
+            );
+        }
         // Which cublasLt64.dll (etc.) actually won the DLL search order is a
         // matrix-collection record: FP8/FP4 kernel availability is a property
         // of that file, not of the installed driver.
@@ -220,15 +258,21 @@ impl CudaBackend {
         };
         // INT ALU kernel is arch-targeted (needs DeviceInfo), so query SM first.
         let info = query_device_info_for_index(gpu_index)?;
+        if stream_count > 3 {
+            println!(
+                "Warning: {} stream lanes each carry their own operand buffers (fp16 8192^2 ≈ 388 MiB/lane, fp32 ≈ 772 MiB/lane) — VRAM scales linearly. Large GEMMs already fill the SMs and gain nothing from extra lanes; small sizes and the bandwidth kernels do.",
+                stream_count
+            );
+        }
         // cublasLt lanes (one per stream) for the FP16/BF16/FP8/FP4/INT8/INT4
         // GEMM stress paths; options arrive post-construction via
         // [`Self::configure_gemm_lt`].
         let lt_sm_major = info.compute_capability.map_or(0, |(major, _)| major);
         let lt = LtLane::new(&stream, lt_sm_major, LtOptions::default())?;
-        let aux_lt = vec![
-            LtLane::new(&stream2, lt_sm_major, LtOptions::default())?,
-            LtLane::new(&stream3, lt_sm_major, LtOptions::default())?,
-        ];
+        let aux_lt = aux_streams
+            .iter()
+            .map(|aux_stream| LtLane::new(aux_stream, lt_sm_major, LtOptions::default()))
+            .collect::<Result<Vec<_>, BackendError>>()?;
         let (intalu_module, intalu_fn) = match super::int_alu::build_intalu_kernel(&ctx, &info) {
             Ok((module, func)) => (Some(module), Some(func)),
             Err(err) => {
@@ -280,15 +324,20 @@ impl CudaBackend {
             device_index: gpu_index,
             _ctx: ctx,
             stream,
-            aux_streams: vec![stream2, stream3],
+            aux_streams,
             blas,
-            aux_blas: vec![blas2, blas3],
+            aux_blas,
             lt,
             aux_lt,
             lt_reported: HashSet::new(),
             gemm_algo_reports: Vec::new(),
             gemm_legacy_cublas: false,
             fp8_fast_accum: false,
+            classic_algo: None,
+            classic_algo_list: false,
+            classic_reported: HashSet::new(),
+            memcpy_probe: false,
+            memcpy_probe_reported: HashSet::new(),
             diag_ns: std::cell::Cell::new(0),
             _atomic_module: atomic_module,
             atomic_fn,
@@ -330,6 +379,23 @@ impl CudaBackend {
     /// stress loop can exclude it from the duration budget.
     pub(super) fn add_diagnostic(&self, d: std::time::Duration) {
         self.diag_ns.set(self.diag_ns.get() + d.as_nanos() as u64);
+    }
+
+    /// Classic-path GEMM algorithm pin/list wiring (`--gemm-classic-algo`,
+    /// `--gemm-classic-algo-list`). The index is parse-validated upstream.
+    pub fn configure_classic_gemm(&mut self, algo: Option<i32>, listing: bool) {
+        if let Some(idx) = algo {
+            println!(
+                "[GEMM-CLASSIC] pinning classic algo #{idx} (effective on Turing and older only)"
+            );
+        }
+        self.classic_algo = algo;
+        self.classic_algo_list = listing;
+    }
+
+    /// `--memcpy-alignment-probe` wiring.
+    pub fn configure_memcpy_probe(&mut self, enabled: bool) {
+        self.memcpy_probe = enabled;
     }
 
     /// Drain the accumulated diagnostic time (seconds; resets the counter).

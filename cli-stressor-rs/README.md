@@ -48,7 +48,7 @@
 - 随机化矩阵尺寸，包含预热阶段和突发阶段
 - 支持的精度模式：**FP64、FP32、TF32、FP16、BF16、INT8、INT16、INT32**；FP8 尚未实现
 - 使用 CPU FP64 参考结果进行周期性校验（INT 精度跳过校验，详见[注意事项](#注意事项)）
-- 多流提交模式：`single` / `dual` / `triple`
+- 多流提交模式：`single` / `dual` / `triple` / `4`-`8`（任意 lane 数；每 lane 独立 stream + cuBLAS/Lt 句柄 + 操作数缓冲，VRAM 线性增长——大 GEMM 无增益，小尺寸/带宽型受益）
 - Vulkan 图形压力侧车：渲染负载 `--vulkan`（默认无头 offscreen，`--vulkan-window` 出窗，仅 Windows）；需 `--features vulkan`
 - `--vulkan-only` 是纯 Vulkan 路径：在 CUDA 初始化之前处理，GPU 直接按 `--gpu-uuid` / `--pci-bus` / `--gpu-index`（Vulkan 侧 PCI 排序索引，选中前打印完整映射表）选择，无需可用 CUDA 驱动。注意 Vulkan 枚举包含非 NVIDIA 设备，精确选择优先用 UUID 或 PCI 地址
 - PCI 总线 / UUID / 排序索引 GPU 选择；`--get-cuda-uuid-list` 枚举 CUDA 设备（含 UUID），`--get-vulkan-index` 打印选中 GPU 的 Vulkan 排序 index
@@ -204,6 +204,9 @@ burst_iters = 64
 | `--gemm-algo-list` | 首遇形状对全部候选计时打 TFLOPS 表（lane 0，各 3 iter） |
 | `--gemm-algo-enumerate[=CAP]` | **全库存枚举**（`AlgoGetIds` → 能力属性 → 逐配置 `AlgoCheck`），先跑 DVFS warmup 再对每个可跑配置计时打表（上限 CAP [256]，每形状墙钟预算 15s）。诊断用：计入诊断时钟、**不计入压测时长预算**；结构上不可被周期校验打断（校验/常驻 tick 仅在 op 间全同步运行）。作为 auto-optimizer worker 时每形状最多 +15s 真实墙钟——组合使用时确保 `timeout_loops×15s − 形状数×15s > duration`；枚举阶段出错走标准 verdict fail + exit 1 路径。优先于 `--gemm-algo-list` |
 | `--gemm-legacy-cublas` | 全部 FP 精度 + INT8 回退经典 cublas 车道（矩阵收录口径 A/B 对照） |
+| `--gemm-classic-algo-list` | 首遇形状对经典路径算法园计时打表（Turing 及更老架构生效；驱动拒绝的索引自动跳过；计入诊断时钟） |
+| `--gemm-classic-algo <N>` | 钉住经典路径算法：0–23 普通、99 default-tensor、100–115 tensor op（仅 sm_75 及更老生效，sm_80+ 被 CUDA 文档明确忽略；`--gemm-legacy-cublas` 下整条 op 走 gemm_ex+钉选算法） |
+| `--memcpy-alignment-probe` | memcpy DtoD 非对齐探针：首遇每个尺寸扫 0/1/2/4/8/16/32/64/128 字节偏移打 GB/s 表（走遍驱动拷贝核变体与 CE/SM 分派；断崖=切换点，SM 空转的平台=拷贝引擎；计入诊断时钟） |
 | `--fp8-fast-accum` | FP8 启用 `CUBLASLT_MATMUL_DESC_FAST_ACCUM`（更快但大 K 相对误差累积 10–15%；默认分段累加精度安全） |
 | `--gpu-generate` | FP8/FP4 操作数改由 NVRTC fill kernel 直接在显存生成（均匀 [-2,2] → kernel 内 RN-even 量化，零 H2D、零 host gap）；默认主机端生成 + rayon 并行量化（O(1) 位运算编解码） |
 
@@ -278,7 +281,7 @@ voc\cuda-dlls\<版本>\` 缓存，并用 `LoadLibraryExW` 预加载——预加�
 - Randomized matrix sizes with warmup and burst phases
 - Precision modes: **FP64, FP32, TF32, FP16, BF16, INT8, INT16, INT32**; FP8 is not yet implemented
 - Periodic validation using a CPU FP64 reference result (INT precisions skip validation; see [Notes](#notes-english))
-- Multi-stream submission: `single` / `dual` / `triple`
+- Multi-stream submission: `single` / `dual` / `triple` / `4`-`8` (arbitrary lane count; each lane carries its own stream + cuBLAS/Lt handle + operand buffers, so VRAM scales linearly — large GEMMs gain nothing from extra lanes, small sizes and the bandwidth kernels do)
 - Optional Vulkan graphics stress sidecar: render load `--vulkan` (headless offscreen by default, `--vulkan-window` to present a window, Windows only); requires `--features vulkan`
 - `--vulkan-only` is a pure-Vulkan path handled before any CUDA init: the GPU is selected directly via `--gpu-uuid` / `--pci-bus` / `--gpu-index` (Vulkan-side PCI-sorted index; the full mapping is printed before selection), so no working CUDA driver is required. Note the Vulkan enumeration includes non-NVIDIA devices; prefer UUID or PCI address for exact selection
 - PCI bus / UUID / sorted-index GPU selection; `--get-cuda-uuid-list` to enumerate CUDA devices, `--get-vulkan-index` to print the Vulkan-sorted index
@@ -434,6 +437,9 @@ All FP precisions plus INT8/INT4 GEMM stress default to **cublasLt** (semantical
 | `--gemm-algo-list` | Time every candidate at first encounter of each shape (TFLOPS table, lane 0, 3 iters each) |
 | `--gemm-algo-enumerate[=CAP]` | **Full kernel-inventory enumeration** (`AlgoGetIds` → capability caps → per-config `AlgoCheck`), DVFS-warmed timed table for every runnable config (capped at CAP [256], 15s wall budget per shape). Diagnostic only: billed to the diagnostic clock, **excluded from the stress duration budget**; structurally uninterruptible by periodic validation (validate/resident-tick run fully synchronously between ops only). As an auto-optimizer worker each shape adds ≤15s true wall — with combined use ensure `timeout_loops×15s − shapes×15s > duration`; enumeration errors take the standard verdict-fail + exit-1 path. Supersedes `--gemm-algo-list` |
 | `--gemm-legacy-cublas` | Route all FP precisions + INT8 through the classic cublas path (baseline comparability) |
+| `--gemm-classic-algo-list` | Time the classic-path algorithm zoo at the first encounter of each shape (effective on Turing and older; driver-rejected indices skip silently; billed to the diagnostic clock) |
+| `--gemm-classic-algo <N>` | Pin the classic GEMM algorithm: 0-23 plain, 99 default-tensor, 100-115 tensor ops (only effective on sm_75 and older — ignored per the CUDA docs on sm_80+; with `--gemm-legacy-cublas` the whole op routes through gemm_ex with the pinned algo) |
+| `--memcpy-alignment-probe` | Memcpy DtoD alignment probe: sweep 0/1/2/4/8/16/32/64/128-byte offsets at the first encounter of each size and print a GB/s table (walks the driver's copy-kernel variants and CE-vs-SM dispatch; cliffs = switch points, a plateau with idle SMs = the copy engine; billed to the diagnostic clock) |
 | `--fp8-fast-accum` | FP8 uses `CUBLASLT_MATMUL_DESC_FAST_ACCUM` (faster but 10–15% relative error at large K; default is the precision-safe segmented accumulate) |
 | `--gpu-generate` | FP8/FP4 operands come straight from NVRTC fill kernels in VRAM (uniform [-2,2] → in-kernel RN-even quantization; zero H2D, zero host gap); the default host path quantizes in parallel with O(1) bit-math codecs |
 

@@ -370,7 +370,7 @@ struct Args {
     #[arg(
         long,
         default_value = "single",
-        help = "Submission stream mode: single|dual|triple"
+        help = "Submission stream lanes: single|dual|triple|4-8 (each lane carries its own stream + cuBLAS/Lt handle + operand buffers; VRAM scales linearly — fp16 8192^2 is ~388 MiB/lane)"
     )]
     stream_mode: String,
 
@@ -410,6 +410,25 @@ struct Args {
         help = "Route FP16/BF16/INT8 GEMM stress through the classic cublas path instead of cublasLt (baseline comparability)"
     )]
     gemm_legacy_cublas: bool,
+
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Pin the classic-cublas GEMM algorithm (Turing and older only): 0-23 plain, 99 default-tensor, 100-115 tensor ops; requires --gemm-legacy-cublas"
+    )]
+    gemm_classic_algo: Option<i32>,
+
+    #[arg(
+        long,
+        help = "Time the classic-cublas GEMM algorithm zoo at the first encounter of each shape (Turing and older only; requires --gemm-legacy-cublas)"
+    )]
+    gemm_classic_algo_list: bool,
+
+    #[arg(
+        long,
+        help = "Memcpy DtoD alignment probe: sweep byte offsets at the first encounter of each size and print a GB/s table (walks the driver's copy-kernel variants and CE-vs-SM dispatch)"
+    )]
+    memcpy_alignment_probe: bool,
 
     #[arg(
         long,
@@ -2053,10 +2072,15 @@ pub fn run_from_args() {
         mirror: args.cuda_dll_mirror.clone(),
         dir: args.cuda_dll_dir.as_deref().map(std::path::PathBuf::from),
     };
+    let stream_mode = cli_stressor_rs::parse_stream_mode(&args.stream_mode).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(2);
+    });
     let mut backend = match cuda_backend::CudaBackend::new_with_device_and_mem_mode(
         gpu_device_index,
         mem_mode,
         &dll_provision,
+        stream_mode.stream_count(),
     ) {
         Ok(backend) => backend,
         Err(err) => {
@@ -2080,6 +2104,17 @@ pub fn run_from_args() {
         args.gemm_legacy_cublas,
         args.fp8_fast_accum,
     );
+    if let Some(idx) = args.gemm_classic_algo
+        && !(0..=23).contains(&idx)
+        && !(99..=115).contains(&idx)
+    {
+        eprintln!(
+            "--gemm-classic-algo {idx} out of range: valid indices are 0-23 (plain), 99 (default-tensor), 100-115 (tensor ops)"
+        );
+        std::process::exit(2);
+    }
+    backend.configure_classic_gemm(args.gemm_classic_algo, args.gemm_classic_algo_list);
+    backend.configure_memcpy_probe(args.memcpy_alignment_probe);
     if args.gpu_generate
         && let Err(err) = backend.enable_gpu_generate()
     {

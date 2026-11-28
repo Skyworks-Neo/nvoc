@@ -85,7 +85,7 @@ pub mod video_backend;
 #[cfg(feature = "video")]
 pub use video_backend::{VideoConfig, VideoEngine, VideoStats};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum PrecisionKind {
     FP64,
     FP32,
@@ -157,6 +157,10 @@ pub enum StreamMode {
     Single,
     Dual,
     Triple,
+    /// Arbitrary lane count (`--stream-mode 4..8`). Every lane carries its
+    /// own stream + cuBLAS/Lt handle + operand buffers, so VRAM scales
+    /// linearly with the count; the parser clamps to 1..=8.
+    Custom(u16),
 }
 
 impl StreamMode {
@@ -165,6 +169,7 @@ impl StreamMode {
             StreamMode::Single => 1,
             StreamMode::Dual => 2,
             StreamMode::Triple => 3,
+            StreamMode::Custom(n) => (*n as usize).clamp(1, 8),
         }
     }
 }
@@ -895,13 +900,21 @@ pub fn parse_kernel_param_overrides(raw: &str) -> Result<Vec<KernelParamOverride
 }
 
 pub fn parse_stream_mode(raw: &str) -> Result<StreamMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
         "single" | "1" => Ok(StreamMode::Single),
         "dual" | "2" => Ok(StreamMode::Dual),
         "triple" | "3" => Ok(StreamMode::Triple),
-        other => Err(format!(
-            "unsupported stream mode: {other}, expected single|dual|triple"
-        )),
+        other => {
+            if let Ok(n) = other.parse::<u16>()
+                && (4..=8).contains(&n)
+            {
+                return Ok(StreamMode::Custom(n));
+            }
+            Err(format!(
+                "unsupported stream mode: {other}, expected single|dual|triple|4-8"
+            ))
+        }
     }
 }
 
