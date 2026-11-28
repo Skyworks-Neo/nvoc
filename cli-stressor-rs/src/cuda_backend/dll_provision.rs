@@ -203,7 +203,12 @@ fn sha256_hex_file(path: &Path) -> Result<String, BackendError> {
         .map_err(|err| BackendError::Other(format!("cannot read {}: {err}", path.display())))?;
     let mut hasher = Sha256::new();
     hasher.update(&data);
-    Ok(format!("{:x}", hasher.finalize()))
+    // sha2 0.11's GenericArray no longer impls LowerHex; hex-encode manually.
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// Rewrite a files.pythonhosted.org file URL onto a mirror's packages root
