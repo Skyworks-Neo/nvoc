@@ -214,6 +214,11 @@ pub(super) struct LtOptions {
     pub algo_index: Option<usize>,
     /// `--gemm-algo-list`: time every candidate at first encounter.
     pub listing: bool,
+    /// `--gemm-algo-enumerate[=CAP]`: full kernel-inventory enumeration
+    /// (AlgoGetIds → caps → per-config AlgoCheck) with timed candidates at
+    /// first encounter, capped at CAP runnable configs. Supersedes `listing`
+    /// for shapes where both are set.
+    pub enumerate_cap: Option<usize>,
 }
 
 impl Default for LtOptions {
@@ -222,8 +227,19 @@ impl Default for LtOptions {
             heuristic_count: 8,
             algo_index: None,
             listing: false,
+            enumerate_cap: None,
         }
     }
+}
+
+/// One runnable kernel configuration from the full enumeration: the opaque
+/// algo handle (`cublasLtMatmul` accepts it verbatim), the workspace it
+/// needs (≤ the lane's buffer, filtered at check time), and its config
+/// string for the report table.
+pub(super) struct EnumCandidate {
+    pub algo: lt_sys::cublasLtMatmulAlgo_t,
+    pub workspace: usize,
+    pub cfg: String,
 }
 
 pub(super) struct LtLane {
@@ -446,6 +462,27 @@ impl LtLane {
             )));
         }
         let algo = plan.heuristics[algo_index].algo;
+        self.launch_algo(stream, key, &algo, a, b, c, scale_a, scale_b, alpha, beta)
+    }
+
+    /// One cublasLt matmul launch with an explicit algo handle — the
+    /// heuristic path resolves one from the plan's candidate list, the full
+    /// enumeration launches hand-built candidates verbatim.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_algo(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        key: LtShapeKey,
+        algo: &lt_sys::cublasLtMatmulAlgo_t,
+        a: *const std::ffi::c_void,
+        b: *const std::ffi::c_void,
+        c: *mut std::ffi::c_void,
+        scale_a: Option<*const std::ffi::c_void>,
+        scale_b: Option<*const std::ffi::c_void>,
+        alpha: *const std::ffi::c_void,
+        beta: *const std::ffi::c_void,
+    ) -> Result<(), BackendError> {
+        let plan = self.plans.get(&key).expect("plan built before launch_algo");
         let (desc, a_layout, b_layout, c_layout) =
             (plan.desc, plan.a_layout, plan.b_layout, plan.c_layout);
         // FP4 block scales are per-op device buffers: refresh the descriptor's
@@ -494,7 +531,7 @@ impl LtLane {
                 c_layout,
                 c,
                 c_layout,
-                &algo,
+                algo,
                 ws_ptr as *mut _,
                 self.workspace_size,
                 stream.cu_stream() as *mut _,
@@ -550,6 +587,239 @@ impl LtLane {
                 get(cfg::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING).unwrap_or(u32::MAX),
             )
         }
+    }
+
+    /// Full kernel-inventory enumeration for a shape — the documented
+    /// autotuning path: `AlgoGetIds` lists the algorithm families valid for
+    /// the type combination, per-family capability attributes bound the
+    /// tile/stages/split-K/reduction/swizzle space, and `AlgoCheck` filters
+    /// every combination against THIS plan's descriptor/layouts (rejecting
+    /// invalid configs and configs needing more workspace than the lane
+    /// buffer). CPU-only work, but per-check cost is driver-dependent (up
+    /// to ~10ms on some builds), so the enumeration is bounded by `deadline`
+    /// — an unbounded scan here would extend the worker's true wall time
+    /// past the auto-optimizer parent's in-test timeout budget and get the
+    /// run misclassified as a GPU hang. Returns (runnable candidates capped
+    /// at `cap`, combinations checked).
+    pub(super) fn enumerate_candidates(
+        &mut self,
+        key: LtShapeKey,
+        cap: usize,
+        deadline: std::time::Instant,
+    ) -> Result<(Vec<EnumCandidate>, usize), BackendError> {
+        use lt_sys::cublasLtMatmulAlgoCapAttributes_t as cap_attr;
+        use lt_sys::cublasLtMatmulAlgoConfigAttributes_t as cfg;
+        if !self.plans.contains_key(&key) {
+            let plan = self.build_plan(key)?;
+            self.plans.insert(key, plan);
+        }
+        let plan = self.plans.get(&key).expect("plan was just built");
+        let (a_type, c_type, scale_type, compute) = key.dtype.types();
+        #[cfg(not(feature = "cuda11"))]
+        let b_type = key.dtype.b_type();
+        #[cfg(feature = "cuda11")]
+        let b_type = key.dtype.types().0;
+        let workspace_size = self.workspace_size;
+        // Enumerated split-K values: 1 (no split) plus the useful powers of
+        // two; the workspace cap (4/32 MiB) prunes the deep splits via
+        // AlgoCheck anyway. Custom options stay at 0 (some families allow
+        // ranges above 0; enumerating them multiplies the space).
+        const SPLITK_VALUES: [u32; 3] = [1, 2, 4];
+        const RED_SCHEMES: [u32; 3] = [1, 2, 4]; // INPLACE / COMPUTE_TYPE / OUTPUT_TYPE bits
+        let mut checked = 0usize;
+        let mut out: Vec<EnumCandidate> = Vec::new();
+        unsafe {
+            // 1. Algorithm family ids for the type combination.
+            let mut ids = [0i32; 64];
+            let mut id_count: i32 = 0;
+            let status = lt_sys::cublasLtMatmulAlgoGetIds(
+                self.handle,
+                compute,
+                scale_type,
+                a_type,
+                b_type,
+                c_type,
+                c_type,
+                ids.len() as i32,
+                ids.as_mut_ptr(),
+                &mut id_count,
+            );
+            if status != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(BackendError::Other(format!(
+                    "cublasLtMatmulAlgoGetIds failed: {status:?}"
+                )));
+            }
+            'families: for id in ids.iter().take(id_count as usize) {
+                if std::time::Instant::now() >= deadline {
+                    break 'families;
+                }
+                let mut base = lt_sys::cublasLtMatmulAlgo_t { data: [0; 8] };
+                let status = lt_sys::cublasLtMatmulAlgoInit(
+                    self.handle,
+                    compute,
+                    scale_type,
+                    a_type,
+                    b_type,
+                    c_type,
+                    c_type,
+                    *id,
+                    &mut base,
+                );
+                if status != lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    continue;
+                }
+                // 2. Capability attributes bound the config space. An empty
+                // list means the family ignores the axis (use UNDEFINED=0).
+                let cap_list = |attr| -> Vec<u32> {
+                    let mut buf = [0u32; 64];
+                    let mut written: usize = 0;
+                    if lt_sys::cublasLtMatmulAlgoCapGetAttribute(
+                        &base,
+                        attr,
+                        buf.as_mut_ptr() as *mut _,
+                        std::mem::size_of::<u32>() * buf.len(),
+                        &mut written,
+                    ) == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                        && written > 0
+                    {
+                        let n = (written / std::mem::size_of::<u32>()).min(buf.len());
+                        buf[..n].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let cap_u32 = |attr| -> u32 {
+                    let mut v: u32 = 0;
+                    let mut written: usize = 0;
+                    if lt_sys::cublasLtMatmulAlgoCapGetAttribute(
+                        &base,
+                        attr,
+                        (&mut v) as *mut u32 as *mut _,
+                        std::mem::size_of::<u32>(),
+                        &mut written,
+                    ) == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                        && written > 0
+                    {
+                        v
+                    } else {
+                        0
+                    }
+                };
+                let mut tiles = cap_list(cap_attr::CUBLASLT_ALGO_CAP_TILE_IDS);
+                if tiles.is_empty() {
+                    tiles.push(0);
+                }
+                let mut stages = cap_list(cap_attr::CUBLASLT_ALGO_CAP_STAGES_IDS);
+                if stages.is_empty() {
+                    stages.push(0);
+                }
+                let splitks: &[u32] = if cap_u32(cap_attr::CUBLASLT_ALGO_CAP_SPLITK_SUPPORT) != 0 {
+                    &SPLITK_VALUES
+                } else {
+                    &[1]
+                };
+                let swzs: &[u32] =
+                    if cap_u32(cap_attr::CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT) != 0 {
+                        &[0, 1]
+                    } else {
+                        &[0]
+                    };
+                let red_mask = cap_u32(cap_attr::CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK);
+                // 3. Config-by-config validity against the real plan.
+                let set_cfg = |algo: &mut lt_sys::cublasLtMatmulAlgo_t, attr, v: u32| -> bool {
+                    lt_sys::cublasLtMatmulAlgoConfigSetAttribute(
+                        algo,
+                        attr,
+                        (&v) as *const u32 as *const _,
+                        std::mem::size_of::<u32>(),
+                    ) == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                };
+                for tile in &tiles {
+                    for stage in &stages {
+                        for splitk in splitks {
+                            // splitk=1 needs no reduction; splitk>1 walks the
+                            // family's supported reduction-scheme bits.
+                            let reds: Vec<u32> = if *splitk <= 1 {
+                                vec![0]
+                            } else {
+                                RED_SCHEMES
+                                    .into_iter()
+                                    .filter(|r| red_mask & r != 0)
+                                    .collect()
+                            };
+                            for red in reds {
+                                for swz in swzs {
+                                    checked += 1;
+                                    // Deadline probes every 32 combos: a
+                                    // single AlgoCheck can cost ~10ms on slow
+                                    // drivers, so family-granularity alone is
+                                    // too coarse.
+                                    if checked.is_multiple_of(32)
+                                        && std::time::Instant::now() >= deadline
+                                    {
+                                        break 'families;
+                                    }
+                                    if !set_cfg(&mut base, cfg::CUBLASLT_ALGO_CONFIG_TILE_ID, *tile)
+                                        || !set_cfg(
+                                            &mut base,
+                                            cfg::CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                                            *stage,
+                                        )
+                                        || !set_cfg(
+                                            &mut base,
+                                            cfg::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                            *splitk,
+                                        )
+                                        || !set_cfg(
+                                            &mut base,
+                                            cfg::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                            red,
+                                        )
+                                        || !set_cfg(
+                                            &mut base,
+                                            cfg::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                                            *swz,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    let mut result = lt_sys::cublasLtMatmulHeuristicResult_t {
+                                        algo: base,
+                                        workspaceSize: 0,
+                                        state: lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS,
+                                        wavesCount: 0.0,
+                                        reserved: [0; 4],
+                                    };
+                                    let status = lt_sys::cublasLtMatmulAlgoCheck(
+                                        self.handle,
+                                        plan.desc,
+                                        plan.a_layout,
+                                        plan.b_layout,
+                                        plan.c_layout,
+                                        plan.c_layout,
+                                        &base,
+                                        &mut result,
+                                    );
+                                    if status == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                        && result.workspaceSize <= workspace_size
+                                    {
+                                        out.push(EnumCandidate {
+                                            algo: base,
+                                            workspace: result.workspaceSize,
+                                            cfg: Self::algo_config_string(&base),
+                                        });
+                                        if out.len() >= cap {
+                                            break 'families;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((out, checked))
     }
 
     fn options(&self) -> &LtOptions {

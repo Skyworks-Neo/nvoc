@@ -463,6 +463,12 @@ pub trait Backend {
     fn verify_drain(&mut self) -> DetectorStats {
         DetectorStats::default()
     }
+    /// Diagnostic wall time (candidate listing / kernel enumeration) to
+    /// exclude from the duration budget; drains the counter. Default: a
+    /// backend without diagnostics reports none.
+    fn take_diagnostic_secs(&self) -> f64 {
+        0.0
+    }
     /// Resident-block periodic check (called per dispatch-loop op; the engine
     /// self-throttles to one check per interval).
     fn verify_tick(&self, _interval_s: f64) {}
@@ -1921,7 +1927,10 @@ pub fn run_stress_for_precision<B: Backend>(
         telemetry: config.telemetry,
     };
 
-    while start.elapsed().as_secs_f64() < config.duration_s {
+    // Same diagnostic-clock exclusion as the mixed loop (first-encounter
+    // listing/enumeration must not consume the precision's stressing time).
+    let mut diag_s = 0.0f64;
+    while start.elapsed().as_secs_f64() - diag_s < config.duration_s {
         if let Some(ref flag) = abort_flag
             && flag.load(Ordering::SeqCst)
         {
@@ -1986,6 +1995,8 @@ pub fn run_stress_for_precision<B: Backend>(
                 break;
             }
         };
+        // Drain first-encounter diagnostics out of the precision's clock.
+        diag_s += backend.take_diagnostic_secs();
 
         // Ride-on-load detectors: same fail-fast policy as the mixed loop.
         let detector_failed = backend.verify_failure();
@@ -2006,7 +2017,7 @@ pub fn run_stress_for_precision<B: Backend>(
         } else {
             0.0
         };
-        let elapsed_total = start.elapsed().as_secs_f64();
+        let elapsed_total = start.elapsed().as_secs_f64() - diag_s;
 
         println!(
             "[{}] t={:6.1}s/{:.0}s | {:10} | p={:11} | size={:5} | inst={:7.2} TFLOPS(eqv)",
@@ -2167,7 +2178,12 @@ pub fn run_stress_mixed<B: Backend>(
         telemetry: config.telemetry,
     };
 
-    while start.elapsed().as_secs_f64() < config.duration_s {
+    // Diagnostic wall time (candidate listing / full kernel enumeration)
+    // recorded by the backend during first-encounter ops; excluded from the
+    // duration budget so diagnostics never consume user-requested stressing
+    // time (the run simply lasts duration + diagnostics in wall terms).
+    let mut diag_s = 0.0f64;
+    while start.elapsed().as_secs_f64() - diag_s < config.duration_s {
         if let Some(ref flag) = abort_flag
             && flag.load(Ordering::SeqCst)
         {
@@ -2255,6 +2271,9 @@ pub fn run_stress_mixed<B: Backend>(
                 break;
             }
         };
+        // First-encounter diagnostics (candidate listing / enumeration) ran
+        // inside the op call: drain them out of the stress clock.
+        diag_s += backend.take_diagnostic_secs();
 
         // Ride-on-load detectors: a hard failure stops the run (same policy as
         // a validation failure); counters attribute to the active precision.
@@ -2330,7 +2349,7 @@ pub fn run_stress_mixed<B: Backend>(
         } else {
             0.0
         };
-        let elapsed_total = start.elapsed().as_secs_f64();
+        let elapsed_total = start.elapsed().as_secs_f64() - diag_s;
 
         println!(
             "[MIX] t={:6.1}s/{:.0}s | {:10} | p={:11} | size={:5} | inst={:7.2} TFLOPS(eqv)",

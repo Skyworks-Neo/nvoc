@@ -51,6 +51,11 @@ pub struct CudaBackend {
     pub(super) gemm_legacy_cublas: bool,
     /// `--fp8-fast-accum`: FP8 GEMM uses CUBLASLT_MATMUL_DESC_FAST_ACCUM.
     pub(super) fp8_fast_accum: bool,
+    /// Wall time spent on first-encounter diagnostics (candidate listing /
+    /// full kernel enumeration). The mixed stress loop drains this and
+    /// excludes it from the duration budget — diagnostics must not consume
+    /// the user-requested stressing time.
+    diag_ns: std::cell::Cell<u64>,
     pub(super) _atomic_module: Option<Arc<CudaModule>>,
     pub(super) atomic_fn: Option<CudaFunction>,
     pub(super) _intalu_module: Option<Arc<CudaModule>>,
@@ -284,6 +289,7 @@ impl CudaBackend {
             gemm_algo_reports: Vec::new(),
             gemm_legacy_cublas: false,
             fp8_fast_accum: false,
+            diag_ns: std::cell::Cell::new(0),
             _atomic_module: atomic_module,
             atomic_fn,
             _intalu_module: intalu_module,
@@ -304,6 +310,7 @@ impl CudaBackend {
         heuristic_count: usize,
         algo_index: Option<usize>,
         listing: bool,
+        enumerate_cap: Option<usize>,
         legacy_cublas: bool,
         fp8_fast_accum: bool,
     ) {
@@ -312,10 +319,22 @@ impl CudaBackend {
                 heuristic_count,
                 algo_index,
                 listing,
+                enumerate_cap,
             });
         }
         self.gemm_legacy_cublas = legacy_cublas;
         self.fp8_fast_accum = fp8_fast_accum;
+    }
+
+    /// Record diagnostic wall time (candidate listing / enumeration) so the
+    /// stress loop can exclude it from the duration budget.
+    pub(super) fn add_diagnostic(&self, d: std::time::Duration) {
+        self.diag_ns.set(self.diag_ns.get() + d.as_nanos() as u64);
+    }
+
+    /// Drain the accumulated diagnostic time (seconds; resets the counter).
+    pub fn take_diagnostic_secs(&self) -> f64 {
+        self.diag_ns.replace(0) as f64 / 1e9
     }
 
     /// Consume the accumulated `[GEMM-LT]` first-encounter algo report lines
@@ -386,6 +405,10 @@ impl Backend for CudaBackend {
 
     fn device_info(&self) -> DeviceInfo {
         self.info.clone()
+    }
+
+    fn take_diagnostic_secs(&self) -> f64 {
+        CudaBackend::take_diagnostic_secs(self)
     }
 
     fn supports_precision(&self, spec: &PrecisionSpec) -> Result<(), String> {

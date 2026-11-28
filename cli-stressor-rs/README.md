@@ -202,6 +202,7 @@ burst_iters = 64
 | `--gemm-heuristics <N>` | 每形状请求的启发式候选数 [8] |
 | `--gemm-algo-index <N>` | 全局钉住候选 N（0 = 库默认；某形状候选数不足时报错并打印实际数量） |
 | `--gemm-algo-list` | 首遇形状对全部候选计时打 TFLOPS 表（lane 0，各 3 iter） |
+| `--gemm-algo-enumerate[=CAP]` | **全库存枚举**（`AlgoGetIds` → 能力属性 → 逐配置 `AlgoCheck`），先跑 DVFS warmup 再对每个可跑配置计时打表（上限 CAP [256]，每形状墙钟预算 15s）。诊断用：计入诊断时钟、**不计入压测时长预算**；结构上不可被周期校验打断（校验/常驻 tick 仅在 op 间全同步运行）。作为 auto-optimizer worker 时每形状最多 +15s 真实墙钟——组合使用时确保 `timeout_loops×15s − 形状数×15s > duration`；枚举阶段出错走标准 verdict fail + exit 1 路径。优先于 `--gemm-algo-list` |
 | `--gemm-legacy-cublas` | 全部 FP 精度 + INT8 回退经典 cublas 车道（矩阵收录口径 A/B 对照） |
 | `--fp8-fast-accum` | FP8 启用 `CUBLASLT_MATMUL_DESC_FAST_ACCUM`（更快但大 K 相对误差累积 10–15%；默认分段累加精度安全） |
 | `--gpu-generate` | FP8/FP4 操作数改由 NVRTC fill kernel 直接在显存生成（均匀 [-2,2] → kernel 内 RN-even 量化，零 H2D、零 host gap）；默认主机端生成 + rayon 并行量化（O(1) 位运算编解码） |
@@ -431,6 +432,7 @@ All FP precisions plus INT8/INT4 GEMM stress default to **cublasLt** (semantical
 | `--gemm-heuristics <N>` | Candidate count requested per shape [8] |
 | `--gemm-algo-index <N>` | Globally pin heuristic candidate #N (0 = library default; errors when a shape returns fewer candidates) |
 | `--gemm-algo-list` | Time every candidate at first encounter of each shape (TFLOPS table, lane 0, 3 iters each) |
+| `--gemm-algo-enumerate[=CAP]` | **Full kernel-inventory enumeration** (`AlgoGetIds` → capability caps → per-config `AlgoCheck`), DVFS-warmed timed table for every runnable config (capped at CAP [256], 15s wall budget per shape). Diagnostic only: billed to the diagnostic clock, **excluded from the stress duration budget**; structurally uninterruptible by periodic validation (validate/resident-tick run fully synchronously between ops only). As an auto-optimizer worker each shape adds ≤15s true wall — with combined use ensure `timeout_loops×15s − shapes×15s > duration`; enumeration errors take the standard verdict-fail + exit-1 path. Supersedes `--gemm-algo-list` |
 | `--gemm-legacy-cublas` | Route all FP precisions + INT8 through the classic cublas path (baseline comparability) |
 | `--fp8-fast-accum` | FP8 uses `CUBLASLT_MATMUL_DESC_FAST_ACCUM` (faster but 10–15% relative error at large K; default is the precision-safe segmented accumulate) |
 | `--gpu-generate` | FP8/FP4 operands come straight from NVRTC fill kernels in VRAM (uniform [-2,2] → in-kernel RN-even quantization; zero H2D, zero host gap); the default host path quantizes in parallel with O(1) bit-math codecs |

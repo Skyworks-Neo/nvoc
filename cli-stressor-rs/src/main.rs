@@ -398,6 +398,15 @@ struct Args {
 
     #[arg(
         long,
+        value_name = "CAP",
+        num_args(0..=1),
+        default_missing_value = "256",
+        help = "Full cublasLt kernel-inventory enumeration per GEMM shape (AlgoGetIds -> capability caps -> per-config validity check), DVFS-warmed timed table for every runnable config, capped at CAP (default 256). Diagnostic only: excluded from the stress duration budget; supersedes --gemm-algo-list"
+    )]
+    gemm_algo_enumerate: Option<usize>,
+
+    #[arg(
+        long,
         help = "Route FP16/BF16/INT8 GEMM stress through the classic cublas path instead of cublasLt (baseline comparability)"
     )]
     gemm_legacy_cublas: bool,
@@ -2067,6 +2076,7 @@ pub fn run_from_args() {
         args.gemm_heuristics,
         args.gemm_algo_index,
         args.gemm_algo_list,
+        args.gemm_algo_enumerate,
         args.gemm_legacy_cublas,
         args.fp8_fast_accum,
     );

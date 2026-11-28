@@ -297,7 +297,24 @@ impl CudaBackend {
                 println!("{}", line);
                 self.gemm_algo_reports
                     .push(line.trim_start_matches("[GEMM-LT] ").to_string());
-                if self.lt_options().listing && candidates > 1 {
+                // Diagnostics run inside the diagnostic clock: their wall
+                // time is recorded on the backend and the mixed stress loop
+                // excludes it from the duration budget.
+                if let Some(cap) = self.lt_options().enumerate_cap {
+                    let t0 = Instant::now();
+                    self.enumerate_gemm_lt_candidates(
+                        key,
+                        cap,
+                        &a_devs[0],
+                        &b_devs[0],
+                        &mut c_devs[0],
+                        scale_a_devs.as_ref().map(|s| &s[0]),
+                        scale_b_devs.as_ref().map(|s| &s[0]),
+                        dtype,
+                    )?;
+                    self.add_diagnostic(t0.elapsed());
+                } else if self.lt_options().listing && candidates > 1 {
+                    let t0 = Instant::now();
                     self.list_gemm_lt_candidates(
                         key,
                         candidates,
@@ -308,6 +325,7 @@ impl CudaBackend {
                         scale_b_devs.as_ref().map(|s| &s[0]),
                         dtype,
                     )?;
+                    self.add_diagnostic(t0.elapsed());
                 }
             }
         }
@@ -516,6 +534,195 @@ impl CudaBackend {
                 .algo_config_at(key, idx)
                 .unwrap_or_else(|| "n/a".to_string());
             println!("[GEMM-LT]   #{idx}: {tflops:8.2} TFLOPS | {config}");
+        }
+        Ok(())
+    }
+
+    /// `--gemm-algo-enumerate[=CAP]`: full kernel-inventory probe for a
+    /// freshly met shape. Warms the DVFS envelope first (candidate timings
+    /// are meaningless on ramping clocks — the cold-listing vs sustained
+    /// gap), enumerates every runnable config (`AlgoGetIds` → caps →
+    /// `AlgoCheck` against this plan), times each on lane 0, prints a
+    /// TFLOPS table sorted best-first. Diagnostic-only: the stress launch
+    /// path keeps using the heuristic list; the caller wraps this in the
+    /// diagnostic clock so none of it lands in the stress budget.
+    ///
+    /// Interruption-safety contract: the dispatch loop is single-threaded
+    /// and the periodic validations (5s sidecar) and the resident-tick check
+    /// only ever run BETWEEN ops — both fully synchronous — so nothing can
+    /// interleave with the timing windows inside this call. The whole phase
+    /// is bounded by [`ENUM_WALL_BUDGET_SECS`]: as an auto-optimizer worker
+    /// the process must either finish enumeration and stress normally, or
+    /// die with the standard verdict/exit-1 path — never hang past the
+    /// parent's in-test timeout budget (misread as a GPU hang).
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate_gemm_lt_candidates<AB, CT>(
+        &mut self,
+        key: LtShapeKey,
+        cap: usize,
+        a: &cudarc::driver::CudaSlice<AB>,
+        b: &cudarc::driver::CudaSlice<AB>,
+        c: &mut cudarc::driver::CudaSlice<CT>,
+        scale_a: Option<&cudarc::driver::CudaSlice<u8>>,
+        scale_b: Option<&cudarc::driver::CudaSlice<u8>>,
+        dtype: LtDtype,
+    ) -> Result<(), BackendError>
+    where
+        AB: DeviceRepr + ValidAsZeroBits,
+        CT: DeviceRepr + ValidAsZeroBits,
+    {
+        const ENUM_ITERS: u32 = 3;
+        const WARMUP_ITERS: u32 = 10;
+        /// Per-shape wall budget for the whole phase (enumeration scan +
+        /// candidate timing). Bounds the diagnostic overhead so an
+        /// auto-optimizer worker stays far inside the parent's
+        /// `timeout_loops x 15s` in-test timeout budget.
+        const ENUM_WALL_BUDGET_SECS: f64 = 15.0;
+        let deadline = Instant::now() + std::time::Duration::from_secs_f64(ENUM_WALL_BUDGET_SECS);
+        let stream = self.stream_for_lane(0).clone();
+        let alpha_f: f32 = 1.0;
+        let beta_f: f32 = 0.0;
+        let alpha_d: f64 = 1.0;
+        let beta_d: f64 = 0.0;
+        let alpha_i: i32 = 1;
+        let beta_i: i32 = 0;
+        let (alpha_ptr, beta_ptr): (*const std::ffi::c_void, *const std::ffi::c_void) = match dtype
+        {
+            LtDtype::Int8 | LtDtype::Int4 => (
+                (&alpha_i as *const i32) as *const _,
+                (&beta_i as *const i32) as *const _,
+            ),
+            LtDtype::F64 => (
+                (&alpha_d as *const f64) as *const _,
+                (&beta_d as *const f64) as *const _,
+            ),
+            _ => (
+                (&alpha_f as *const f32) as *const _,
+                (&beta_f as *const f32) as *const _,
+            ),
+        };
+        let (a_ptr, _ga) = a.device_ptr(&stream);
+        let (b_ptr, _gb) = b.device_ptr(&stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&stream);
+        let sa = scale_a.map(|s| s.device_ptr(&stream));
+        let sb = scale_b.map(|s| s.device_ptr(&stream));
+        let sa_ptr = sa
+            .as_ref()
+            .map_or(std::ptr::null::<std::ffi::c_void>(), |(p, _)| {
+                *p as *const std::ffi::c_void
+            });
+        let sb_ptr = sb
+            .as_ref()
+            .map_or(std::ptr::null::<std::ffi::c_void>(), |(p, _)| {
+                *p as *const std::ffi::c_void
+            });
+        let sa_arg = scale_a.is_some().then_some(sa_ptr);
+        let sb_arg = scale_b.is_some().then_some(sb_ptr);
+        // DVFS warmup on the heuristic's top pick (plan exists — the caller
+        // only reaches here with candidates > 0), so every candidate is
+        // timed at sustained clocks.
+        for _ in 0..WARMUP_ITERS {
+            self.lt_for_lane_mut(0).launch(
+                &stream,
+                key,
+                0,
+                a_ptr as *const _,
+                b_ptr as *const _,
+                c_ptr as *mut _,
+                sa_arg,
+                sb_arg,
+                alpha_ptr,
+                beta_ptr,
+            )?;
+        }
+        stream
+            .synchronize()
+            .map_err(|err| BackendError::Other(err.to_string()))?;
+        let (cands, checked) = self
+            .lt_for_lane_mut(0)
+            .enumerate_candidates(key, cap, deadline)?;
+        println!(
+            "[GEMM-LT] enumerate: {checked} combos checked, {} runnable (cap {cap}, wall budget \
+             {ENUM_WALL_BUDGET_SECS:.0}s); {ENUM_ITERS} iters each after {WARMUP_ITERS}-iter \
+             warmup:",
+            cands.len()
+        );
+        let mut rows: Vec<(f64, usize, &str)> = Vec::with_capacity(cands.len());
+        for (i, cand) in cands.iter().enumerate() {
+            if Instant::now() >= deadline {
+                println!(
+                    "[GEMM-LT] enumerate: wall budget reached; timed {}/{} runnable configs",
+                    i,
+                    cands.len()
+                );
+                break;
+            }
+            // One warmup launch, then the timed window.
+            self.lt_for_lane_mut(0).launch_algo(
+                &stream,
+                key,
+                &cand.algo,
+                a_ptr as *const _,
+                b_ptr as *const _,
+                c_ptr as *mut _,
+                sa_arg,
+                sb_arg,
+                alpha_ptr,
+                beta_ptr,
+            )?;
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let start = Instant::now();
+            for _ in 0..ENUM_ITERS {
+                self.lt_for_lane_mut(0).launch_algo(
+                    &stream,
+                    key,
+                    &cand.algo,
+                    a_ptr as *const _,
+                    b_ptr as *const _,
+                    c_ptr as *mut _,
+                    sa_arg,
+                    sb_arg,
+                    alpha_ptr,
+                    beta_ptr,
+                )?;
+            }
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let tflops = if elapsed > 0.0 {
+                2.0 * (key.size as f64).powi(3) * ENUM_ITERS as f64 / elapsed / 1e12
+            } else {
+                0.0
+            };
+            println!(
+                "[GEMM-LT]   e#{i:02}: {tflops:8.2} TFLOPS | ws={:5.1}MiB | {}",
+                cand.workspace as f64 / (1024.0 * 1024.0),
+                cand.cfg
+            );
+            rows.push((tflops, cand.workspace, cand.cfg.as_str()));
+        }
+        rows.sort_by(|x, y| y.0.total_cmp(&x.0));
+        if let Some((tflops, _, cfg)) = rows.first() {
+            let heuristic = self
+                .lt_for_lane(0)
+                .algo_config_at(key, 0)
+                .unwrap_or_else(|| "n/a".to_string());
+            let summary = format!(
+                "enumerate {} {}x{}: best {tflops:.2} TFLOPS ({}); {} runnable/{} checked; \
+                 heuristic #0: {}",
+                key.dtype.name(),
+                key.size,
+                key.size,
+                cfg,
+                cands.len(),
+                checked,
+                heuristic
+            );
+            println!("[GEMM-LT] {summary}");
+            self.gemm_algo_reports.push(summary);
         }
         Ok(())
     }
