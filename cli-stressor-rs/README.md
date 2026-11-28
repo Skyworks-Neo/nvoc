@@ -207,6 +207,8 @@ burst_iters = 64
 | `--gemm-classic-algo-list` | 首遇形状对经典路径算法园计时打表（Turing 及更老架构生效；驱动拒绝的索引自动跳过；计入诊断时钟） |
 | `--gemm-classic-algo <N>` | 钉住经典路径算法：0–23 普通、99 default-tensor、100–115 tensor op（仅 sm_75 及更老生效，sm_80+ 被 CUDA 文档明确忽略；`--gemm-legacy-cublas` 下整条 op 走 gemm_ex+钉选算法） |
 | `--memcpy-alignment-probe` | memcpy DtoD 非对齐探针：首遇每个尺寸扫 0/1/2/4/8/16/32/64/128 字节偏移打 GB/s 表（走遍驱动拷贝核变体与 CE/SM 分派；断崖=切换点，SM 空转的平台=拷贝引擎；计入诊断时钟） |
+| `--intalu-mode <MODE>` | IntAlu 数据通路选择：`both`（MAD 链 + 1 个 DP4A dot，默认/历史行为）| `mad`（纯 MAD 链，各代一致）| `dp4a`（4 项操作数交换 DP4A 模式，压 INT8 dot 单元，Pascal+）| `mixed`（mad/dp4a kernel 逐 burst 迭代交替，写独立缓冲各按自己的参考校验）。MIX 行以 `p=INT8(dp4a)` 形式标注 |
+| `--stream-mode 4-8` 配合 | 多 lane op 后打印 `[LANES] N lanes | <类型> | s1/s2/.../sN TFLOPS | total X`（CUDA event 逐 lane 计时；`NVOC_NO_LANE_EVENTS=1` 可跳过）。**已知病态**：Turing cublasLt 12.4.2 上 **恰好 4096×4 lane** 的 Lt FP16 并发（含 splitk=2+INPLACE 候选）会死锁——4095/4097/8192×4 与 2-3 lane 均不触发；非对齐尺寸把启发式候选从 6 剪到 3（16B 对齐条件），病态候选被剪掉即不触发。父进程超时会把死锁正确归类为不稳定 |
 | `--fp8-fast-accum` | FP8 启用 `CUBLASLT_MATMUL_DESC_FAST_ACCUM`（更快但大 K 相对误差累积 10–15%；默认分段累加精度安全） |
 | `--gpu-generate` | FP8/FP4 操作数改由 NVRTC fill kernel 直接在显存生成（均匀 [-2,2] → kernel 内 RN-even 量化，零 H2D、零 host gap）；默认主机端生成 + rayon 并行量化（O(1) 位运算编解码） |
 
@@ -440,6 +442,8 @@ All FP precisions plus INT8/INT4 GEMM stress default to **cublasLt** (semantical
 | `--gemm-classic-algo-list` | Time the classic-path algorithm zoo at the first encounter of each shape (effective on Turing and older; driver-rejected indices skip silently; billed to the diagnostic clock) |
 | `--gemm-classic-algo <N>` | Pin the classic GEMM algorithm: 0-23 plain, 99 default-tensor, 100-115 tensor ops (only effective on sm_75 and older — ignored per the CUDA docs on sm_80+; with `--gemm-legacy-cublas` the whole op routes through gemm_ex with the pinned algo) |
 | `--memcpy-alignment-probe` | Memcpy DtoD alignment probe: sweep 0/1/2/4/8/16/32/64/128-byte offsets at the first encounter of each size and print a GB/s table (walks the driver's copy-kernel variants and CE-vs-SM dispatch; cliffs = switch points, a plateau with idle SMs = the copy engine; billed to the diagnostic clock) |
+| `--intalu-mode <MODE>` | IntAlu datapath selection: `both` (MAD chain + one DP4A dot, default/historical) | `mad` (pure MAD chain, identical on every generation) | `dp4a` (four-term operand-swap pattern, hammers the INT8 dot units, Pascal+) | `mixed` (alternates mad/dp4a kernels per burst iteration into separately verified buffers). The MIX line annotates the mode as `p=INT8(dp4a)` |
+| `--stream-mode 4-8` companion | Multi-lane ops print `[LANES] N lanes | <dtype> | s1/s2/.../sN TFLOPS | total X` (per-lane CUDA event timing; `NVOC_NO_LANE_EVENTS=1` skips it). **Known pathology**: on Turing cublasLt 12.4.2, **exactly 4096×4 lanes** of concurrent Lt FP16 (a splitk=2+INPLACE shape among the candidates) deadlocks — 4095/4097/8192×4 and 2-3 lanes never trigger; odd sizes prune the heuristic inventory 6→3 (16B alignment condition), removing the offending candidate. A parent timeout classifies the wedge as unstable, which is the correct semantics |
 | `--fp8-fast-accum` | FP8 uses `CUBLASLT_MATMUL_DESC_FAST_ACCUM` (faster but 10–15% relative error at large K; default is the precision-safe segmented accumulate) |
 | `--gpu-generate` | FP8/FP4 operands come straight from NVRTC fill kernels in VRAM (uniform [-2,2] → in-kernel RN-even quantization; zero H2D, zero host gap); the default host path quantizes in parallel with O(1) bit-math codecs |
 

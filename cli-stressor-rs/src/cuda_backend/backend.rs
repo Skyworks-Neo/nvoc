@@ -533,6 +533,10 @@ impl Backend for CudaBackend {
         CudaBackend::take_lane_report(self)
     }
 
+    fn intalu_mode_label(&self) -> &str {
+        self.intalu_mode.as_str()
+    }
+
     fn supports_precision(&self, spec: &PrecisionSpec) -> Result<(), String> {
         self.info.supports_precision(spec)
     }

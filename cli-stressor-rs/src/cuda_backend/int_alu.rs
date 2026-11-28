@@ -24,8 +24,8 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, LaunchConfig, PushKe
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use cli_stressor_rs::{
-    BackendError, DeviceInfo, IntAluMode, PrecisionKind, PrecisionSpec, StreamMode, VerifyConfig,
-    fill_random_i32, intalu_ref_element_terms,
+    BackendError, DeviceInfo, IntAluMode, KernelType, PrecisionKind, PrecisionSpec, StreamMode,
+    VerifyConfig, estimate_kernel_work_flops, fill_random_i32, intalu_ref_element_terms,
 };
 
 use super::backend::CudaBackend;
@@ -300,6 +300,11 @@ impl CudaBackend {
                 .map_err(|err| BackendError::Other(err.to_string()))?;
         }
 
+        let mut lane_events = if lane_count > 1 {
+            Some(self.lane_events_start(lane_count)?)
+        } else {
+            None
+        };
         let op_start = Instant::now();
         for _ in 0..burst_iters {
             for (vi, vfn) in variant_fns.iter().enumerate() {
@@ -322,6 +327,15 @@ impl CudaBackend {
             self.stream_for_lane(lane)
                 .synchronize()
                 .map_err(|err| BackendError::Other(err.to_string()))?;
+        }
+        if let Some(pairs) = lane_events.as_mut()
+            && let Some(report) = self.lane_events_finish(
+                pairs,
+                estimate_kernel_work_flops(KernelType::IntAlu, size, burst_iters) as f64,
+                spec.name,
+            )?
+        {
+            self.set_lane_report(report);
         }
 
         // Ride-on-load check: gather sampled (input_a, input_b, output)

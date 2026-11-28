@@ -479,6 +479,11 @@ pub trait Backend {
     fn take_lane_report(&self) -> Option<String> {
         None
     }
+
+    /// Mode label for intalu ops (`--intalu-mode`), shown in the MIX line.
+    fn intalu_mode_label(&self) -> &str {
+        "both"
+    }
     /// Resident-block periodic check (called per dispatch-loop op; the engine
     /// self-throttles to one check per interval).
     fn verify_tick(&self, _interval_s: f64) {}
@@ -1784,7 +1789,7 @@ fn choose_kernel_type(mixture: &[KernelMixtureEntry], rng: &mut StdRng) -> Kerne
         .unwrap_or(KernelType::Gemm)
 }
 
-fn estimate_kernel_work_flops(kind: KernelType, size: usize, burst_iters: u32) -> u128 {
+pub fn estimate_kernel_work_flops(kind: KernelType, size: usize, burst_iters: u32) -> u128 {
     let n = size as u128;
     let iters = burst_iters as u128;
     match kind {
@@ -1988,6 +1993,7 @@ pub fn run_stress_for_precision<B: Backend>(
     // listing/enumeration must not consume the precision's stressing time).
     let mut diag_s = 0.0f64;
     while start.elapsed().as_secs_f64() - diag_s < config.duration_s {
+        let lane_mul = effective_config.stream_mode.stream_count();
         if let Some(ref flag) = abort_flag
             && flag.load(Ordering::SeqCst)
         {
@@ -2068,7 +2074,8 @@ pub fn run_stress_for_precision<B: Backend>(
             break;
         }
 
-        let flops = estimate_kernel_work_flops(kernel_kind, size, params.burst_iters) as f64;
+        let flops = estimate_kernel_work_flops(kernel_kind, size, params.burst_iters) as f64
+            * lane_mul as f64;
         let inst_tflops = if op_elapsed > 0.0 {
             flops / op_elapsed / 1e12
         } else {
@@ -2082,7 +2089,11 @@ pub fn run_stress_for_precision<B: Backend>(
             elapsed_total,
             effective_config.duration_s,
             kernel_kind.as_str(),
-            op_spec.name,
+            if kernel_kind == KernelType::IntAlu {
+                format!("{}({})", op_spec.name, backend.intalu_mode_label())
+            } else {
+                op_spec.name.to_string()
+            },
             size,
             inst_tflops
         );
@@ -2092,7 +2103,8 @@ pub fn run_stress_for_precision<B: Backend>(
         }
 
         result.iterations += params.burst_iters as u64;
-        result.total_flops += estimate_kernel_work_flops(kernel_kind, size, params.burst_iters);
+        result.total_flops +=
+            estimate_kernel_work_flops(kernel_kind, size, params.burst_iters) * lane_mul as u128;
         result.compute_s += op_elapsed;
         result.elapsed_s = elapsed_total;
         if result.compute_s > 0.0 {
@@ -2245,6 +2257,7 @@ pub fn run_stress_mixed<B: Backend>(
     // time (the run simply lasts duration + diagnostics in wall terms).
     let mut diag_s = 0.0f64;
     while start.elapsed().as_secs_f64() - diag_s < config.duration_s {
+        let lane_mul = effective_config.stream_mode.stream_count();
         if let Some(ref flag) = abort_flag
             && flag.load(Ordering::SeqCst)
         {
@@ -2404,7 +2417,8 @@ pub fn run_stress_mixed<B: Backend>(
             }
         }
 
-        let flops = estimate_kernel_work_flops(kernel_kind, size, params.burst_iters) as f64;
+        let flops = estimate_kernel_work_flops(kernel_kind, size, params.burst_iters) as f64
+            * lane_mul as f64;
         let inst_tflops = if op_elapsed > 0.0 {
             flops / op_elapsed / 1e12
         } else {
@@ -2417,7 +2431,11 @@ pub fn run_stress_mixed<B: Backend>(
             elapsed_total,
             effective_config.duration_s,
             kernel_kind.as_str(),
-            op_spec.name,
+            if kernel_kind == KernelType::IntAlu {
+                format!("{}({})", op_spec.name, backend.intalu_mode_label())
+            } else {
+                op_spec.name.to_string()
+            },
             size,
             inst_tflops
         );
@@ -2429,9 +2447,10 @@ pub fn run_stress_mixed<B: Backend>(
         if let Some(idx) = index_by_name.get(op_spec.name) {
             let result = &mut results[*idx];
             result.iterations += params.burst_iters as u64;
-            result.total_flops += estimate_kernel_work_flops(kernel_kind, size, params.burst_iters);
+            result.total_flops += estimate_kernel_work_flops(kernel_kind, size, params.burst_iters)
+                * lane_mul as u128;
             result.compute_s += op_elapsed;
-            result.elements_produced += (size * size) as u64;
+            result.elements_produced += (size * size) as u64 * lane_mul as u64;
             if result.compute_s > 0.0 {
                 result.tflops = (result.total_flops as f64 / result.compute_s) / 1e12;
             }

@@ -409,7 +409,11 @@ impl CudaBackend {
                 .map_err(|err| BackendError::Other(err.to_string()))?;
         }
         if let Some(pairs) = lane_events.as_mut()
-            && let Some(report) = self.lane_events_finish(pairs, size, burst_iters, dtype.name())?
+            && let Some(report) = self.lane_events_finish(
+                pairs,
+                2.0 * (size as f64).powi(3) * burst_iters as f64,
+                dtype.name(),
+            )?
         {
             self.set_lane_report(report);
         }
@@ -439,7 +443,7 @@ impl CudaBackend {
     /// report can print speed_i/.../speed_total: the lanes run concurrently,
     /// so host wall time alone only yields the aggregate. Returns per-lane
     /// event pairs with the start events recorded on every lane's stream.
-    fn lane_events_start(
+    pub(super) fn lane_events_start(
         &self,
         lane_count: usize,
     ) -> Result<Vec<(cudarc::driver::sys::CUevent, cudarc::driver::sys::CUevent)>, BackendError>
@@ -466,11 +470,10 @@ impl CudaBackend {
     /// `[LANES]` report from the per-lane elapsed times. `lane_flops[i]` is
     /// the work lane i did in the burst window; the report unit is TFLOPS.
     /// Single-lane runs skip the report (the MIX line already carries it).
-    fn lane_events_finish(
+    pub(super) fn lane_events_finish(
         &self,
         pairs: &mut [(cudarc::driver::sys::CUevent, cudarc::driver::sys::CUevent)],
-        size: usize,
-        burst_iters: u32,
+        flops_per_lane: f64,
         dtype_name: &str,
     ) -> Result<Option<String>, BackendError> {
         use cudarc::driver::result::event;
@@ -495,7 +498,7 @@ impl CudaBackend {
                 .map_err(|err| BackendError::Other(err.to_string()))?;
             let secs = ms as f64 / 1000.0;
             let tflops = if secs > 0.0 {
-                2.0 * (size as f64).powi(3) * burst_iters as f64 / secs / 1e12
+                flops_per_lane / secs / 1e12
             } else {
                 0.0
             };
@@ -509,10 +512,8 @@ impl CudaBackend {
             }
         }
         Ok(Some(format!(
-            "{} lanes | {}x{} {} | {} TFLOPS | total {:.2} TFLOPS",
+            "{} lanes | {} | {} TFLOPS | total {:.2} TFLOPS",
             pairs.len(),
-            size,
-            size,
             dtype_name,
             parts.join("/"),
             sum
@@ -1111,7 +1112,11 @@ impl CudaBackend {
                 .map_err(|err| BackendError::Other(err.to_string()))?;
         }
         if let Some(pairs) = lane_events.as_mut()
-            && let Some(report) = self.lane_events_finish(pairs, size, burst_iters, dtype_name)?
+            && let Some(report) = self.lane_events_finish(
+                pairs,
+                2.0 * (size as f64).powi(3) * burst_iters as f64,
+                dtype_name,
+            )?
         {
             self.set_lane_report(report);
         }
