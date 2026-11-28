@@ -10,8 +10,8 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use half::{bf16, f16};
 
 use cli_stressor_rs::{
-    Backend, BackendError, DetectorStats, DeviceInfo, HostMatrix, KernelPathRequest, KernelType,
-    MemMode, PrecisionKind, PrecisionSpec, SdcTickEvent, resident_words_for_l2,
+    Backend, BackendError, DetectorStats, DeviceInfo, HostMatrix, IntAluMode, KernelPathRequest,
+    KernelType, MemMode, PrecisionKind, PrecisionSpec, SdcTickEvent, resident_words_for_l2,
 };
 
 use super::atomic::build_atomic_kernel;
@@ -74,6 +74,14 @@ pub struct CudaBackend {
     pub(super) atomic_fn: Option<CudaFunction>,
     pub(super) _intalu_module: Option<Arc<CudaModule>>,
     pub(super) intalu_fn: Option<CudaFunction>,
+    pub(super) _intalu_mad_module: Option<Arc<CudaModule>>,
+    pub(super) intalu_mad_fn: Option<CudaFunction>,
+    pub(super) _intalu_dp4a_module: Option<Arc<CudaModule>>,
+    pub(super) intalu_dp4a_fn: Option<CudaFunction>,
+    /// `--intalu-mode`: datapath selection for the intalu stress path.
+    pub(super) intalu_mode: IntAluMode,
+    /// Per-lane speed report from the last op (drained by the stress loop).
+    pub(super) lane_report: std::cell::RefCell<Option<String>>,
     /// Ride-on-load verification engine (None when NVRTC build failed).
     pub(super) verify: Option<VerifyEngine>,
     /// Highest-priority stream the resident tick runs on (falls back to the
@@ -273,7 +281,15 @@ impl CudaBackend {
             .iter()
             .map(|aux_stream| LtLane::new(aux_stream, lt_sm_major, LtOptions::default()))
             .collect::<Result<Vec<_>, BackendError>>()?;
-        let (intalu_module, intalu_fn) = match super::int_alu::build_intalu_kernel(&ctx, &info) {
+        // Three intalu variants (terms = DP4A folds after the MAD chain):
+        // `both` is the historical default, `mad`/`dp4a` serve
+        // `--intalu-mode` selection. Build failures disable the path quietly
+        // per variant.
+        let (intalu_module, intalu_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_BOTH,
+        ) {
             Ok((module, func)) => (Some(module), Some(func)),
             Err(err) => {
                 println!(
@@ -282,6 +298,22 @@ impl CudaBackend {
                 );
                 (None, None)
             }
+        };
+        let (intalu_mad_module, intalu_mad_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_MAD,
+        ) {
+            Ok((module, func)) => (Some(module), Some(func)),
+            Err(_) => (None, None),
+        };
+        let (intalu_dp4a_module, intalu_dp4a_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_DP4A,
+        ) {
+            Ok((module, func)) => (Some(module), Some(func)),
+            Err(_) => (None, None),
         };
         // Ride-on-load verification engine (up to 3 lanes share the reports).
         // Address-walk slab is OPT-IN via --verify-slab (enable_verify_slab
@@ -343,6 +375,12 @@ impl CudaBackend {
             atomic_fn,
             _intalu_module: intalu_module,
             intalu_fn,
+            _intalu_mad_module: intalu_mad_module,
+            intalu_mad_fn,
+            _intalu_dp4a_module: intalu_dp4a_module,
+            intalu_dp4a_fn,
+            intalu_mode: IntAluMode::Both,
+            lane_report: std::cell::RefCell::new(None),
             verify,
             verify_stream,
             mem_mode,
@@ -396,6 +434,20 @@ impl CudaBackend {
     /// `--memcpy-alignment-probe` wiring.
     pub fn configure_memcpy_probe(&mut self, enabled: bool) {
         self.memcpy_probe = enabled;
+    }
+    /// `--intalu-mode` wiring.
+    pub fn configure_intalu_mode(&mut self, mode: IntAluMode) {
+        self.intalu_mode = mode;
+    }
+
+    /// Store the per-lane speed report for the stress loop to print.
+    pub(super) fn set_lane_report(&self, report: String) {
+        *self.lane_report.borrow_mut() = Some(report);
+    }
+
+    /// Drain the per-lane speed report (resets to None).
+    pub fn take_lane_report(&self) -> Option<String> {
+        self.lane_report.borrow_mut().take()
     }
 
     /// Drain the accumulated diagnostic time (seconds; resets the counter).
@@ -475,6 +527,10 @@ impl Backend for CudaBackend {
 
     fn take_diagnostic_secs(&self) -> f64 {
         CudaBackend::take_diagnostic_secs(self)
+    }
+
+    fn take_lane_report(&self) -> Option<String> {
+        CudaBackend::take_lane_report(self)
     }
 
     fn supports_precision(&self, spec: &PrecisionSpec) -> Result<(), String> {

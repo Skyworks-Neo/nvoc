@@ -39,7 +39,7 @@ pub mod verify;
 pub use verify::{
     DetectorStats, GemmStats, SampleStats, SdcEvent, SdcTickEvent, SelfTestCheck, SelfTestReport,
     VerdictClass, VerifyConfig, VerifyReport, classify, dp4a_ref, intalu_ref_element,
-    vexpected_host, vhash32,
+    intalu_ref_element_terms, vexpected_host, vhash32,
 };
 
 // Duty-cycle power pulsing (MODS VkStressPulse borrow): pure schedule math,
@@ -474,6 +474,11 @@ pub trait Backend {
     fn take_diagnostic_secs(&self) -> f64 {
         0.0
     }
+    /// Per-lane speed report from the last op, if the backend measures it
+    /// (multi-stream GEMM brackets each lane with CUDA events). Default: none.
+    fn take_lane_report(&self) -> Option<String> {
+        None
+    }
     /// Resident-block periodic check (called per dispatch-loop op; the engine
     /// self-throttles to one check per interval).
     fn verify_tick(&self, _interval_s: f64) {}
@@ -897,6 +902,45 @@ pub fn parse_kernel_param_overrides(raw: &str) -> Result<Vec<KernelParamOverride
         out.push(item);
     }
     Ok(out)
+}
+
+/// Integer-ALU datapath selection (`--intalu-mode`). The intalu kernel is a
+/// 32-iteration int32 MAD chain with a compile-time-selected number of INT8
+/// DP4A dot terms folded in afterwards: `both` (default) folds one term, the
+/// historical shape; `mad` folds none (pure MAD-chain stress, identical on
+/// every generation); `dp4a` folds the four-term operand-swap pattern
+/// (Pascal+; auto-degrades to the MAD chain on older targets); `mixed`
+/// alternates the MAD-only and DP4A-heavy kernels per burst iteration into
+/// separate output buffers so each lane's output stays reference-checkable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntAluMode {
+    Both,
+    Mad,
+    Dp4a,
+    Mixed,
+}
+
+impl IntAluMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "both" => Ok(Self::Both),
+            "mad" => Ok(Self::Mad),
+            "dp4a" => Ok(Self::Dp4a),
+            "mixed" => Ok(Self::Mixed),
+            other => Err(format!(
+                "unsupported intalu mode: {other}, expected both|mad|dp4a|mixed"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Mad => "mad",
+            Self::Dp4a => "dp4a",
+            Self::Mixed => "mixed",
+        }
+    }
 }
 
 pub fn parse_stream_mode(raw: &str) -> Result<StreamMode, String> {
@@ -2043,6 +2087,10 @@ pub fn run_stress_for_precision<B: Backend>(
             inst_tflops
         );
 
+        if let Some(report) = backend.take_lane_report() {
+            println!("[LANES] {}", report);
+        }
+
         result.iterations += params.burst_iters as u64;
         result.total_flops += estimate_kernel_work_flops(kernel_kind, size, params.burst_iters);
         result.compute_s += op_elapsed;
@@ -2373,6 +2421,10 @@ pub fn run_stress_mixed<B: Backend>(
             size,
             inst_tflops
         );
+
+        if let Some(report) = backend.take_lane_report() {
+            println!("[LANES] {}", report);
+        }
 
         if let Some(idx) = index_by_name.get(op_spec.name) {
             let result = &mut results[*idx];

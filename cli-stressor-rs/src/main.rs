@@ -432,6 +432,14 @@ struct Args {
 
     #[arg(
         long,
+        value_name = "MODE",
+        default_value = "both",
+        help = "Integer-ALU datapath selection: both (MAD chain + one DP4A dot, default) | mad (pure MAD chain, identical on every generation) | dp4a (four-term operand-swap DP4A pattern, hammers the INT8 dot units on Pascal+) | mixed (alternates mad/dp4a kernels per burst iteration into separate verified buffers)"
+    )]
+    intalu_mode: String,
+
+    #[arg(
+        long,
         help = "FP8 GEMM uses CUBLASLT_MATMUL_DESC_FAST_ACCUM (faster but loosely accumulating at large K; default is the segmented-accumulate path)"
     )]
     fp8_fast_accum: bool,
@@ -2125,6 +2133,11 @@ pub fn run_from_args() {
     }
     backend.configure_classic_gemm(args.gemm_classic_algo, args.gemm_classic_algo_list);
     backend.configure_memcpy_probe(args.memcpy_alignment_probe);
+    let intalu_mode = cli_stressor_rs::IntAluMode::parse(&args.intalu_mode).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(2);
+    });
+    backend.configure_intalu_mode(intalu_mode);
     if args.gpu_generate
         && let Err(err) = backend.enable_gpu_generate()
     {
