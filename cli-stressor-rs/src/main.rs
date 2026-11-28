@@ -414,13 +414,13 @@ struct Args {
     #[arg(
         long,
         value_name = "N",
-        help = "Pin the classic-cublas GEMM algorithm (Turing and older only): 0-23 plain, 99 default-tensor, 100-115 tensor ops; requires --gemm-legacy-cublas"
+        help = "Pin the classic-cublas GEMM algorithm (Turing and older only): 0-23 plain, 99 default-tensor, 100-115 tensor ops; implies --gemm-legacy-cublas"
     )]
     gemm_classic_algo: Option<i32>,
 
     #[arg(
         long,
-        help = "Time the classic-cublas GEMM algorithm zoo at the first encounter of each shape (Turing and older only; requires --gemm-legacy-cublas)"
+        help = "Time the classic-cublas GEMM algorithm zoo at the first encounter of each shape (Turing and older only; implies --gemm-legacy-cublas)"
     )]
     gemm_classic_algo_list: bool,
 
@@ -2094,6 +2094,16 @@ pub fn run_from_args() {
             std::process::exit(1);
         }
     };
+    // The classic-algo flags are definitionally about the classic
+    // cublasGemmEx path: they imply --gemm-legacy-cublas rather than
+    // demanding it (or silently no-oping on the Lt lane).
+    let classic_requested = args.gemm_classic_algo.is_some() || args.gemm_classic_algo_list;
+    let legacy_cublas = args.gemm_legacy_cublas || classic_requested;
+    if classic_requested && !args.gemm_legacy_cublas {
+        println!(
+            "[GEMM-CLASSIC] --gemm-classic-algo/-list imply --gemm-legacy-cublas (they drive the classic cublasGemmEx path)"
+        );
+    }
     // cublasLt GEMM lane behavior (algo report/pinning/listing + legacy
     // escape hatch); pure-additive flags, safe for the worker protocol.
     backend.configure_gemm_lt(
@@ -2101,7 +2111,7 @@ pub fn run_from_args() {
         args.gemm_algo_index,
         args.gemm_algo_list,
         args.gemm_algo_enumerate,
-        args.gemm_legacy_cublas,
+        legacy_cublas,
         args.fp8_fast_accum,
     );
     if let Some(idx) = args.gemm_classic_algo
