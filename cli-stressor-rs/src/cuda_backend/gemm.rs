@@ -827,8 +827,10 @@ impl CudaBackend {
 
     /// Classic `cublasGemmEx` algorithm index → enum. Values verified against
     /// the cudarc bindings: ALGO0..23 = 0..23, DEFAULT_TENSOR_OP = 99,
-    /// ALGO0..15_TENSOR_OP = 100..115. These indices only select kernels on
-    /// sm_75 and older — sm_80+ ignores them (CUDA docs).
+    /// ALGO0..15_TENSOR_OP = 100..115. The CUDA docs claim sm_80+ ignores
+    /// the index; empirically every index is accepted on Blackwell (INT8 zoo
+    /// converges to ~270-294 TOPS clusters, DEFAULT in the best one; ~2.3x
+    /// below the Lt lane), while Turing shows wide per-index spreads.
     fn classic_algo_from_index(idx: i32) -> Option<cublas_sys::cublasGemmAlgo_t> {
         if idx == -1 || (0..=23).contains(&idx) || (99..=115).contains(&idx) {
             // SAFETY: the bindgen enum is repr(u32) and idx is within the
