@@ -153,7 +153,12 @@ impl CudaBackend {
         // API use: the versions/dlls lines below then report exactly the
         // preloaded files, and cudarc's name-based lookups hit them.
         if let Some(dir) = super::lib_provision::prepare(dll)? {
-            println!("[CUDA] dll provision: preloaded from {}", dir.display());
+            // Windows: the DLLs were LoadLibrary'd by absolute path. Linux:
+            // nothing is preloaded in-process (prepare printed the
+            // LD_LIBRARY_PATH setup hints) — skip the misleading line.
+            if cfg!(windows) {
+                println!("[CUDA] lib provision: preloaded from {}", dir.display());
+            }
         }
         unsafe {
             let res = cuda_sys::cuInit(0);
