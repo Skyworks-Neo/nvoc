@@ -657,9 +657,23 @@ pub fn prepare(provision: &CudaLibProvision) -> Result<Option<PathBuf>, BackendE
                 );
             } else {
                 println!(
-                    "[CUDA] lib provision: libraries cached in {} - run with LD_LIBRARY_PATH=\"{}:$LD_LIBRARY_PATH\"",
-                    d.display(),
+                    "[CUDA] lib provision: libraries cached in {} - Linux has no in-process preload, point the loader at them:",
                     d.display()
+                );
+                println!(
+                    "[CUDA] lib provision:   bash/zsh: LD_LIBRARY_PATH=\"{0}:$LD_LIBRARY_PATH\" <command>",
+                    d.display()
+                );
+                println!(
+                    "[CUDA] lib provision:   fish:     env LD_LIBRARY_PATH=\"{0}:$LD_LIBRARY_PATH\" <command>",
+                    d.display()
+                );
+                println!(
+                    "[CUDA] lib provision:   persist:  set -x LD_LIBRARY_PATH {0} $LD_LIBRARY_PATH  (fish: config.fish)",
+                    d.display()
+                );
+                println!(
+                    "[CUDA] lib provision: without this the system-installed cublasLt/nvrtc are used instead (compare [CUDA] versions to tell which)"
                 );
             }
             Some(d)
