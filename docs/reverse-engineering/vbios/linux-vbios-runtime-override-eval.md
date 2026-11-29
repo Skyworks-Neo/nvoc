@@ -405,3 +405,20 @@ RM 完整提取的 vBIOS 镜像**（与 Linux `kvbiosExtractVbiosFromRom` 同一
 size 校验点定位转为学术问题（阶梯已双分支覆盖），7 处 stamp 候选
 （rva 0x195e1/0x1a25f/0x3d6bba/0x3f1891/0x3f3cfd/0xaae40f/0xb650f6，
 nvlddmkm 621）留 idalib 会话。
+
+### 9.8 两套坐标系（第二十五轮终，GA106 Bit Offset 434 实证）
+
+NVAPI 镜像是 **rebased 提取**（legacy image @ 0x0，flash 前缀被剥——
+GA106 前缀 0x9200、GB206 前缀 0x35400；Linux RM 同逻辑
+`src.baseOffset = pciOffset`），nvflash/sysfs 是 **flash 全量布局**。
+偏移坐标系随布局而变，车道一致性地图：
+
+| 车道 | patch 偏移基准 | 消费端基准 | 自洽 |
+|---|---|---|---|
+| romOverrideNN fragment（--mode patch） | live image（rebased） | 驱动 shadow = 驱动自己的提取（rebased） | ✓ 构造自洽（mVolt 同源可用即旁证） |
+| `vbios` REG_BINARY 整镜像（--mode file --image） | 所给 dump（flash 布局） | 消费端自行解析链（vix 实证带前缀可用） | ✓ |
+| Linux GSP payload | dump（flash 布局）内偏移 | GSP 解析器自行 skip 前缀 | ✓ |
+
+**唯一危险动作 = 跨布局搬偏移**（nvflash dump 上量的偏移塞进 fragment
+车道 → 整体错位一个前缀）。nvoc 现有车道内置基准，按现有用法安全；
+手工搬移时 GA106 需减 0x9200、GB206 减 0x35400（或反之加回）。
