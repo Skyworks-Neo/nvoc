@@ -475,3 +475,38 @@ vBIOS override 全车道（评估与勘误见
 - **待用户机闭环**：build-vbios-module（真编译）→ set-vbios-payload
   → journalctl/nvidia-smi 判决 → 热换实验 → reset 回退；Ada/Ampere
   representation 车道、4094B 参数扩容（>6 卡）、Pascal（真刷）留后续。
+
+## 18. clamp 全拆 + --auto-apply + 驱动版本考古（2026-11-29 第二十四轮）
+
+- **用户裁定：数值安全 clamp 一律不做**（专业超频，GSP 接受能驱动起来就
+  放行；GSP 拒 = 回落 stock = 安全失败）。落地：payload 构建全部预检降级
+  为 warning（PCI ID 不符/族越界/超 512 KiB/裁切后多镜像都放行），
+  `--payload` 字节原样直通只对账；CLI 两侧 6 处 clamp 拆除（thermal-temps
+  sane 范围、pascal-p0/ladder 100..5000、fan-max 0..100——只留 u8/u16/u32
+  编码域硬约束）；3x 电压墙 "below the wall's existing min clamp" 值序
+  拒绝拆除（gb20x 无此 clamp）。
+- **--auto-apply（Linux 版）落地**：应用后轮询
+  `/proc/driver/nvidia/gpus/<bdf>` 回归（500ms×20 = 10s，先睡后查），
+  超时 = 自动还原**本次指令**的 payload/conf 更改（旧字节/旧 conf 回写 +
+  二次 reinit）——Windows --auto-apply 的"只回退本次"语义。补齐失败三级
+  中的第③级网（GSP init 崩）；①②级（host 拒收/固件拒收）本来就开机
+  自动回落 stock（patch 源码保证）。假机双路径测试（成功保持更改 /
+  失败还原旧 conf + 删新 payload）。
+- **Linux 失败表现定案（对照 Windows code 43）**：无 code 43。三级失败 =
+  ①host 拒收（patch `done:` 块 → "rejected override; using stock VBIOS"
+  日志，boot args 照常 NV_OK，驱动带 stock 正常起）→ ②GSP 固件拒收
+  （预期静默回落）→ ③GSP init 崩（卡从 /proc/driver/nvidia/gpus 消失 +
+  nvidia-smi 无设备，显示黑屏 SSH 可用）。人工阶梯：reset-vbios-payload
+  reload / GRUB `e` 加 `nvidia.NVreg_RegistryDwords=RmLinuxVbiosOverrideDisable=1`
+  （patch 首检 kill switch）/ module_blacklist=nvidia,…；断电永远回
+  flash stock（全程无 flash 写入）。
+- **`>=615` 判决 = 真实硬界（官方 tag 三标记扫描）**：A=
+  RegistryBinaryFilePerDevice / B=vbiosOverrideArgs（NV_ABI_STABLE）/
+  C=gpuReadVbiosOverrideRegkeys 空桩。515.105.01、520.61.07、575.64.05、
+  **580.196.11**、595.45.04、610.57.04 **全零**；615.78.08、620.70.06
+  **全有**。界 = 615，双重硬：host 无字段可填 + 旧 gsp 固件 boot-args
+  布局无该字段（消费端不存在）——580 服务器卡 Linux 无 vBIOS override
+  车道，除非逆向 gsp .bin。525–570 未逐版采样（≤610 全零已可推断）。
+  512 KiB = GSP 固件接收端属性，Windows 非 GSP 模式无此物；Linux
+  Turing+ 强制 GSP（Pascal legacy RM 无任何 override 消费端）——
+  Linux legacy 方向完全走不通，车道只有 GSP 一条。扫描表见 eval §8。

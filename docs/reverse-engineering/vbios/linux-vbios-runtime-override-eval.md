@@ -210,3 +210,36 @@ sudo nvoc-cli reset-vbios-payload --mode reload
 坑：内核更新后重跑 build-vbios-module（loader 的钩子干的就是这件事，
 B′ 按需手跑）；nvidia 从 initramfs 早期装载时 rootfs 的 modprobe.d
 早期不可见 → 重建 initramfs 或走 reload；热换显示卡会杀会话。
+
+## 8. 驱动版本覆盖考古（2026-11-29 第二十四轮，`>=615` 判决 = 真实硬界）
+
+对 open-gpu-kernel-modules 官方 tag 做三标记扫描（A = `RegistryBinaryFilePerDevice`
+host 加载端；B = `vbiosOverrideArgs` NV_ABI_STABLE boot-args 字段；C =
+`gpuReadVbiosOverrideRegkeys()` 空桩——三者同轮出现的版本即 NVIDIA 落地该
+半成品的版本）：
+
+| 驱动 | A | B | C | 判决 |
+|---|---|---|---|---|
+| 515.105.01 | 0 | 0 | 0 | 无 |
+| 520.61.07 | 0 | 0 | 0 | 无 |
+| 575.64.05 | 0 | 0 | 0 | 无 |
+| **580.196.11** | 0 | 0 | 0 | **无（服务器卡环境不在车内）** |
+| 595.45.04 | 0 | 0 | 0 | 无（loader 的 per-device backport 与本车道无关） |
+| 610.57.04 | 0 | 0 | 0 | 无 |
+| 615.78.08 | 3 | 1 | 1 | **全有（原 patch 基线 615.71.09 同代）** |
+| 620.70.06 | 3 | 1 | 1 | 全有（已实装验证） |
+
+- **判决：`>=615` 是真实硬界，且是双重的**——host 侧缺 `vbiosOverrideArgs`
+  意味着 patch 的 boot-args 填充没有目标字段；更根本的是 `GSP_ARGUMENTS_CACHED`
+  为 NV_ABI_STABLE，580 及更早的 gsp 固件读取的 boot-args 布局里没有该字段，
+  **固件消费端不存在**——除非逆向改 gsp .bin（另一量级的工程），580 服务器卡
+  在 Linux 上无 vBIOS override 车道。615 = NVIDIA 落地该半成品的版本。
+- 525–570 段未逐版采样（网络受限），按 610 全零与 615 全有推断 ≤610 皆无；
+  不影响判决。
+- **512 KiB 与 Windows**（第二十四轮问答定案）：该限是 **GSP 固件 vBIOS
+  staging 接收端属性**（Turing `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada
+  容量审计），Windows 默认（非 GSP）模式无 GSP 参与、registry 镜像由
+  nvlddmkm 直接消费，无此限。Linux Turing+ 强制 GSP（无 legacy 可选），
+  Pascal 及更早走 legacy RM 但**没有任何 override 消费端**——Linux 的
+  legacy 方向完全走不通，车道只有 GSP 一条。clamp 已拆：超 512 KiB 的
+  payload 现在带 warning 直发，GSP 接受与否可实证探测（拒 = 回落 stock）。
