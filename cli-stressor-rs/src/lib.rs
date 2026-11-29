@@ -1714,9 +1714,25 @@ pub fn fp4_quantize_block(values: &[f32], mode: Fp4ScaleMode) -> (Vec<u8>, u8) {
 /// Rayon-parallel over columns with a scratch buffer per column: the earlier
 /// per-block `Vec` allocations put ~8M allocator calls on the 8192² burst
 /// path (same host-gap failure mode as the FP8 quantizer search).
+/// Byte offset of the NVFP4/MXFP4 block-scale factor for matrix row `row`,
+/// K-block `kb`, in the tiled 128-row x 4-block layout cuBLASLt requires for
+/// block-scaled FP4 (CUDA docs §3.1.4.4.2): 512-byte tiles cover 128 rows ×
+/// 4 k-blocks, with 32-row × 16B interleave inside the tile. `k` is the full
+/// K extent in elements; `block` is 16 (NVFP4) or 32 (MXFP4).
+pub fn fp4_scale_tiled_offset(row: usize, kb: usize, k: usize, block: usize) -> usize {
+    let tile_k = k.div_ceil(4 * block); // 512B tiles along K per 128-row tile
+    (row / 128) * tile_k * 512 + (kb / 4) * 512 + (row % 32) * 16 + ((row / 32) % 4) * 4 + (kb % 4)
+}
+
+/// Total byte length of the tiled scale-factor tensor for `rows` × `k`.
+pub fn fp4_scale_tiled_len(rows: usize, k: usize, block: usize) -> usize {
+    rows.div_ceil(128) * 128 * k.div_ceil(4 * block) * 4
+}
+
 pub fn fp4_quantize_matrix(values: &[f32], size: usize, mode: Fp4ScaleMode) -> (Vec<u8>, Vec<u8>) {
     let block = mode.block_len();
     let kblocks = size.div_ceil(block);
+    let scale_len = fp4_scale_tiled_len(size, size, block);
     let cols: Vec<(Vec<u8>, Vec<u8>)> = (0..size)
         .into_par_iter()
         .map(|col| {
@@ -1748,11 +1764,11 @@ pub fn fp4_quantize_matrix(values: &[f32], size: usize, mode: Fp4ScaleMode) -> (
         })
         .collect();
     let mut packed = Vec::with_capacity(size * size.div_ceil(2));
-    let mut scales = vec![0u8; kblocks * size];
+    let mut scales = vec![0u8; scale_len];
     for (col, (bytes, col_scales)) in cols.into_iter().enumerate() {
         packed.extend_from_slice(&bytes);
         for (kb, scale) in col_scales.into_iter().enumerate() {
-            scales[kb * size + col] = scale;
+            scales[fp4_scale_tiled_offset(col, kb, size, block)] = scale;
         }
     }
     (packed, scales)

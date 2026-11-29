@@ -2209,13 +2209,14 @@ impl CudaBackend {
                 // alignment: provision two properly sized scratch scale
                 // buffers so the probe sees well-aligned pointers instead of
                 // NULL (NULL excludes every block-scaled kernel).
-                let kblocks = size / 16;
+                let scale_len =
+                    cli_stressor_rs::fp4_scale_tiled_len(size, size, Fp4ScaleMode::Nvfp4.block_len());
                 let probe_stream = self.stream_for_lane(0).clone();
                 let probe_sa = probe_stream
-                    .alloc_zeros::<u8>(kblocks * size)
+                    .alloc_zeros::<u8>(scale_len)
                     .map_err(|err| BackendError::Other(err.to_string()))?;
                 let probe_sb = probe_stream
-                    .alloc_zeros::<u8>(kblocks * size)
+                    .alloc_zeros::<u8>(scale_len)
                     .map_err(|err| BackendError::Other(err.to_string()))?;
                 let (probe_sa_ptr, _sa_sync) = probe_sa.device_ptr(&probe_stream);
                 let (probe_sb_ptr, _sb_sync) = probe_sb.device_ptr(&probe_stream);
@@ -2244,11 +2245,16 @@ impl CudaBackend {
                         let b = stream
                             .alloc_zeros::<u8>(sz * sz / 2)
                             .map_err(|err| BackendError::Other(err.to_string()))?;
+                        let scale_len = cli_stressor_rs::fp4_scale_tiled_len(
+                            sz,
+                            sz,
+                            Fp4ScaleMode::Nvfp4.block_len(),
+                        );
                         let sa = stream
-                            .alloc_zeros::<u8>(kblocks * sz)
+                            .alloc_zeros::<u8>(scale_len)
                             .map_err(|err| BackendError::Other(err.to_string()))?;
                         let sb = stream
-                            .alloc_zeros::<u8>(kblocks * sz)
+                            .alloc_zeros::<u8>(scale_len)
                             .map_err(|err| BackendError::Other(err.to_string()))?;
                         let mxfp4 = u32::from(mode == Fp4ScaleMode::Mxfp4);
                         let cfg = LaunchConfig::for_num_elems(

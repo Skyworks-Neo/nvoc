@@ -629,14 +629,18 @@ impl LtLane {
     pub(super) fn algo_config_string(algo: &lt_sys::cublasLtMatmulAlgo_t) -> String {
         use lt_sys::cublasLtMatmulAlgoConfigAttributes_t as cfg;
         unsafe {
-            let get = |attr: cfg| -> Option<u32> {
-                let mut value: u32 = 0;
+            // SPLITK_NUM uses negative values as opaque special split modes
+            // (e.g. -2 pairs with COMPUTE_TYPE reduction on Blackwell FP4
+            // kernels) — read it signed so the report shows "splitk=-2"
+            // instead of the confusing 4294967294.
+            let get = |attr: cfg| -> Option<i32> {
+                let mut value: i32 = 0;
                 let mut written: usize = 0;
                 let status = lt_sys::cublasLtMatmulAlgoConfigGetAttribute(
                     algo,
                     attr,
-                    (&mut value) as *mut u32 as *mut _,
-                    std::mem::size_of::<u32>(),
+                    (&mut value) as *mut i32 as *mut _,
+                    std::mem::size_of::<i32>(),
                     &mut written,
                 );
                 if status == lt_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && written > 0 {
@@ -647,12 +651,12 @@ impl LtLane {
             };
             format!(
                 "id={} tile={} stages={} splitk={} red={} swz={}",
-                get(cfg::CUBLASLT_ALGO_CONFIG_ID).unwrap_or(u32::MAX),
-                get(cfg::CUBLASLT_ALGO_CONFIG_TILE_ID).unwrap_or(u32::MAX),
-                get(cfg::CUBLASLT_ALGO_CONFIG_STAGES_ID).unwrap_or(u32::MAX),
-                get(cfg::CUBLASLT_ALGO_CONFIG_SPLITK_NUM).unwrap_or(u32::MAX),
-                get(cfg::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME).unwrap_or(u32::MAX),
-                get(cfg::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING).unwrap_or(u32::MAX),
+                get(cfg::CUBLASLT_ALGO_CONFIG_ID).unwrap_or(-1),
+                get(cfg::CUBLASLT_ALGO_CONFIG_TILE_ID).unwrap_or(-1),
+                get(cfg::CUBLASLT_ALGO_CONFIG_STAGES_ID).unwrap_or(-1),
+                get(cfg::CUBLASLT_ALGO_CONFIG_SPLITK_NUM).unwrap_or(-1),
+                get(cfg::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME).unwrap_or(-1),
+                get(cfg::CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING).unwrap_or(-1),
             )
         }
     }

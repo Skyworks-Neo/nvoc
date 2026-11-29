@@ -177,7 +177,16 @@ __device__ float v_ab_load(const void* p, unsigned long long lin, unsigned int k
         unsigned char byte = ((const unsigned char*)p)[lin >> 1];
         unsigned int nib = (lin & 1u) ? (byte >> 4u) : (byte & 0xFu);
         unsigned int block = (code == 5u) ? 16u : 32u;
-        unsigned char s = ((const unsigned char*)scale)[(k / block) * scale_cols + col];
+        // Block-scale factors live in the tiled 128-row x 4-kblock layout
+        // (CUDA docs 3.1.4.4.2): 512-byte tiles cover 128 rows x 4 k-blocks,
+        // with a 32-row x 16B interleave inside the tile. scale_cols holds
+        // the full K extent in elements.
+        unsigned int kb = k / block;
+        unsigned long long tiles_k =
+            ((unsigned long long)scale_cols + 4u * block - 1u) / (4u * block);
+        unsigned long long off = ((unsigned long long)(col / 128u) * tiles_k + (kb / 4u)) * 512u
+            + (col % 32u) * 16u + ((col / 32u) % 4u) * 4u + (kb % 4u);
+        unsigned char s = ((const unsigned char*)scale)[off];
         float sf = (code == 5u) ? v_fp8e4m3(s) : ldexpf(1.0f, (int)s - 127);
         return v_fp4e2m1(nib) * sf;
     }

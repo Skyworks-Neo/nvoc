@@ -2,11 +2,11 @@ use cli_stressor_rs::{
     DetectorStats, DeviceInfo, Fp4ScaleMode, KernelType, PrecisionKind, StressResult, VerifyConfig,
     VerifyReport, choose_tolerance, classify, cpu_reference_int_tn, cpu_reference_int4_tn,
     dp4a_ref, fp4_e2m1_decode, fp4_e2m1_quantize, fp4_quantize_block, fp4_quantize_matrix,
-    fp8_e4m3_decode, fp8_e4m3_quantize, fp8_e5m2_decode, fp8_e5m2_quantize, int4_pack,
-    int4_unpack_nib, intalu_ref_element, kernel_precision_compatible, pack4, parse_int_list,
-    parse_kernel_mixture, parse_kernel_param_overrides, parse_kernel_type_list,
-    parse_precision_list, parse_precision_mixture, parse_stream_mode, per_element_allclose,
-    unpack4, vexpected_host,
+    fp4_scale_tiled_offset, fp8_e4m3_decode, fp8_e4m3_quantize,
+    fp8_e5m2_decode, fp8_e5m2_quantize, int4_pack, int4_unpack_nib, intalu_ref_element,
+    kernel_precision_compatible, pack4, parse_int_list, parse_kernel_mixture,
+    parse_kernel_param_overrides, parse_kernel_type_list, parse_precision_list,
+    parse_precision_mixture, parse_stream_mode, per_element_allclose, unpack4, vexpected_host,
 };
 
 #[test]
@@ -366,18 +366,39 @@ fn fp4_quantize_block_nvfp4_and_mxfp4() {
 }
 
 #[test]
-fn fp4_quantize_matrix_layout_is_kblocks_by_cols() {
-    // 4x4 matrix (row-major, K contiguous per row), NVFP4 blocks of 16 ->
-    // one block per row-column: scales[kb * cols + col].
-    let size = 4usize;
+fn fp4_quantize_matrix_layout_is_tiled_128x4() {
+    // Row-major matrix, NVFP4 blocks of 16: scale for (row, kb) lives at the
+    // tiled 128-row x 4-kblock offset cuBLASLt requires (CUDA docs
+    // 3.1.4.4.2): 512-byte tiles, 32-row x 16B interleave inside.
+    let size = 256usize; // two full 128-row tiles
     let values: Vec<f32> = (0..size * size).map(|i| (i as f32) * 0.25).collect();
     let (packed, scales) = fp4_quantize_matrix(&values, size, Fp4ScaleMode::Nvfp4);
     assert_eq!(packed.len(), size * size / 2);
-    assert_eq!(scales.len(), size);
-    // Column 0's max is 0.75 (values 0.25*k) -> scale = e4m3(0.75/6 = 0.125).
-    assert_eq!(scales[0], fp8_e4m3_quantize(0.125));
-    // Column 3's max is 3.75 -> scale = e4m3(3.75/6 = 0.625).
-    assert_eq!(scales[3], fp8_e4m3_quantize(0.625));
+    // Tiled length: 2 row-tiles x ceil(256/64)=4 k-tiles x 512B.
+    assert_eq!(scales.len(), 2 * 4 * 512);
+    let kb0 = fp4_scale_tiled_offset(0, 0, size, Fp4ScaleMode::Nvfp4.block_len());
+    let kb3 = fp4_scale_tiled_offset(0, 3, size, Fp4ScaleMode::Nvfp4.block_len());
+    let row1 = fp4_scale_tiled_offset(1, 0, size, Fp4ScaleMode::Nvfp4.block_len());
+    let row32 = fp4_scale_tiled_offset(32, 0, size, Fp4ScaleMode::Nvfp4.block_len());
+    let row33 = fp4_scale_tiled_offset(33, 0, size, Fp4ScaleMode::Nvfp4.block_len());
+    // Row 0's 4 k-block bytes are consecutive at tile start.
+    assert_eq!(kb0, 0);
+    assert_eq!(kb3 - kb0, 3);
+    // 32-row x 16B interleave (formula (a): (row%32)*16 + (row/32)*4):
+    // row 1 sits 16 bytes in, row 32 wraps to +4B of the next 32-row group.
+    assert_eq!(row1, 16);
+    assert_eq!(row32, 4);
+    assert_eq!(row33, 20);
+    // Row 128 starts the second 128-row tile: base = 1 * 4 k-tiles * 512B.
+    let row128 = fp4_scale_tiled_offset(128, 0, size, Fp4ScaleMode::Nvfp4.block_len());
+    assert_eq!(row128, 2048);
+    // Scale values: row 0's k-block 0 covers values 0.25*k -> max 3.75 ->
+    // e4m3(0.625); row 128's k-block 0 = 8.0 -> e4m3(8/6) saturates at 448/6?
+    // 8/6 = 1.333.., representable.
+    assert_eq!(
+        scales[fp4_scale_tiled_offset(0, 0, size, Fp4ScaleMode::Nvfp4.block_len())],
+        fp8_e4m3_quantize(0.625)
+    );
 }
 
 // ---- exact INT references ----

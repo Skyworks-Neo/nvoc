@@ -190,7 +190,13 @@ extern "C" __global__ void fill_fp4(unsigned char* packed, unsigned char* scales
                 scale_f = d_fp8e4m3(scale_byte);
             }
         }
-        scales[kb * cols + col] = scale_byte;
+        // Tiled 128-row x 4-kblock scale layout (CUDA docs 3.1.4.4.2) —
+        // must match the loader's interpretation, not a linear row-major
+        // order.
+        unsigned long long tiles_k = (k + 4ULL * block_len - 1ULL) / (4ULL * block_len);
+        unsigned long long soff = ((col / 128ULL) * tiles_k + (kb / 4ULL)) * 512ULL
+            + (col % 32ULL) * 16ULL + ((col / 32ULL) % 4ULL) * 4ULL + (kb % 4ULL);
+        scales[soff] = scale_byte;
         unsigned long long byte_base = base / 2ULL;
         for (unsigned int i = 0; i < block_len; i += 2) {
             unsigned int lo = (scale_f > 0.0f) ? q_e2m1(vals[i] / scale_f) : 0u;
