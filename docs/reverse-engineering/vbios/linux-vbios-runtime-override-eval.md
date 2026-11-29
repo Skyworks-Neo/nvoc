@@ -272,14 +272,17 @@ ampere/ada-relocated 同款语义；vix 的 Ada 版是 SHA 钉死的预审表，
 
 | 驱动 | vbios000 | vbiosSource | romOverride | 来源 |
 |---|---|---|---|---|
+| 528.49 (2023-02) | ✓ | ✓ | ✓ | 官方包解包实测 |
 | 546.33 (2023-12) | ✓ | ✓ | ✓ | 官方包解包实测 |
 | 591.86 | ✓ | ✓ | ✓ | 本地 |
 | 621.01 | ✓ | ✓ | ✓（+RmIgnoreHulkErrors） | 本地 |
 
-- **Windows registry 车道下限 ≤546.33**——vix 文档的 "616.56+" 是
-  实测过的已知好下限，不是机制下限；字符串证据把消费面再往前推了三代。
-  528.49 尝试失败（包下载截断，bsdtar seek error 不可解）——下限最终
-  钉在 ≤546.33，再往前需重新下载完整包。
+- **Windows registry 车道下限 ≤528.49**——vix 文档的 "616.56+" 是
+  实测过的已知好下限，不是机制下限；字符串证据把消费面往前推了四代。
+  解包工具链：NVIDIA exe = 7z SFX（`System32	ar.exe`/bsdtar 可解）；
+  **528 时代包内驱动是截断名 + SZDD 压缩**（`nvlddmkm.sy_`，魔数
+  `53 5A 44 44`）——`C:\Windows\System32\expand.exe`（注意 Git Bash 的
+  MSYS expand 会抢名，须绝对路径）解回 `nvlddmkm.sys`。
 - 两版间消费值名完全一致（621 只多了 `RmIgnoreHulkErrors`）——Windows
   侧无跨版本兼容性问题预期。
 

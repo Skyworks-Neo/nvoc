@@ -530,8 +530,10 @@ vBIOS override 全车道（评估与勘误见
   包解包）、591.86、621.01 三版 `vbios000`+`vbios`+`vbiosSource`+
   `romOverride` 消费面完全一致（621 多 `RmIgnoreHulkErrors`）——下限
   ≤546.33，vix "616.56+" 是实测好下限非机制下限；Windows 侧无跨版本
-  兼容问题预期。528.49 解包扫描进行中。工具链：NVIDIA exe = 7z SFX，
-  `C:\Windows\System32	ar.exe`（bsdtar）可直接解。
+  兼容问题预期。**528.49（2023-02）同样全有 → 下限 ≤528.49**。工具链：
+  NVIDIA exe = 7z SFX（bsdtar 可解）；528 时代包内驱动为截断名 + SZDD
+  压缩（`nvlddmkm.sy_`）→ `System32\expand.exe` 解回（Git Bash 的 MSYS
+  expand 抢名，须绝对路径）。
 - **Linux patcher 锚点矩阵**：615.71.09 / 615.78.08 / 620.70.06 /
   620.73.04 九锚点全部唯一命中 → 615.x 全线 + 620.x 线锚点稳定，锚缺失
   fail-closed。
