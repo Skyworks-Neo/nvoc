@@ -24,15 +24,20 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, LaunchConfig, PushKe
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use cli_stressor_rs::{
-    BackendError, DeviceInfo, PrecisionKind, PrecisionSpec, StreamMode, VerifyConfig,
-    fill_random_i32, intalu_ref_element,
+    BackendError, DeviceInfo, IntAluMode, KernelType, PrecisionKind, PrecisionSpec, StreamMode,
+    VerifyConfig, estimate_kernel_work_flops, fill_random_i32, intalu_ref_element_terms,
 };
 
 use super::backend::CudaBackend;
 use super::kernels::load_kernel;
 
-const INTALU_SRC: &str = r#"
-// Heavy, data-dependent integer MAD chain plus an INT8 DP4A dot on capable HW.
+const INTALU_SRC_TEMPLATE: &str = r#"
+// Heavy, data-dependent integer MAD chain; DP4A_TERMS selects how many INT8
+// dot terms are folded into the accumulator afterwards: 0 = pure MAD
+// (`--intalu-mode mad`, identical on every generation), 1 = the classic
+// `__dp4a(a, b, 0)` (default `both`), 4 = the operand-swap pattern
+// (`--intalu-mode dp4a`, hammering the INT8 dot units on Pascal+; targets
+// without the intrinsic auto-degrade to the MAD chain via the arch guard).
 // `mode` selects the nominal operand width (8 / 16 / 32); the 8/16 modes add
 // extra narrowing (sign-extend / xor) work to stress the smaller ALU paths.
 extern "C" __global__ void int_alu_stress(
@@ -49,9 +54,10 @@ extern "C" __global__ void int_alu_stress(
         b = b * 1664525 + 1013904223;       // LCG keeps the chain data-dependent
     }
 #if __CUDA_ARCH__ >= 610
-    // INT8 4-way dot product -> int32. Scalar __dp4a packs four 8-bit lanes out
-    // of each 32-bit word; exercising the integer dot units (Pascal+).
     acc ^= __dp4a(a, b, 0);
+    acc ^= __dp4a(b, a, 0);
+    acc ^= __dp4a(a, a, 0);
+    acc ^= __dp4a(b, b, 0);
 #endif
     if (mode == 16u) {
         acc = (int)(short)acc ^ (int)(short)(acc >> 16);
@@ -64,6 +70,31 @@ extern "C" __global__ void int_alu_stress(
     out[idx] = acc;
 }
 "#;
+
+/// DP4A term counts the NVRTC variants compile in (mirrors
+/// [`cli_stressor_rs::intalu_ref_element_terms`]).
+pub(super) const INTALU_TERMS_BOTH: u32 = 1;
+pub(super) const INTALU_TERMS_MAD: u32 = 0;
+pub(super) const INTALU_TERMS_DP4A: u32 = 4;
+
+fn intalu_src(terms: u32) -> String {
+    INTALU_SRC_TEMPLATE.replace(
+        "    acc ^= __dp4a(a, b, 0);
+    acc ^= __dp4a(b, a, 0);
+    acc ^= __dp4a(a, a, 0);
+    acc ^= __dp4a(b, b, 0);",
+        match terms {
+            4 => {
+                "    acc ^= __dp4a(a, b, 0);
+    acc ^= __dp4a(b, a, 0);
+    acc ^= __dp4a(a, a, 0);
+    acc ^= __dp4a(b, b, 0);"
+            }
+            1 => "    acc ^= __dp4a(a, b, 0);",
+            _ => "",
+        },
+    )
+}
 
 /// Pick the NVRTC virtual-arch target for the device's compute capability.
 ///
@@ -88,6 +119,7 @@ pub(super) fn nvrtc_arch_for(info: &DeviceInfo) -> String {
 pub(super) fn build_intalu_kernel(
     ctx: &Arc<CudaContext>,
     info: &DeviceInfo,
+    terms: u32,
 ) -> Result<(Arc<CudaModule>, CudaFunction), BackendError> {
     let arch = nvrtc_arch_for(info);
     // `CompileOptions::arch` requires a `&'static str`. The string lives for the
@@ -97,7 +129,7 @@ pub(super) fn build_intalu_kernel(
         arch: Some(arch_static),
         ..Default::default()
     };
-    let ptx = compile_ptx_with_opts(INTALU_SRC, opts)
+    let ptx = compile_ptx_with_opts(intalu_src(terms), opts)
         .map_err(|err| BackendError::Other(err.to_string()))?;
     load_kernel(ctx, ptx, "int_alu_stress")
 }
@@ -190,19 +222,75 @@ impl CudaBackend {
             }
         }
         let cfg = LaunchConfig::for_num_elems(n.max(1));
+        let hw_dp4a = matches!(
+            self.info.compute_capability,
+            Some((major, minor)) if major > 6 || (major == 6 && minor >= 1)
+        );
+
+        // Mode -> (kernel, DP4A-term count for the reference) pairs. `mixed`
+        // alternates the MAD-only and DP4A-heavy kernels per burst iteration
+        // into separate output buffers, so every buffer stays reference-
+        // checkable against its own variant.
+        let mut variant_fns: Vec<&CudaFunction> = Vec::new();
+        let mut variant_terms: Vec<u32> = Vec::new();
+        match self.intalu_mode {
+            IntAluMode::Both => variant_fns.push(func),
+            IntAluMode::Mad => variant_fns.push(self.intalu_mad_fn.as_ref().unwrap_or(func)),
+            IntAluMode::Dp4a => {
+                variant_fns.push(self.intalu_dp4a_fn.as_ref().unwrap_or(func));
+            }
+            IntAluMode::Mixed => {
+                variant_fns.push(self.intalu_mad_fn.as_ref().unwrap_or(func));
+                variant_fns.push(self.intalu_dp4a_fn.as_ref().unwrap_or(func));
+            }
+        }
+        match self.intalu_mode {
+            IntAluMode::Both => variant_terms.push(INTALU_TERMS_BOTH),
+            IntAluMode::Mad => variant_terms.push(INTALU_TERMS_MAD),
+            IntAluMode::Dp4a => {
+                variant_terms.push(if hw_dp4a {
+                    INTALU_TERMS_DP4A
+                } else {
+                    INTALU_TERMS_MAD
+                });
+            }
+            IntAluMode::Mixed => {
+                variant_terms.push(INTALU_TERMS_MAD);
+                variant_terms.push(if hw_dp4a {
+                    INTALU_TERMS_DP4A
+                } else {
+                    INTALU_TERMS_MAD
+                });
+            }
+        }
+        // One output buffer set per variant (`variant_outs[0]` reuses `outs`).
+        let mut variant_outs: Vec<Vec<cudarc::driver::CudaSlice<i32>>> = vec![outs];
+        for _ in 1..variant_fns.len() {
+            let mut extra = Vec::with_capacity(lane_count);
+            for lane in 0..lane_count {
+                extra.push(
+                    self.stream_for_lane(lane)
+                        .alloc_zeros::<i32>(n as usize)
+                        .map_err(|err| BackendError::Other(err.to_string()))?,
+                );
+            }
+            variant_outs.push(extra);
+        }
 
         for _ in 0..warmup_iters {
-            for lane in 0..lane_count {
-                let stream = self.stream_for_lane(lane);
-                unsafe {
-                    stream
-                        .launch_builder(func)
-                        .arg(&xs[lane])
-                        .arg(&n)
-                        .arg(&mode)
-                        .arg(&mut outs[lane])
-                        .launch(cfg)
-                        .map_err(|err| BackendError::Other(err.to_string()))?;
+            for (vi, vfn) in variant_fns.iter().enumerate() {
+                for lane in 0..lane_count {
+                    let stream = self.stream_for_lane(lane);
+                    unsafe {
+                        stream
+                            .launch_builder(vfn)
+                            .arg(&xs[lane])
+                            .arg(&n)
+                            .arg(&mode)
+                            .arg(&mut variant_outs[vi][lane])
+                            .launch(cfg)
+                            .map_err(|err| BackendError::Other(err.to_string()))?;
+                    }
                 }
             }
         }
@@ -212,19 +300,26 @@ impl CudaBackend {
                 .map_err(|err| BackendError::Other(err.to_string()))?;
         }
 
+        let mut lane_events = if lane_count > 1 {
+            Some(self.lane_events_start(lane_count)?)
+        } else {
+            None
+        };
         let op_start = Instant::now();
         for _ in 0..burst_iters {
-            for lane in 0..lane_count {
-                let stream = self.stream_for_lane(lane);
-                unsafe {
-                    stream
-                        .launch_builder(func)
-                        .arg(&xs[lane])
-                        .arg(&n)
-                        .arg(&mode)
-                        .arg(&mut outs[lane])
-                        .launch(cfg)
-                        .map_err(|err| BackendError::Other(err.to_string()))?;
+            for (vi, vfn) in variant_fns.iter().enumerate() {
+                for lane in 0..lane_count {
+                    let stream = self.stream_for_lane(lane);
+                    unsafe {
+                        stream
+                            .launch_builder(vfn)
+                            .arg(&xs[lane])
+                            .arg(&n)
+                            .arg(&mode)
+                            .arg(&mut variant_outs[vi][lane])
+                            .launch(cfg)
+                            .map_err(|err| BackendError::Other(err.to_string()))?;
+                    }
                 }
             }
         }
@@ -232,11 +327,20 @@ impl CudaBackend {
             self.stream_for_lane(lane)
                 .synchronize()
                 .map_err(|err| BackendError::Other(err.to_string()))?;
+        }
+        if let Some(pairs) = lane_events.as_mut()
+            && let Some(report) = self.lane_events_finish(
+                pairs,
+                estimate_kernel_work_flops(KernelType::IntAlu, size, burst_iters) as f64,
+                spec.name,
+            )?
+        {
+            self.set_lane_report(report);
         }
 
         // Ride-on-load check: gather sampled (input_a, input_b, output)
-        // triples and recompute the chain on the host — bit-exact oracle with
-        // no device golden copy and a ~12 KiB D2H per op.
+        // triples per variant buffer and recompute against that variant's
+        // reference — bit-exact oracle with no device golden copy.
         if let Some(engine) = &self.verify
             && verify.enabled
             && verify.intalu_samples > 0
@@ -244,34 +348,34 @@ impl CudaBackend {
             let m = (verify.intalu_samples as usize).min(n as usize);
             let mut rng = StdRng::seed_from_u64(seed ^ 0xA11C_E5E5);
             let samples: Vec<u32> = (0..m).map(|_| rng.random::<u32>() % n).collect();
-            let dp4a = matches!(
-                self.info.compute_capability,
-                Some((major, minor)) if major > 6 || (major == 6 && minor >= 1)
-            );
             let mut mismatches = 0u64;
+            let mut checked = 0u64;
             let mut first_detail: Option<String> = None;
-            for lane in 0..lane_count {
-                let gathered = engine.intalu_gather(
-                    self.stream_for_lane(lane),
-                    &xs[lane],
-                    &outs[lane],
-                    &samples,
-                )?;
-                for (k, triple) in gathered.chunks_exact(3).enumerate() {
-                    let (a, b, out) = (triple[0] as i32, triple[1] as i32, triple[2] as i32);
-                    let expected = intalu_ref_element(a, b, mode, dp4a);
-                    if out != expected {
-                        mismatches += 1;
-                        if first_detail.is_none() {
-                            first_detail = Some(format!(
-                                "intalu reference: sampled output mismatch (lane {}, sample {}, in_a=0x{:08X}, in_b=0x{:08X}): exp=0x{:08X} act=0x{:08X}, mode={mode}, dp4a={dp4a}",
-                                lane, k, a, b, expected, out
-                            ));
+            for (vi, terms) in variant_terms.iter().enumerate() {
+                for lane in 0..lane_count {
+                    let gathered = engine.intalu_gather(
+                        self.stream_for_lane(lane),
+                        &xs[lane],
+                        &variant_outs[vi][lane],
+                        &samples,
+                    )?;
+                    for (k, triple) in gathered.chunks_exact(3).enumerate() {
+                        let (a, b, out) = (triple[0] as i32, triple[1] as i32, triple[2] as i32);
+                        let expected = intalu_ref_element_terms(a, b, mode, *terms);
+                        checked += 1;
+                        if out != expected {
+                            mismatches += 1;
+                            if first_detail.is_none() {
+                                first_detail = Some(format!(
+                                    "intalu reference: sampled output mismatch (variant {vi}, lane {}, sample {}, in_a=0x{:08X}, in_b=0x{:08X}): exp=0x{:08X} act=0x{:08X}, mode={mode}, dp4a_terms={terms}",
+                                    lane, k, a, b, expected, out
+                                ));
+                            }
                         }
                     }
                 }
             }
-            engine.absorb_intalu((m * lane_count) as u64, mismatches, first_detail);
+            engine.absorb_intalu(checked, mismatches, first_detail);
         }
         Ok(op_start.elapsed().as_secs_f64())
     }

@@ -36,6 +36,12 @@ impl CudaBackend {
             PrecisionKind::FP32 | PrecisionKind::TF32 => 4usize,
             PrecisionKind::FP64 => 8usize,
             PrecisionKind::FP8E4M3FN => 1usize,
+            // FP4/INT4 are cublasLt GEMM-only modes (kernel_precision_compatible
+            // soft-skips them for mem_ops); the 1-byte spelling is only for
+            // match exhaustiveness.
+            PrecisionKind::FP4E2M1 | PrecisionKind::INT4 => 1usize,
+            // FP8E5M2 rides the mem paths by byte size like E4M3FN.
+            PrecisionKind::FP8E5M2 => 1usize,
             PrecisionKind::INT8 => 1usize,
             PrecisionKind::INT16 => 2usize,
             PrecisionKind::INT32 => 4usize,
@@ -110,6 +116,13 @@ impl CudaBackend {
                 engine.fill(self.stream_for_lane(lane), src, lane_seed(seed, lane))?;
             }
         }
+        if self.memcpy_probe && !self.memcpy_probe_reported.contains(&size) {
+            self.memcpy_probe_reported.insert(size);
+            let probe_stream = self.stream_for_lane(0).clone();
+            let t0 = Instant::now();
+            Self::memcpy_alignment_probe(&probe_stream, words)?;
+            self.add_diagnostic(t0.elapsed());
+        }
         for _ in 0..warmup_iters {
             for lane in 0..lane_count {
                 let stream = self.stream_for_lane(lane);
@@ -175,6 +188,77 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// `--memcpy-alignment-probe`: byte-offset sweep for one memcpy size.
+    /// Same-device DtoD copies dispatch through a driver-internal kernel
+    /// family (SM copy kernels of varying vectorization width, or the copy
+    /// engines); the dispatch depends on size/alignment and is not exposed
+    /// through any API. Sweeping the byte offset walks those variants —
+    /// bandwidth cliffs mark kernel switches, and a CE plateau shows up
+    /// distinct from SM-copy levels (the copy engines leave the SMs idle).
+    /// GB/s counts read+write bytes, same convention as nvbandwidth's DtoD.
+    fn memcpy_alignment_probe(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        size_words: usize,
+    ) -> Result<(), BackendError> {
+        const OFFSETS: [usize; 9] = [0, 1, 2, 4, 8, 16, 32, 64, 128];
+        const PROBE_ITERS: u32 = 3;
+        let bytes = size_words * 4;
+        let src = stream
+            .alloc_zeros::<u8>(bytes + 256)
+            .map_err(|err| BackendError::Other(err.to_string()))?;
+        let mut dst = stream
+            .alloc_zeros::<u8>(bytes + 256)
+            .map_err(|err| BackendError::Other(err.to_string()))?;
+        println!(
+            "[MEMCPY] alignment probe: {:.1} MiB DtoD, {PROBE_ITERS} iters per offset:",
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+        for off in OFFSETS {
+            let (src_ptr, _src_sync) = src.device_ptr(stream);
+            let (dst_ptr, _dst_sync) = dst.device_ptr_mut(stream);
+            unsafe {
+                // Warmup launch doubles as the availability probe.
+                cudarc::driver::result::memcpy_dtod_async(
+                    dst_ptr + off as u64,
+                    src_ptr + off as u64,
+                    bytes,
+                    stream.cu_stream() as *mut _,
+                )
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            }
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let start = Instant::now();
+            for _ in 0..PROBE_ITERS {
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        dst_ptr + off as u64,
+                        src_ptr + off as u64,
+                        bytes,
+                        stream.cu_stream() as *mut _,
+                    )
+                    .map_err(|err| BackendError::Other(err.to_string()))?;
+                }
+            }
+            stream
+                .synchronize()
+                .map_err(|err| BackendError::Other(err.to_string()))?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let gbps = if elapsed > 0.0 {
+                bytes as f64 * 2.0 * PROBE_ITERS as f64 / elapsed / 1e9
+            } else {
+                0.0
+            };
+            println!("[MEMCPY]   +{off:3}B: {gbps:8.2} GB/s");
+        }
+        println!(
+            "[MEMCPY] alignment probe done (bandwidth cliffs mark copy-kernel switches; a distinct plateau with idle SMs is the copy engine)"
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_memset_path(
         &mut self,
         spec: &PrecisionSpec,
@@ -190,6 +274,12 @@ impl CudaBackend {
             PrecisionKind::FP32 | PrecisionKind::TF32 => 4usize,
             PrecisionKind::FP64 => 8usize,
             PrecisionKind::FP8E4M3FN => 1usize,
+            // FP4/INT4 are cublasLt GEMM-only modes (kernel_precision_compatible
+            // soft-skips them for mem_ops); the 1-byte spelling is only for
+            // match exhaustiveness.
+            PrecisionKind::FP4E2M1 | PrecisionKind::INT4 => 1usize,
+            // FP8E5M2 rides the mem paths by byte size like E4M3FN.
+            PrecisionKind::FP8E5M2 => 1usize,
             PrecisionKind::INT8 => 1usize,
             PrecisionKind::INT16 => 2usize,
             PrecisionKind::INT32 => 4usize,

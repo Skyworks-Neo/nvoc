@@ -240,14 +240,29 @@ impl VerifyConfig {
 ///
 /// The `dp4a` flag must match the JIT-time `__CUDA_ARCH__ >= 610` selection,
 /// i.e. pass `sm_major > 6 || (sm_major == 6 && sm_minor >= 1)`.
-pub fn intalu_ref_element(a: i32, mut b: i32, mode: u32, dp4a: bool) -> i32 {
+pub fn intalu_ref_element(a: i32, b: i32, mode: u32, dp4a: bool) -> i32 {
+    intalu_ref_element_terms(a, b, mode, if dp4a { 1 } else { 0 })
+}
+
+/// Terms-parameterized reference: the kernel variants fold a fixed number of
+/// DP4A terms into the accumulator after the 32-iteration MAD chain —
+/// 0 (MAD-only mode), 1 (the classic `__dp4a(a, b, 0)`), or 4 (the
+/// operand-swap pattern (a,b) (b,a) (a,a) (b,b) of the DP4A-heavy mode).
+pub fn intalu_ref_element_terms(a: i32, mut b: i32, mode: u32, terms: u32) -> i32 {
     let mut acc = a;
     for _ in 0..32 {
         acc = acc.wrapping_mul(b).wrapping_add(a);
         b = b.wrapping_mul(1664525).wrapping_add(1013904223);
     }
-    if dp4a {
-        acc ^= dp4a_ref(a, b);
+    match terms {
+        4 => {
+            acc ^= dp4a_ref(a, b);
+            acc ^= dp4a_ref(b, a);
+            acc ^= dp4a_ref(a, a);
+            acc ^= dp4a_ref(b, b);
+        }
+        1 => acc ^= dp4a_ref(a, b),
+        _ => {}
     }
     match mode {
         16 => (acc as i16 as i32) ^ ((acc >> 16) as i16 as i32),
