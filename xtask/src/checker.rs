@@ -90,6 +90,7 @@ pub fn check() -> Res<()> {
     nvapi_cache::run_guarded(&root, &mut clippy)?;
 
     cross_clippy_mirror(&root)?;
+    link_attr_audit(&root)?;
 
     util::step("clippy: cli-stressor-rs (no default features)");
     let mut stressor = Command::new("cargo");
@@ -131,6 +132,281 @@ pub fn check() -> Res<()> {
     let mut lint = util::uv_run(&root, "nvoc-tui", &["ruff", "check", "."]);
     lint.args(&excludes);
     util::run(&mut lint)
+}
+
+/// Link-attribute audit: every `#[link(name = "...")]` naming a Windows
+/// system library must sit under a cfg gate that strips it on non-Windows
+/// targets. The 2026-11-29 Linux link failure (`-lkernel32` in nvoc-srv /
+/// nvoc-auto-optimizer / lib_native.so) was an ungated extern block inside
+/// nvapi-rs — the cross-target clippy mirror typechecks cfg-stripped code
+/// but never links, so only this source-level audit catches the class.
+///
+/// Mechanism: line-walk per file with a brace-depth stack of "windows
+/// gated" flags. A `#[cfg(...windows/msvc...)]` line arms a pending gate
+/// consumed by the next `{` (fn/mod/extern body or inline block); any
+/// `#[link(name = ...)]` for a Windows system library outside a gated
+/// region (and not carrying its own adjacent cfg gate) is a violation.
+/// Raw coverage is every workspace `.rs` outside `target/` and `.git/`
+/// (tests included — `cargo test` on Linux compiles them too). Known
+/// limitation (2026-11-29): the brace tracker can desync on pathological
+/// source and produce a false NEGATIVE (thermal_channel_probe.rs slipped
+/// one run before the file-level `#![cfg(windows)]` fix) — file-level
+/// gates are the preferred fix shape precisely because the audit short-
+/// circuits on them.
+pub fn link_attr_audit(root: &std::path::Path) -> Res<()> {
+    util::step("link-attr audit (windows system libs must be cfg-gated)");
+    const WINDOWS_LIBS: &[&str] = &[
+        "kernel32", "user32", "advapi32", "ntdll", "gdi32", "shell32", "ws2_32", "winmm",
+        "setupapi", "d3d11", "d3d12", "dxgi", "dxguid", "cfgmgr32", "ole32", "oleaut32",
+        "wintrust", "crypt32", "psapi", "powrprof", "userenv", "dbghelp", "winusb", "hid",
+        "winhttp", "iphlpapi", "comdlg32", "shlwapi", "secur32", "netapi32",
+    ];
+    let mut files = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+    let mut queue = vec![root.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
+            if path.is_dir() {
+                if name != "target" && name != ".git" {
+                    queue.push(path);
+                }
+                continue;
+            }
+            if !name.ends_with(".rs") {
+                continue;
+            }
+            files += 1;
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            audit_file(&path, &source, WINDOWS_LIBS, &mut violations);
+        }
+    }
+    if violations.is_empty() {
+        println!("  {files} files audited, every windows link attr gated");
+        return Ok(());
+    }
+    for v in &violations {
+        println!("  VIOLATION: {v}");
+    }
+    Err(format!(
+        "link-attr audit: {} ungated windows link attribute(s) — wrap the owning item in \
+         #[cfg(windows)] (or add a cfg(not(windows)) stub); cross-target clippy typechecks \
+         but never links, so this audit is the only gate for the class",
+        violations.len()
+    ))
+}
+
+/// 单文件审计：返回违规列表。
+fn audit_file(path: &std::path::Path, source: &str, libs: &[&str], violations: &mut Vec<String>) {
+    // 文件级 `#![cfg(...windows...)]` 内属性 = 整文件门控（直接放行）。
+    for (idx, raw_line) in source.lines().enumerate() {
+        if idx > 40 {
+            break;
+        }
+        let line = raw_line.trim_start();
+        if line.starts_with("#![cfg(") && (line.contains("windows") || line.contains("msvc")) {
+            return;
+        }
+        if !line.starts_with("//!") && !line.starts_with("//") && !line.is_empty() {
+            break;
+        }
+    }
+    let stripped_source = strip_non_code_file(source);
+    let mut gated_stack: Vec<bool> = vec![false];
+    let mut pending_gated = false;
+    let mut prev_line_cfg_windows = false;
+    for (idx, raw_line) in stripped_source.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim_start();
+        let line_cfg_windows =
+            line.starts_with("#[cfg(") && (line.contains("windows") || line.contains("msvc"));
+
+        // link 属性判定：栈顶门控 / 同行自带 cfg / 紧邻上一行 cfg。
+        let linked_lib = windows_link_lib(line, libs);
+        if let Some(lib) = linked_lib {
+            let gated = *gated_stack.last().unwrap_or(&false)
+                || line_cfg_windows
+                || (prev_line_cfg_windows && line.starts_with("#[link("));
+            if !gated {
+                violations.push(format!(
+                    "{}:{line_no}: #[link(name = \"{lib}\")] is not cfg-gated for windows \
+                     (non-Windows links pull -l{lib} and fail)",
+                    path.display()
+                ));
+            }
+        }
+
+        // 花括号推进：cfg 行武装 pending，下一个 `{` 消费之。
+        let mut opened = false;
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    gated_stack.push(pending_gated || *gated_stack.last().unwrap_or(&false));
+                    opened = true;
+                }
+                '}' if gated_stack.len() > 1 => {
+                    gated_stack.pop();
+                }
+                _ => {}
+            }
+        }
+        pending_gated = line_cfg_windows && !opened;
+        prev_line_cfg_windows = line_cfg_windows;
+    }
+}
+
+/// 整文件代码剥离：移除字符串/原始字符串/字符字面量/行与块注释，保留
+/// 行结构与代码骨架。字符字面量用 lookahead 判定（`'a'`/`'\n'`），泛型
+/// 生命周期 `'a` 不误判；原始字符串按 `r#*"..."#*` 终结符跳过；块注释
+/// 计嵌套。行内容以空格替换、换行保留——行号对齐审计无偏移。
+fn strip_non_code_file(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let b: Vec<char> = source.chars().collect();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = 0usize;
+    while i < b.len() {
+        let ch = b[i];
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment > 0 {
+            if ch == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+                in_block_comment += 1;
+                i += 2;
+                continue;
+            }
+            if ch == '*' && i + 1 < b.len() && b[i + 1] == '/' {
+                in_block_comment -= 1;
+                i += 2;
+                continue;
+            }
+            if ch == '\n' {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            in_block_comment = 1;
+            i += 2;
+            continue;
+        }
+        if ch == 'r' && i + 1 < b.len() && (b[i + 1] == '"' || b[i + 1] == '#') {
+            // 原始字符串：r 或 r#..# 前缀，终结符为对称 "#...
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < b.len() && b[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == '"' {
+                j += 1;
+                let term: String = std::iter::once('"')
+                    .chain(std::iter::repeat_n('#', hashes))
+                    .collect();
+                let mut k = j;
+                while k + term.len() <= b.len() {
+                    if b[k..k + term.len()].iter().collect::<String>() == term {
+                        break;
+                    }
+                    if b[k] == '\n' {
+                        out.push('\n');
+                    }
+                    k += 1;
+                }
+                for _ in 0..(k + term.len() - j) {
+                    out.push(' ');
+                }
+                i = (k + term.len()).min(b.len());
+                continue;
+            }
+        }
+        if ch == '"' {
+            out.push(' ');
+            i += 1;
+            while i < b.len() {
+                if b[i] == '\\' {
+                    // 转义：\x__ 跳 4、\u{...} 跳到 '}'，其余（\n \t \\ \' \" \0）
+                    // 跳 2——统一 +3 会吞掉字符串收尾引号导致深度失同步
+                    if i + 1 < b.len() && b[i + 1] == 'x' {
+                        i += 4;
+                        continue;
+                    }
+                    if i + 1 < b.len() && b[i + 1] == 'u' {
+                        let mut k = i + 2;
+                        while k < b.len() && b[k] != '}' {
+                            k += 1;
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b[i] == '"' {
+                    break;
+                }
+                if b[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            // 字符字面量 lookahead：'\.' 或 'x'（3 长度闭合）才算，生命周期排除
+            let is_char = (i + 2 < b.len() && b[i + 1] != '\\' && b[i + 2] == '\'')
+                || (i + 3 < b.len() && b[i + 1] == '\\' && b[i + 3] == '\'');
+            if is_char {
+                for _ in 0..3 {
+                    out.push(' ');
+                }
+                i += 3;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// 行内是否为 windows 系统库的 link 属性，返回库名。
+fn windows_link_lib<'a>(line: &'a str, libs: &[&'a str]) -> Option<&'a str> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("#[link(") {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    libs.iter()
+        .find(|lib| {
+            lowered.contains(&format!("name = \"{lib}\""))
+                || lowered.contains(&format!("name=\"{lib}\""))
+        })
+        .copied()
 }
 
 /// Re-runs the CI clippy shape against the platform this host is NOT, so

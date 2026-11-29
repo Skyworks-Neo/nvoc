@@ -9,10 +9,8 @@
 3. 驱动接口面（NVAPI/RM 字符串）；
 4. 错误/闸门面（Board ID mismatch/unsupported 等）。
 """
+
 import re
-import struct
-import subprocess
-import sys
 from pathlib import Path
 
 BASE = Path(__file__).parent / "NVflash"
@@ -25,11 +23,29 @@ TARGETS = [
     ("5.236-x64", BASE / "NVFlash_Certs_Bypassed_v5.236_x64"),
     ("5.265-x64", BASE / "NVFlash_Certs_Bypassed_v5.265_x64"),
     ("5.287-x64", BASE / "NVFlash_Certs_Bypassed_v5.287_x64"),
-    ("5.527-x64", BASE / "nvflash64_Board Id Mismatch Disable_5.527.0" / "nvflash64_patched_5.527.0.exe"),
-    ("5.541-x64", BASE / "nvflash64_Board Id Mismatch Disable_5.541.0" / "nvflash64_patched_5.541.0.exe"),
-    ("5.590-x64", BASE / "nvflash64_Board Id Mismatch Disable_5.590.0" / "nvflash64_patched_5.590.0.exe"),
+    (
+        "5.527-x64",
+        BASE
+        / "nvflash64_Board Id Mismatch Disable_5.527.0"
+        / "nvflash64_patched_5.527.0.exe",
+    ),
+    (
+        "5.541-x64",
+        BASE
+        / "nvflash64_Board Id Mismatch Disable_5.541.0"
+        / "nvflash64_patched_5.541.0.exe",
+    ),
+    (
+        "5.590-x64",
+        BASE
+        / "nvflash64_Board Id Mismatch Disable_5.590.0"
+        / "nvflash64_patched_5.590.0.exe",
+    ),
     ("5.667", BASE / "NVFlash v5.667 patched" / "nvflash_BoardIDMistMatch_patched.exe"),
-    ("5.670", BASE / "nvflash v5.670.0 patched update3" / "nvflash-5.670.0-Patched.exe"),
+    (
+        "5.670",
+        BASE / "nvflash v5.670.0 patched update3" / "nvflash-5.670.0-Patched.exe",
+    ),
     ("5.780", BASE / "OMGVflash_5.780_mismatch_disabled.exe"),
     ("5.814", BASE / "nvflashk_5.814_bypass_mismatch.exe"),
 ]
@@ -50,7 +66,10 @@ def resolve(target):
 def version_resource(path):
     """FileVersion from the PE VS_VERSIONINFO (via PowerShell-free parse: use strings)."""
     data = path.read_bytes()
-    m = re.search(rb"F\x00i\x00l\x00e\x00V\x00e\x00r\x00s\x00i\x00o\x00n\x00(?:\x00{2,})([0-9]\x00[0-9\x00.]{7,40})", data)
+    m = re.search(
+        rb"F\x00i\x00l\x00e\x00V\x00e\x00r\x00s\x00i\x00o\x00n\x00(?:\x00{2,})([0-9]\x00[0-9\x00.]{7,40})",
+        data,
+    )
     if m:
         return m.group(1).decode("utf-16-le", "ignore").rstrip("\x00 ")
     return "?"
@@ -85,7 +104,8 @@ KEYWORDS = {
     ),
     "interface": re.compile(
         r"nvapi|NvAPI|rmapi|RmApi|nvoc|ioctl|DeviceIoControl|nvidiactl|"
-        r"\\\\\.\\nv|libnvidia|NVAPI", re.I,
+        r"\\\\\.\\nv|libnvidia|NVAPI",
+        re.I,
     ),
     "gate": re.compile(
         r"mismatch|Mismatch|not supported|unsupported|unsupported EEPROM|"
@@ -123,7 +143,7 @@ def main():
         decoded = {s.decode("ascii", "ignore") for s in a} | {u}
         corpora[label] = decoded
         print(
-            f"[ok] {label}: {path.name}, {len(data)//(1024*1024)} MB, "
+            f"[ok] {label}: {path.name}, {len(data) // (1024 * 1024)} MB, "
             f"FileVersion={version_resource(path)}, strings={len(decoded)}"
         )
 
