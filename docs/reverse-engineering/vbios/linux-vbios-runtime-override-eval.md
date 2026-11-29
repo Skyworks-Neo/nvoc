@@ -311,10 +311,29 @@ not implemented）——`get-vbios` live 车道现已按平台分派：
   `source:"sysfs-rom"` + `bdf`。笔记本电脑注意 dGPU D3cold 时 sysfs ROM
   读回空（报错指明）；真刷备份/校验场景不受影响。
 
-nvflash 的读取接口无需接——它的读路径（Windows 自装 NVFLASH 驱动 /
-Linux RM ioctl）没有 sysfs 之外的独特价值；nvflash 的护城河在 flash
-写入（五层闸门见 nvflash-generational-requirements.md），nvoc 不刷
-flash，全部不适用。
+nvflash 读取路径勘误（第二十五轮续，本地 Linux 版实查推翻初判）：Linux
+nvflash（5.218 cert-bypassed）**不是 RM ioctl 车道**，而是**无驱动直读**：
+自有 PCI 访问层（`CPCIBusUnixImpl`/`CPCIDeviceAccessorUnixImpl`）走
+`/proc/bus/pci` + `/sys/bus/pci` 枚举 + `/dev/mem` 映射 BAR，直接以寄存器
+序列驱动 GPU 内部 EEPROM/SPI 控制器（`CEEPROMSerial{Atmel,SST,MC}Impl`/
+`CEEPROMParallel{Intel}Impl`），并经 `/proc/modules` **要求先卸载 NVIDIA
+驱动**（字符串："adapter it is necessary to unload the NVIDIA kernel
+driver first"）。与 sysfs 的真实关系是**互补而非替代**：
+
+| | sysfs rom（nvoc） | Linux nvflash（无驱动直读） |
+|---|---|---|
+| 驱动要求 | 无（PCI core 层，驱动在位可用） | **必须卸载 NVIDIA 驱动** |
+| 范围 | 仅 option ROM 区 | **全 flash 任意 offset**（vBIOS+InfoROM+preservation/ledger） |
+| InfoROM | ✗ | ✓（`--ifronly` + ROM Meld 合并） |
+| 写 | ✗ | ✓（erase/program/写保护） |
+| 桥片 | ✗ | ✓ BR04/PLX8747 下游 GPU |
+| 死 GPU | ✓（PCIe 硬件解码不依赖 vBIOS 内容） | ✓（同为寄存器级） |
+| D3cold | ✗ 读回空 | ✗ 同样受电源状态限 |
+
+对 nvoc 的影响：健康/驱动绑定 GPU 的 vBIOS 读 sysfs 仍是正解；nvflash 直读
+的独特价值 = 全 flash 读写（含 InfoROM）+ 桥片 + 无驱动恢复场景。若未来
+需要，nvoc 可照其类结构（`CEEPROM*Impl` 家族 = 控制器寄存器序列）逆向出
+/dev/mem 直读——现无需求。
 - **512 KiB 与 Windows**（第二十四轮问答定案）：该限是 **GSP 固件 vBIOS
   staging 接收端属性**（Turing `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada
   容量审计），Windows 默认（非 GSP）模式无 GSP 参与、registry 镜像由
