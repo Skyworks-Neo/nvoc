@@ -434,3 +434,44 @@ mVolt slot→var 模型 `var_slot = 4·rail + map[3,0,1,2]`(staged 序
 - **50 系桌面可写热面仍只有 sim override 车道**（T6d，ThermChannel
   CONTROL）；热策略写在驱动策略层锁定。可选收尾：mVolt Apply 后
   nvidia-smi GPU Target Temperature 应不变（面板装饰性用户验证）。
+
+## 17. Linux B′ 车道实装（2026-11-29 第二十三轮）
+
+Windows OCP/BIOS 车道闭环后的跨平台扩展：nvoc 自载内核补丁的 Linux GSP
+vBIOS override 全车道（评估与勘误见
+`vbios/linux-vbios-runtime-override-eval.md` §4/§6/§7，实装手册在 §7）。
+
+- **判决修正链**：(1) stock 615+/620 开源模块自带
+  `NVreg_RegistryBinaryFilePerDevice` 二进制 registry 车道（probe 期
+  request_firmware，nv-pci.c:1489）——此前"Linux 无二进制 blob 等价物"
+  有误；(2) GSP 接收面是 NVIDIA 自家半成品（`vbiosOverrideArgs` 在
+  NV_ABI_STABLE boot args、`gpuReadVbiosOverrideRegkeys()` 只剩
+  NV_ERR_NOT_SUPPORTED 空桩），缺的 ~100 行 = Panchovix loader 的
+  615 patch；(3) 该 patch **不能对 620 直接 apply**（锚点漂移 1200+ 行）。
+- **Linux 无 offset-fragment 车道**（Windows romOverrideNN 的对应物不存在）：
+  GSP 解析器 `kgspVbiosOverrideFindLegacy` 要求恰一 checksum 干净、PCI ID
+  匹配的完整 legacy 镜像，一张坏候选整体拒收。fragment 语义退化为
+  "dump + 离线补丁 → 全镜像 payload"，结果等价。
+- **实装**（全绿：core 198 测试、CLI 85、双 target clippy、xtask ci）：
+  - `core/src/module_patch.rs`——锚点插入补丁器（EOL 自适应、逐点幂等、
+    备份 `.nvoc-vbios-orig/`），锚点对本地 620.70.06 克隆逐行核实，
+    集成测试真锚全命中（合成树 + 真 4 文件双测）。
+  - `core/src/vbios/payload.rs`——解析器 Rust 移植 + first-bank 裁切 +
+    FF 尾修剪 + checksum 兜底 + 族门（Pascal/未知拒绝）。真 fixture：
+    **TU106 1.rom 328 KB 直接可出 payload；GB206 裁切后仍 1.08 MB 超限**
+    → GB20x/Ampere/Ada 需要 vix normalize 的 EFI 丢弃 representation
+    （留后续）；P104 正确拒绝。
+  - `core/src/linux_vbios.rs`——conf/firmware/dump/hot 换/status/reset
+    全车道（root 可注入，假机树全链路 Windows 预演已过，含 PCI ID 不符
+    拒绝与 /dev/nvidia* 占用检查）；CLI 四命令
+    `build-vbios-module` / `set-vbios-payload` / `reset-vbios-payload` /
+    `get-vbios-payload-status`（run_invocation 短路，平台门 +
+    NVOC_LINUX_VBIOS_ROOT 预演口）。
+- **热换语义源码级确认**：payload 在 probe 期重读 + GSP boot args 每次
+  attach 重做（kgspConstructEngine 分配/kgspDestructEngine 释放）→
+  同字节数 payload 覆盖 + 单卡 unbind/bind 即热换；Size 是模块参数，
+  字节变化必须 reload。`nv_pci_remove` 在 usage_count≠0 时自旋等待
+  （不可硬拆）。
+- **待用户机闭环**：build-vbios-module（真编译）→ set-vbios-payload
+  → journalctl/nvidia-smi 判决 → 热换实验 → reset 回退；Ada/Ampere
+  representation 车道、4094B 参数扩容（>6 卡）、Pascal（真刷）留后续。

@@ -5,8 +5,13 @@ mod error;
 mod gpu;
 mod gpu_type;
 pub mod kmd;
+/// Linux B′ 车道：GSP vBIOS override 的 conf/firmware/apply/status/reset
+/// （runtime 平台门，双 target 可编译）。
+pub mod linux_vbios;
 
 pub use gpu::nvapi_init_attempted;
+/// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等）。
+pub mod module_patch;
 mod nvapi;
 pub mod nvml;
 pub mod operation;

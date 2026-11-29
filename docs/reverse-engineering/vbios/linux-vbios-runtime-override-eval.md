@@ -1,6 +1,8 @@
 # Linux 侧 vbios runtime override 可行性评估
 
 日期：2026-11-16 · 结论：**可行，且有已发布、已实测的参考实现**
+（2026-11-29 二次考察勘误见 §6：stock 615+ 自带二进制 registry 车道；不重启换
+镜像有源码级路径）
 
 ## 1. 生态地图（本轮考察定案）
 
@@ -52,9 +54,9 @@ GSP-RM 固件有**原生 vbios override 接收面**——patch 只是喂数：
 
 1. **镜像注入（per-boot）——现成**：上述 kernel patch 车道。Windows 三车道
    （vix 注册表整镜像 / mVolt romOverride 片段 / NVAPI 运行时 CONTROL）
-   中前两条依赖 Windows devreg（Linux `NVreg_RegistryDwords` 只能传
-   string dword，无二进制 blob 等价物），在 Linux 的对应物就是 GSP
-   boot-args 注入 = 已被该 loader 实现。
+   中前两条依赖 Windows devreg；Linux 的对应物 = stock
+   `NVreg_RegistryBinaryFilePerDevice` 二进制 registry 车道 + GSP boot-args
+   注入（§6 勘误 1/2——此前"无二进制 blob 等价物"的说法有误）。
 2. **运行时设置面（mid-session）——部分现成**：LACT 证明 Linux 用户态可达
    NVML + 私有 NVAPI（libnvidia-api.so.1 的 QueryInterface）+ RM ioctl
    （NVOS54）。nvoc 已有 `get-rm-info`（/dev/nvidiactl NVOS54 汇总）。
@@ -68,7 +70,20 @@ GSP-RM 固件有**原生 vbios override 接收面**——patch 只是喂数：
 
 ## 4. nvoc 集成路线
 
-- **A（推荐起步）**：nvoc 的 `set-vbios-override`（power cap/OCP/电压墙
+- **B′（2026-11-29 二次考察后的推荐，依据 §6）**：nvoc 自带那 199 行 patch，
+  自己打 patch + 编核心 `nvidia.ko`（patch 只碰 nvidia.ko 内的文件），不依赖
+  loader 工具。运行时只需要三样东西：打过 patch 的 `nvidia.ko`、payload 文件
+  （`/lib/firmware/nvidia/<x>/<bdf>.bin`）、`/etc/modprobe.d/*.conf`（mode=2 /
+  Size / Image 路径，按 `pci=DDDD:BB:DD.F` 作用域）。生效 = `rmmod`+`modprobe`
+  或单卡 unbind/bind。可跳过的全是 loader 的产品化层：`nvbios system install`
+  （装 Python 工具 + 内核/驱动更新钩子 + systemd 定时器）、initramfs/独立启动项
+  /GRUB·BLS·UKI 适配、Secure Boot 签名与 MOK（SB 关时 `system.py:521` `sign()`
+  直接返回）、回滚事务、GUI、发行版 DKMS 补丁适配、参数 1024→4094 B 扩容
+  （stock 每参数 1024 B，十几张卡以内够用）。约束：patch 后的 nvidia.ko 必须
+  与已装用户态同版本源码构建；内核更新后需重编；若该机 nvidia 从 initramfs
+  早期装载，rootfs 的 modprobe.d 早期不可见——重建 initramfs 或改用
+  `rmmod`/`modprobe`。
+- **A（依赖第三方 loader）**：nvoc 的 `set-vbios-override`（power cap/OCP/电压墙
   双代 patch 生成器已实装）输出 .rom → vix `normalize --representation`
   （Turing 不需要 / Ada `ada-relocated-v2` / Ampere `ampere-relocated-v1`）
   → loader payload（`nvbios system prepare/install/enroll/reconcile`）。
@@ -86,3 +101,99 @@ GSP-RM 固件有**原生 vbios override 接收面**——patch 只是喂数：
   原文与 `_payload.py` C 头，源码级参考）
 - Windows 侧对照：mVolt OCP CONTROL 车道全解见
   [mvolt-ocp-control-lane.md](../nvapi/mvolt-ocp-control-lane.md)
+
+## 6. 二次考察勘误（2026-11-29，对照 stock 620.70.06 源码）
+
+行号均指 reverse/open-gpu-kernel-modules（620.70.06）与 loader 的
+patches/615-vbios-override-per-gpu.patch。
+
+**勘误 1——"Linux 无二进制 blob 等价物"是错的。** stock 615+ 开源模块自带
+`NVreg_RegistryBinaryFilePerDevice`（nv-reg.h:258；os-registry.c:307
+`nv_parse_per_device_binary_option_string`）：
+`options nvidia NVreg_RegistryBinaryFilePerDevice="pci=DDDD:BB:DD.F;<key=相对路径>;…"`，
+probe 期对**正在 probe 的那张卡**用 `request_firmware("nvidia/<相对路径>")` 把
+文件读进该卡的 registry binary 键（nv-pci.c:1489）。loader 的
+`per-device-binary-loader-backport.patch` 只是把它 backport 到 595。另外
+per-GPU procfs 二进制写（`/proc/driver/nvidia/gpus/<bdf>/registry`，
+nv-procfs.c:400/1469）仍在，仅打 deprecation 警告。
+
+**勘误 2——override 接收面是 NVIDIA 自家的半成品，patch 只是补胶水。**
+`GSP_ARGUMENTS_CACHED`（NV_ABI_STABLE）原生带 `vbiosOverrideArgs{pa,size}`
+（gsp_init_args.h:108）；生成头里 `gpuReadVbiosOverrideRegkeys()` 是
+`return NV_ERR_NOT_SUPPORTED;` 的空桩（g_gpu_nvoc.h:6562，实现未随开源树
+发布）。GSP 固件消费端 + OS 层二进制 registry 加载端都是 stock 的，开源树
+唯一缺的是 `kgspAllocBootArgsCommon` 末尾那 ~100 行（把 registry 镜像搬进
+sysmem memdesc 并填 `pGspArgs->vbiosOverrideArgs`；整份 patch 199 行含注释）。
+这就是"其实不难"的根据。
+
+**勘误 3——"只能 per-boot、非 mid-session"要分两层。**
+
+- **镜像本身**：boot args 在 `kgspConstructEngine` 分配、`kgspDestructEngine`
+  释放（kernel_gsp.c:5883/7151），即每次 GPU attach 重做；payload 文件在
+  probe 期重读。所以**不重启换镜像** = 覆盖 payload 文件（**字节数必须不变**，
+  `RmLinuxVbiosOverrideSize` 是模块参数）→ `echo <bdf> >
+  /sys/bus/pci/drivers/nvidia/unbind`（`nv_pci_remove` 在 usage_count≠0 时
+  自旋等待归零，不硬拆）→ `echo <bdf> > …/bind`。约束：该卡无进程占用
+  （停 miner/CUDA、`nvidia-smi -pm 0`、显示不在这张卡上）；新 payload 被拒
+  则 GSP 回落 stock；重启后回到 initramfs 里 enroll 的那份。loader 工具没
+  暴露这条——它的 initramfs/独立启动项路线是为首装（模块参数只能装载期给）
+  + 黑屏兜底。**硬件未验**：615/620 GSP 下 unbind→bind 重附着待一跑。
+- **运行参数**：仍走 RM control（§4.C），与镜像无关。
+- **Pascal 不在车内的任何一层**：无 GSP 即无 override 车道，只能真刷。
+
+## 7. B′ 实装手册（2026-11-29 第二十三轮，已实装）
+
+nvoc 现在自带 B′ 车道四命令（`cli/src/lib.rs`，run_invocation 短路、平台门
+Linux-only；`NVOC_LINUX_VBIOS_ROOT` 指向假机树可在任意主机 dry-run 预演）：
+
+| 命令 | 作用 |
+|---|---|
+| `build-vbios-module --source <tree> [--jobs N] [--install] [--reload]` | 锚点补丁器（core/module_patch.rs，615/620 双锚点 fail-closed）→ `make modules` → `modinfo -F vbios_override_per_gpu nvidia.ko`==1 校验 → 装 `/usr/lib/modules/$(uname -r)/updates/vbios-override/` + `depmod -a` → 重载 |
+| `set-vbios-payload [--device BDF] [--image dump.rom] [--payload prebuilt.bin] [--mode hot\|reload\|none] [--yes] [--dry-run]` | dump（缺省 sysfs ROM）→ 同 set-vbios-override 的补丁集（--power-max-w/--volt-*-mv/--thermal-temps/--factory-clock/--factory-offset/--fan-max/--perf-cf-target/--perf-cf-policy/--pascal-ladder）→ GSP 契约校验（恰一 checksum 干净 legacy image + PCI ID 对账 + ≤512 KiB）→ `/lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin` + `/etc/modprobe.d/nvoc-vbios.conf` → 应用 |
+| `get-vbios-payload-status` | 只读对账：模块补丁判据（MODULE_INFO）/conf/payload SHA/kernel log `vbios_override` 行/nvidia-smi 功耗墙 |
+| `reset-vbios-payload [--device BDF] [--mode …]` | 删 conf + payload → reload/hot → stock 回落 |
+
+**实装判决**（对照 §2/§6 的假设，全部源码级落实）：
+- Linux **无 offset-fragment（romOverrideNN）车道**——GSP 解析器
+  （`kgspVbiosOverrideFindLegacy` 移植进 core/vbios/payload.rs）要求恰一
+  完整 legacy 镜像；"fragment"退化为离线补丁出全镜像，结果等价。
+- payload 构建器 `vbios/payload.rs`：first-bank 裁切（≥2 legacy 候选 → 裁到
+  第二张起点）+ 尾部 FF 修剪 + checksum 兜底修复 + 族门（Pascal/未知 PCI ID
+  拒绝）。**真 fixture 判决：TU106（1.rom，328 KB）直接可出 payload；
+  GB206 全 dump 裁切后仍 1.08 MB 超 512 KiB**——GB20x/Ampere/Ada 都要
+  vix normalize 的 EFI 丢弃/裁尾 representation（留后续车道），错误信息
+  已指明。
+- 199 行 615 patch **不能对 620 直接 git apply**（锚点漂移 1200+ 行）——
+  补丁器是锚点插入式（EOL 自适应 CRLF/LF、逐点幂等、首改备份
+  `.nvoc-vbios-orig/`），锚点对本地 stock 620.70.06 克隆逐行核实，
+  集成测试真锚全命中。
+- **热换语义**：payload 在 probe 期重读（`RegistryBinaryFilePerDevice`）+
+  boot args 每次 attach 重做 → **同字节数 payload 覆盖 + 单卡
+  unbind/bind 即热换**；字节数变了（Size 是模块参数）必须 reload。
+  热换前置 `/proc/*/fd` 扫 `/dev/nvidia*` 占用者（`--yes` 强行）。
+- modprobe 参数限 stock 1024 B/参数（约 4-6 卡；4094 扩容 patch 不在 B′）。
+- Windows 端到端预演已过：假机树 dry-run + 实写（payload 328192 B SHA
+  `ef3e5da9…`、conf 语法、unbind/bind 文件、PCI ID 不符被拒）。
+
+**用户机流程**（Turing 卡，Pascal 不适用）：
+
+```sh
+# 0) 前置：open 内核模块 615.x/620.x、kernel headers、gcc、同版本
+#    open-gpu-kernel-modules 源码树
+# 1) 补丁 + 编译 + 安装 + 重载
+sudo nvoc-cli build-vbios-module --source ~/src/open-gpu-kernel-modules-620.70.06 \
+  --install --reload
+modinfo nvidia | grep vbios_override_per_gpu     # 判据：1
+# 2) 首次写（先 conf-only，重启或 reload 生效）
+sudo nvoc-cli set-vbios-payload --image dump.rom --power-max-w 175 --mode none
+sudo nvoc-cli get-vbios-payload-status
+# 3) 热换实验（同字节数 payload；占用卡先停负载）
+sudo nvoc-cli set-vbios-payload --power-max-w 180 --mode hot
+journalctl -k -b | grep vbios_override; nvidia-smi -q -d POWER
+# 4) 回退
+sudo nvoc-cli reset-vbios-payload --mode reload
+```
+
+坑：内核更新后重跑 build-vbios-module（loader 的钩子干的就是这件事，
+B′ 按需手跑）；nvidia 从 initramfs 早期装载时 rootfs 的 modprobe.d
+早期不可见 → 重建 initramfs 或走 reload；热换显示卡会杀会话。

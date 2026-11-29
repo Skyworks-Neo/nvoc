@@ -69,6 +69,7 @@ mod vbios;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::path::Path;
 
 #[derive(Debug)]
 pub enum CliError {
@@ -253,6 +254,14 @@ pub enum Command {
     SetPrivateTargetTempLimit,
     SetTempLimit,
     SetVbiosOverride,
+    /// Linux B′ 车道（GSP override payload）：补丁 + 全镜像 payload + conf。
+    SetVbiosPayload,
+    /// Linux B′：删 conf + payload，回落 stock。
+    ResetVbiosPayload,
+    /// Linux B′：只读对账（模块补丁判据/conf/payload/kernel log）。
+    GetVbiosPayloadStatus,
+    /// Linux B′：open-gpu-kernel-modules 补丁 + 编译 + 安装 + 重载。
+    BuildVbiosModule,
     SetFanSpeed,
     SetFreqLock,
     SetGpcVoltLock,
@@ -557,6 +566,13 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
     static SPECS: std::sync::OnceLock<Vec<(Command, CommandSpec)>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
         vec![
+            (
+                Command::BuildVbiosModule,
+                CommandSpec {
+                    options: Box::leak(Box::new(["source", "jobs", "install", "reload", "dry-run"])),
+                    ..CommandSpec::new("build-vbios-module", Group::Power, "Linux B′ lane: patch an open-gpu-kernel-modules source tree with the GSP vBIOS override glue (anchor-inserted, fail-closed on unsupported driver versions — the ~100 lines stock 615+/620 lack: gpuReadVbiosOverrideRegkeys is an NV_ERR_NOT_SUPPORTED stub), run `make modules`, verify `modinfo -F vbios_override_per_gpu nvidia.ko` == 1, and optionally install every .ko into /usr/lib/modules/$(uname -r)/updates/vbios-override/ + depmod -a, then reload. --source <tree> required; --jobs N (default 8); --install/--reload. Requires kernel headers + gcc on the target machine; the patched module must match the installed userspace version exactly")
+                },
+            ),
             (
                 Command::ClearEdid,
                 CommandSpec {
@@ -879,6 +895,12 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 },
             ),
             (
+                Command::GetVbiosPayloadStatus,
+                CommandSpec {
+                    ..CommandSpec::new("get-vbios-payload-status", Group::Power, "Linux B′ lane: read-only reconciliation of the GSP vBIOS override state — driver version + kernel, whether the loaded nvidia module carries the vbios_override_per_gpu marker (the patch judge), per-GPU /proc+/sys identity, the nvoc modprobe conf entries (mode=2/size/image), the installed payload files with SHA256, the kernel log's vbios_override lines (staged/rejected) and an nvidia-smi power-limit summary. Companion of set/reset-vbios-payload and build-vbios-module")
+                },
+            ),
+            (
                 Command::GetVfeTables,
                 CommandSpec {
                     arity: (0, 0),
@@ -1164,6 +1186,13 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 Command::ResetVbiosOverride,
                 CommandSpec {
                     ..CommandSpec::new("reset-vbios-override", Group::Power, "Delete the `vbios` registry override (vix-loader lane) from every NVIDIA display adapter's driver key — the driver falls back to the on-flash VBIOS at the next init (restart Windows / re-enable the GPU). GPU-INDEPENDENT (pure SetupDi + registry, never touches NVAPI): works when the GPU is dead with code 43 from a rejected override — this is the recovery entry point. Idempotent: no override present is a success")
+                },
+            ),
+            (
+                Command::ResetVbiosPayload,
+                CommandSpec {
+                    options: Box::leak(Box::new(["device", "mode", "dry-run"])),
+                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF) or only removes files (--mode none; takes effect at the next driver load). The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
                 },
             ),
             (
@@ -1851,6 +1880,32 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 },
             ),
             (
+                Command::SetVbiosPayload,
+                CommandSpec {
+                    options: Box::leak(Box::new([
+                        "device",
+                        "image",
+                        "payload",
+                        "mode",
+                        "power-max-w",
+                        "volt-rel-mv",
+                        "volt-alt-mv",
+                        "volt-ov-mv",
+                        "volt-vmin-mv",
+                        "thermal-temps",
+                        "factory-clock",
+                        "factory-offset",
+                        "fan-max",
+                        "perf-cf-target",
+                        "perf-cf-policy",
+                        "pascal-ladder",
+                        "dry-run",
+                        "yes",
+                    ])),
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), validate the GSP receiver contract (exactly one checksum-clean legacy image, PCI ID match, ≤512 KiB from the legacy image), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (refused); Ampere/Ada may exceed the 512 KiB receiver limit (refused until the relocated-representation lane lands). --payload FILE stages a prebuilt image (still fully validated). Rollback = reset-vbios-payload; a rejected payload falls back to stock automatically")
+                },
+            ),
+            (
                 Command::SetVfeVarEntry,
                 CommandSpec {
                     arity: (3, 3),
@@ -2111,6 +2166,536 @@ fn render_reset_vbios_override_invocation(invocation: &Invocation) -> CliResult<
                 "restart Windows (or disable/enable the GPU) to fall back to the on-flash VBIOS"
                     .to_string(),
             );
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+// ── Linux B′ 车道（GSP override payload + 内核补丁模块，2026-11-29）──────
+//
+// GPU 无关系统级命令（/proc + /sys + 文件面 + 少量 shell），不经 target
+// 管线、无 OperationKind。平台门在 renderer 内：Windows 上默认报
+// Linux-only；设 NVOC_LINUX_VBIOS_ROOT 指向假机树可在任意主机上做
+// dry-run 预演（测试/演示用）。
+
+fn linux_vbios_root() -> std::path::PathBuf {
+    std::env::var_os("NVOC_LINUX_VBIOS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
+fn render_linux_vbios_payload_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
+    let root = linux_vbios_root();
+    if !nvoc_core::linux_vbios::platform_supported()
+        && std::env::var_os("NVOC_LINUX_VBIOS_ROOT").is_none()
+    {
+        return Err(CliError::new(
+            "linux vbios lane: Linux-only (GSP override payload + kernel-module patch lane; \
+             no Windows registry equivalent) — set NVOC_LINUX_VBIOS_ROOT to preview against \
+             a fake machine tree",
+        ));
+    }
+    match invocation.command {
+        Some(Command::SetVbiosPayload) => render_set_vbios_payload(invocation, &root),
+        Some(Command::ResetVbiosPayload) => render_reset_vbios_payload(invocation, &root),
+        Some(Command::GetVbiosPayloadStatus) => render_get_vbios_payload_status(invocation, &root),
+        Some(Command::BuildVbiosModule) => render_build_vbios_module(invocation, &root),
+        _ => unreachable!("linux vbios short-circuit covers only its four commands"),
+    }
+}
+
+/// Linux lane 的补丁选项解析（与 set-vbios-override 同语义子集）。
+fn parse_linux_patch_set(
+    invocation: &Invocation,
+) -> CliResult<nvoc_core::linux_vbios::VbiosPatchSet> {
+    let mut set = nvoc_core::linux_vbios::VbiosPatchSet::default();
+    if let Some(w) = invocation
+        .options
+        .get("power-max-w")
+        .and_then(|v| v.first())
+    {
+        let watts: f64 = w
+            .parse()
+            .map_err(|e| CliError::new(format!("--power-max-w: {e}")))?;
+        set.power_peak_mw = Some((watts * 1000.0).round() as u32);
+    }
+    for (key, role) in [
+        ("volt-rel-mv", nvoc_core::vbios::tables_v3::RailRole::Rel),
+        ("volt-alt-mv", nvoc_core::vbios::tables_v3::RailRole::Alt),
+        ("volt-ov-mv", nvoc_core::vbios::tables_v3::RailRole::Ov),
+        (
+            "volt-vmin-mv",
+            nvoc_core::vbios::tables_v3::RailRole::VminEvaluated,
+        ),
+    ] {
+        if let Some(v) = invocation.options.get(key).and_then(|x| x.first()) {
+            let mv = v
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--{key}: {e}")))?;
+            set.voltage_walls_mv.push((role, mv));
+        }
+    }
+    for spec in invocation
+        .options
+        .get("thermal-temps")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, temps) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--thermal-temps {spec:?}: expected INDEX:C1,C2,C3"))
+        })?;
+        let idx: usize = idx
+            .parse()
+            .map_err(|e| CliError::new(format!("--thermal-temps: {e}")))?;
+        let mut vals = [0i16; 3];
+        for (i, part) in temps.split(',').enumerate().take(3) {
+            vals[i] = (part
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--thermal-temps: {e}")))?
+                * 32.0)
+                .round() as i16;
+        }
+        set.thermal_temps.push((idx, vals));
+    }
+    for spec in invocation
+        .options
+        .get("factory-clock")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, khz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-clock {spec:?}: expected INDEX:KHZ"))
+        })?;
+        set.factory_clock_khz.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?,
+            khz.trim()
+                .parse::<i64>()
+                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?,
+        ));
+    }
+    for spec in invocation
+        .options
+        .get("factory-offset")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, khz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-offset {spec:?}: expected INDEX:KHZ"))
+        })?;
+        set.factory_offset_khz.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?,
+            khz.trim()
+                .parse::<i64>()
+                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?,
+        ));
+    }
+    for spec in invocation.options.get("fan-max").into_iter().flatten() {
+        let (ch, level) = spec
+            .split_once(':')
+            .map(|(a, b)| (a, Some(b)))
+            .unwrap_or((spec, None));
+        let ch: usize = ch
+            .parse()
+            .map_err(|e| CliError::new(format!("--fan-max: {e}")))?;
+        let level = match level {
+            Some(v) => {
+                let n: u16 = v
+                    .trim()
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--fan-max: {e}")))?;
+                if n > 100 {
+                    return Err(CliError::new(format!(
+                        "--fan-max level {n}% outside 0..100"
+                    )));
+                }
+                Some(n as u8)
+            }
+            None => None,
+        };
+        set.fan_force.push((ch, level));
+    }
+    for spec in invocation
+        .options
+        .get("perf-cf-target")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, raw) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--perf-cf-target {spec:?}: expected INDEX:RAW"))
+        })?;
+        let raw: u32 = match raw.trim().strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16)
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+            None => raw
+                .trim()
+                .parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+        };
+        set.perf_cf_targets.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+            raw,
+        ));
+    }
+    for spec in invocation
+        .options
+        .get("perf-cf-policy")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, state) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--perf-cf-policy {spec:?}: expected INDEX:ON|OFF"))
+        })?;
+        let active = match state.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => true,
+            "off" | "0" | "false" => false,
+            other => {
+                return Err(CliError::new(format!(
+                    "--perf-cf-policy state {other:?}: expected ON|OFF"
+                )));
+            }
+        };
+        set.perf_cf_policies.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-policy: {e}")))?,
+            active,
+        ));
+    }
+    if let Some(v) = invocation
+        .options
+        .get("pascal-ladder")
+        .and_then(|v| v.first())
+    {
+        let mhz: f64 = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("--pascal-ladder: {e}")))?;
+        if !(100.0..=5000.0).contains(&mhz) {
+            return Err(CliError::new(format!(
+                "--pascal-ladder {mhz} MHz outside 100..5000"
+            )));
+        }
+        set.pascal_ladder_mhz = Some(mhz);
+    }
+    Ok(set)
+}
+
+fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let patch = parse_linux_patch_set(invocation)?;
+    let mode = invocation
+        .options
+        .get("mode")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("none");
+    let req = nvoc_core::linux_vbios::SetRequest {
+        device: invocation
+            .options
+            .get("device")
+            .and_then(|v| v.first())
+            .cloned(),
+        image: match invocation.options.get("image").and_then(|v| v.first()) {
+            Some(path) => Some(
+                std::fs::read(path)
+                    .map_err(|e| CliError::new(format!("failed to read --image {path:?}: {e}")))?,
+            ),
+            None => None,
+        },
+        payload: match invocation.options.get("payload").and_then(|v| v.first()) {
+            Some(path) => {
+                Some(std::fs::read(path).map_err(|e| {
+                    CliError::new(format!("failed to read --payload {path:?}: {e}"))
+                })?)
+            }
+            None => None,
+        },
+        patch,
+        mode: nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
+        assume_yes: invocation.options.contains_key("yes"),
+        dry_run: invocation.options.contains_key("dry-run"),
+    };
+    let out = nvoc_core::linux_vbios::set_vbios_payload(root, &req)
+        .map_err(|e| CliError::new(format!("set-vbios-payload: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "device": {"bdf": out.device.bdf, "vendor": out.device.vendor, "device": out.device.device, "model": out.device.model},
+                "payload_path": out.payload_path,
+                "payload_size": out.payload_size,
+                "payload_sha256": out.payload_sha256,
+                "legacy_offset": out.legacy_offset,
+                "legacy_length": out.legacy_length,
+                "cut_at": out.cut_at,
+                "tail_trimmed": out.tail_trimmed,
+                "checksum_repaired": out.checksum_repaired,
+                "conf_path": out.conf_path,
+                "conf_devices": out.conf_devices,
+                "mode": out.mode.as_str(),
+                "applied": out.applied,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!(
+                "set-vbios-payload [{}] {} — {}",
+                out.mode.as_str(),
+                out.device.bdf,
+                out.device.model
+            )];
+            text.push(format!(
+                "  payload: {} ({} bytes, sha256 {}…)",
+                out.payload_path,
+                out.payload_size,
+                &out.payload_sha256[..16.min(out.payload_sha256.len())]
+            ));
+            if out.cut_at.is_some() {
+                text.push(format!(
+                    "  first-bank cut at {:#x}, tail trimmed {} bytes",
+                    out.cut_at.unwrap_or(0),
+                    out.tail_trimmed
+                ));
+            }
+            text.push(format!(
+                "  conf: {} ({})",
+                out.conf_path,
+                out.conf_devices.join(", ")
+            ));
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing written".to_string());
+            } else if out.applied {
+                text.push(
+                    "  applied — check dmesg `vbios_override` lines and nvidia-smi -q -d POWER"
+                        .to_string(),
+                );
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_reset_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let mode = invocation
+        .options
+        .get("mode")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("reload");
+    let out = nvoc_core::linux_vbios::reset_vbios_payload(
+        root,
+        invocation
+            .options
+            .get("device")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
+        invocation.options.contains_key("dry-run"),
+    )
+    .map_err(|e| CliError::new(format!("reset-vbios-payload: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "removed": out.removed,
+                "conf_devices_before": out.conf_devices_before,
+                "mode": out.mode.as_str(),
+                "applied": out.applied,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!("reset-vbios-payload [{}]", out.mode.as_str())];
+            for r in &out.removed {
+                text.push(format!("  removed: {r}"));
+            }
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing written".to_string());
+            } else if out.applied {
+                text.push(
+                    "  reset applied — stock VBIOS is back (verify with nvidia-smi)".to_string(),
+                );
+            } else {
+                text.push("  files removed; takes effect at the next driver load".to_string());
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let st = nvoc_core::linux_vbios::status(root)
+        .map_err(|e| CliError::new(format!("get-vbios-payload-status: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "driver_version": st.driver_version,
+                "kernel": st.kernel,
+                "module_path": st.module_path,
+                "patched_module": st.patched_module,
+                "gpus": st.gpus.iter().map(|g| json!({
+                    "bdf": g.bdf, "vendor": g.vendor, "device": g.device, "model": g.model,
+                })).collect::<Vec<_>>(),
+                "conf_path": st.conf_path,
+                "conf_devices": st.conf_devices.iter().map(|d| json!({
+                    "bdf": d.bdf, "size": d.size, "image_rel": d.image_rel,
+                })).collect::<Vec<_>>(),
+                "payloads": st.payloads.iter().map(|p| json!({
+                    "name": p.name, "size": p.size, "sha256": p.sha256,
+                })).collect::<Vec<_>>(),
+                "override_log": st.override_log,
+                "power_summary": st.power_summary,
+                "notes": st.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec!["get-vbios-payload-status (Linux GSP override lane)".to_string()];
+            text.push(format!(
+                "  driver: {}  kernel: {}",
+                st.driver_version.as_deref().unwrap_or("?"),
+                st.kernel.as_deref().unwrap_or("?")
+            ));
+            text.push(format!(
+                "  module: {} — override patch marker: {}",
+                st.module_path.as_deref().unwrap_or("?"),
+                if st.patched_module {
+                    "present"
+                } else {
+                    "MISSING (run build-vbios-module)"
+                }
+            ));
+            for g in &st.gpus {
+                text.push(format!(
+                    "  gpu {} {:04x}:{:04x} {}",
+                    g.bdf, g.vendor, g.device, g.model
+                ));
+            }
+            if st.conf_devices.is_empty() {
+                text.push(format!("  conf: none at {}", st.conf_path));
+            } else {
+                for d in &st.conf_devices {
+                    text.push(format!(
+                        "  conf {} → {} ({} bytes)",
+                        d.bdf, d.image_rel, d.size
+                    ));
+                }
+            }
+            for p in &st.payloads {
+                text.push(format!("  payload {} ({} bytes)", p.name, p.size));
+            }
+            for l in &st.override_log {
+                text.push(format!("  kernel: {l}"));
+            }
+            for n in &st.notes {
+                text.push(format!("  note: {n}"));
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_build_vbios_module(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let source = invocation
+        .options
+        .get("source")
+        .and_then(|v| v.first())
+        .map(std::path::PathBuf::from);
+    let dry_run = invocation.options.contains_key("dry-run");
+    let Some(source) = source else {
+        // 探测模式：只报驱动版本 + 补丁是否已在位（不需要 --source 树）。
+        return Err(CliError::new(
+            "build-vbios-module: --source <open-gpu-kernel-modules tree> required (probe: \
+             point it at the tree for version/patch-state check)",
+        ));
+    };
+    let out = nvoc_core::linux_vbios::build_module(
+        root,
+        &source,
+        invocation
+            .options
+            .get("jobs")
+            .and_then(|v| v.first())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8),
+        invocation.options.contains_key("install"),
+        invocation.options.contains_key("reload"),
+        dry_run,
+    )
+    .map_err(|e| CliError::new(format!("build-vbios-module: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "driver_version": out.driver_version,
+                "kernel": out.kernel,
+                "already_patched": out.patch_report.already_patched,
+                "patch_edits": out.patch_report.edits,
+                "backups": out.patch_report.backups.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "built": out.built,
+                "installed": out.installed,
+                "verified": out.verified,
+                "reloaded": out.reloaded,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!(
+                "build-vbios-module: driver {} (kernel {})",
+                out.driver_version,
+                out.kernel.as_deref().unwrap_or("?")
+            )];
+            text.push(format!(
+                "  patch: {} ({} edit(s){})",
+                if out.patch_report.already_patched {
+                    "already in place"
+                } else {
+                    "applied"
+                },
+                out.patch_report.edits.len(),
+                if out.patch_report.backups.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} backup(s)", out.patch_report.backups.len())
+                }
+            ));
+            for b in &out.built {
+                text.push(format!("  built: {b}"));
+            }
+            for i in &out.installed {
+                text.push(format!("  installed: {i}"));
+            }
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing executed".to_string());
+            } else if out.verified {
+                text.push("  verified: modinfo vbios_override_per_gpu=1 — modprobe will now stage the override".to_string());
+            }
             Ok(RunOutput {
                 rendered: text.join("\n"),
                 exit_code: 0,
@@ -3262,6 +3847,38 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .num_args(0..=1)
             .default_missing_value("15")
             .help("set-vbios-override (both modes): after a healthy reinit print a press-Y confirm with the given timeout (default 15s) — a black screen means no Y arrives and the write rolls back automatically (same restore path as --auto-apply)"),
+        "device" => Arg::new("device")
+            .long("device")
+            .value_name("BDF")
+            .action(ArgAction::Set)
+            .help("linux vbios lane: target GPU PCI address (0000:03:00.0, as /proc/driver/nvidia/gpus lists); default = the only GPU when exactly one is present"),
+        "payload" => Arg::new("payload")
+            .long("payload")
+            .value_name("FILE")
+            .action(ArgAction::Set)
+            .help("set-vbios-payload: stage a prebuilt payload .bin (skips the dump+patch stage; still fully validated against the GSP receiver contract)"),
+        "yes" => Arg::new("yes")
+            .long("yes")
+            .action(ArgAction::SetTrue)
+            .help("set-vbios-payload --mode hot: proceed even though /dev/nvidia* is held by running processes (they will be killed or the unbind hangs — stop them instead)"),
+        "source" => Arg::new("source")
+            .long("source")
+            .value_name("TREE")
+            .action(ArgAction::Set)
+            .help("build-vbios-module: open-gpu-kernel-modules source tree matching the INSTALLED driver version exactly (version.mk is checked against anchors)"),
+        "jobs" => Arg::new("jobs")
+            .long("jobs")
+            .value_name("N")
+            .action(ArgAction::Set)
+            .help("build-vbios-module: parallel make jobs (default 8)"),
+        "install" => Arg::new("install")
+            .long("install")
+            .action(ArgAction::SetTrue)
+            .help("build-vbios-module: copy every built .ko into /usr/lib/modules/$(uname -r)/updates/vbios-override/ and run depmod -a (updates/ wins on the next modprobe)"),
+        "reload" => Arg::new("reload")
+            .long("reload")
+            .action(ArgAction::SetTrue)
+            .help("build-vbios-module --install: rmmod/modprobe the nvidia stack right after install (kills any GPU session on that driver)"),
         _ => unreachable!("unknown command-specific option {name}"),
     }
 }
@@ -3391,7 +4008,10 @@ fn collect_named_options(
             | "kmd"
             | "ddc"
             | "unsafe"
-            | "remove-tdp-limit" => {
+            | "remove-tdp-limit"
+            | "yes"
+            | "install"
+            | "reload" => {
                 if matches.get_flag(name) {
                     options.insert(name.to_string(), vec!["true".to_string()]);
                 }
@@ -3418,6 +4038,17 @@ pub fn run_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
     // Meta command: interface-resolution probe, no GPU targets either.
     if invocation.command == Some(Command::Doctor) {
         return render_doctor_invocation(invocation);
+    }
+    // Linux B′ 车道四命令：GPU 无关系统级命令（/proc + /sys + 文件面 +
+    // 少量 shell），绕开 target 发现；平台门在 renderer 内。
+    if matches!(
+        invocation.command,
+        Some(Command::BuildVbiosModule)
+            | Some(Command::GetVbiosPayloadStatus)
+            | Some(Command::ResetVbiosPayload)
+            | Some(Command::SetVbiosPayload)
+    ) {
+        return render_linux_vbios_payload_invocation(invocation);
     }
     // GPU 无关命令（纯 SetupDi + 注册表，vix loader unload 语义）：GPU 代码
     // 43 / 驱动拒载 override 时 NVAPI 枚举死路，reset 必须绕开 target 发现。
@@ -4042,6 +4673,14 @@ fn execute_target(
         Command::GetGpuList => unreachable!("get-gpu-list is handled before target execution"),
         Command::List => unreachable!("list is handled in run_invocation"),
         Command::Doctor => unreachable!("doctor is handled in run_invocation"),
+        // Linux B′ 车道四命令：run_invocation 短路（GPU 无关系统级命令，
+        // 无 target 管线）。
+        Command::SetVbiosPayload
+        | Command::ResetVbiosPayload
+        | Command::GetVbiosPayloadStatus
+        | Command::BuildVbiosModule => unreachable!(
+            "linux vbios lane commands short-circuit in run_invocation (no GPU target)"
+        ),
         Command::ProfileCaptureStock => {
             let store = profile_store(invocation)?;
             let (_, identity) = profile_live_identity(target)?;
@@ -13923,7 +14562,11 @@ mod tests {
             | Command::ProfileCopy
             | Command::ProfileDelete
             | Command::ProfileExport
-            | Command::ProfileImport => {}
+            | Command::ProfileImport
+            | Command::SetVbiosPayload
+            | Command::ResetVbiosPayload
+            | Command::GetVbiosPayloadStatus
+            | Command::BuildVbiosModule => {}
         }
     }
 
@@ -14407,6 +15050,66 @@ mod tests {
         assert_eq!(
             invocation.options.get("failsafe").and_then(|v| v.first()),
             Some(&"15".to_string())
+        );
+    }
+
+    #[test]
+    fn linux_vbios_payload_options_parse() {
+        // 四命令全部可解析 + bool 旗标进 contains_key（死代码防线，同
+        // auto-apply 教训）。
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--device",
+            "0000:03:00.0",
+            "--power-max-w",
+            "175",
+            "--thermal-temps",
+            "0:95,95,95",
+            "--mode",
+            "hot",
+            "--yes",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::SetVbiosPayload));
+        assert!(invocation.options.contains_key("yes"));
+        assert!(invocation.options.contains_key("device"));
+        assert_eq!(
+            invocation.options.get("mode").and_then(|v| v.first()),
+            Some(&"hot".to_string())
+        );
+        let invocation = parse_args(["set-vbios-payload", "--mode", "hot", "--dry-run"]).unwrap();
+        assert!(invocation.options.contains_key("dry-run"));
+        let invocation = parse_args([
+            "reset-vbios-payload",
+            "--device",
+            "0000:03:00.0",
+            "--mode",
+            "none",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::ResetVbiosPayload));
+        assert_eq!(
+            invocation.options.get("mode").and_then(|v| v.first()),
+            Some(&"none".to_string())
+        );
+        let invocation = parse_args(["get-vbios-payload-status"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::GetVbiosPayloadStatus));
+        let invocation = parse_args([
+            "build-vbios-module",
+            "--source",
+            "/tmp/open-gpu-kernel-modules",
+            "--jobs",
+            "16",
+            "--install",
+            "--reload",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::BuildVbiosModule));
+        assert!(invocation.options.contains_key("install"));
+        assert!(invocation.options.contains_key("reload"));
+        assert_eq!(
+            invocation.options.get("jobs").and_then(|v| v.first()),
+            Some(&"16".to_string())
         );
     }
 

@@ -6144,8 +6144,7 @@ fn locate_wall_writes_any_family(
 }
 
 /// 电压墙就地应用（按镜像族分派；整镜像车道）。
-#[cfg(windows)]
-fn patch_wall_any_family(
+pub(crate) fn patch_wall_any_family(
     img: &mut [u8],
     role: crate::vbios::tables_v3::RailRole,
     millivolts: f64,
@@ -6314,8 +6313,7 @@ pub struct SetVbiosOverride {
 }
 
 /// 温度墙 patch（按镜像族分派：GB20x → 3x；就地写 + 校验修复）。
-#[cfg(windows)]
-fn patch_thermal_temps_any_family(
+pub(crate) fn patch_thermal_temps_any_family(
     img: &mut [u8],
     entry_index: usize,
     temps_raw: [i16; 3],
@@ -6359,8 +6357,7 @@ fn patch_thermal_temps_any_family(
 }
 
 /// 出厂时钟 patch（按镜像族分派；is_clock=false = offsets 表）。
-#[cfg(windows)]
-fn patch_factory_clock_any_family(
+pub(crate) fn patch_factory_clock_any_family(
     img: &mut [u8],
     is_clock: bool,
     entry_index: usize,
@@ -6408,8 +6405,7 @@ fn patch_factory_clock_any_family(
 }
 
 /// 风扇强制最大散热 patch（按镜像族分派：GB20x → 3x）。
-#[cfg(windows)]
-fn patch_fan_force_any_family(
+pub(crate) fn patch_fan_force_any_family(
     img: &mut [u8],
     channel: usize,
     level: Option<u8>,
@@ -6448,8 +6444,7 @@ fn patch_fan_force_any_family(
 }
 
 /// PERF_CF 控制器 target patch（按镜像族分派）。
-#[cfg(windows)]
-fn patch_perf_cf_target_any_family(
+pub(crate) fn patch_perf_cf_target_any_family(
     img: &mut [u8],
     controller_index: usize,
     target_raw: u32,
@@ -6486,8 +6481,7 @@ fn patch_perf_cf_target_any_family(
 }
 
 /// PERF_CF 策略激活位 patch（按镜像族分派）。
-#[cfg(windows)]
-fn patch_perf_cf_policy_any_family(
+pub(crate) fn patch_perf_cf_policy_any_family(
     img: &mut [u8],
     policy_index: usize,
     active: bool,
@@ -6518,8 +6512,7 @@ fn patch_perf_cf_policy_any_family(
 }
 
 /// Pascal P0 上限 patch（就地写 + 校验修复）。
-#[cfg(windows)]
-fn patch_pascal_p0_any_family(
+pub(crate) fn patch_pascal_p0_any_family(
     img: &mut [u8],
     limits_mhz: [f64; 3],
 ) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
