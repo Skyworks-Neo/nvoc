@@ -5,20 +5,22 @@
 //! 同判据）：
 //!
 //! - payload 内**恰一**张合法 legacy 镜像（55AA + PCIR code type 0、PCI ID
-//!   匹配、镜像加性 checksum == 0）——多张或零张 → 整体拒收回落 stock
-//! - GSP 固件从 legacy 镜像起点读到 payload 末尾，上限 512 KiB（Turing
-//!   `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada 容量审计同限）
-//! - Windows 的 offset-fragment（`romOverrideNN`）语义在 Linux **不可表达**：
-//!   本模块把「dump + 离线补丁」折叠成全镜像 payload——first-bank 裁切 +
-//!   尾部擦除填充修剪，等价 vix `loader.bin`（保守并集语义）
+//!   匹配、镜像加性 checksum == 0）——多张或零张 → GSP 整体拒收回落 stock
+//! - GSP 固件从 legacy 镜像起点读到 payload 末尾（reportedly 512 KiB 量级；
+//!   Turing `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada 容量审计）
 //!
-//! 全部 fail-closed：形状不认识/ID 不一致/族越界/超限就报错，不猜。
+//! **数值安全 clamp 一律不做**（用户裁定 2026-11-29：专业超频，GSP 接受能
+//! 驱动起来就放行；GSP 拒收 = 回落 stock = 安全失败）。本模块的全部预检
+//! 都降级为 warning（进 notes），只保留**变换**（first-bank 裁切 / FF 尾
+//! 修剪 / checksum 兜底修复——它们只提高 GSP 接受率）与**格式/编码约束**
+//! （u16/u32 编码域不可表示 → 变换无法进行才报错）。`transform=false`
+//! （预构建 `--payload` 通道）字节原样直通，只出对账 warning。
 
 use super::families::{self, Family};
 use super::image_chain::{self, RomImage};
-use crate::error::Error;
 
-/// GSP 固件从 legacy 镜像起点到 payload 末尾的接收上限（512 KiB）。
+/// GSP 固件 vBIOS staging 接收端的报告上限（Turing 静态分析 + loader 容量
+/// 审计；**仅作 warning 基准，不拦截**——不同代际/固件版本可能不同）。
 pub const GSP_RECEIVE_LIMIT: usize = 512 * 1024;
 
 /// GSP 解析器视角下的一张 legacy 镜像候选（55AA + PCIR code type 0）。
@@ -63,22 +65,27 @@ pub fn legacy_images(data: &[u8]) -> Vec<LegacyImage> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Payload {
     pub bytes: Vec<u8>,
-    /// legacy 镜像在 payload 内的起点（GSP 从这里读到末尾）。
+    /// legacy 镜像在 payload 内的起点（GSP 从这里读到末尾；无镜像时 0）。
     pub legacy_offset: usize,
+    /// legacy 镜像声明长度（无镜像时 0）。
     pub legacy_length: usize,
     pub vendor: u16,
     pub device: u16,
-    /// 被裁掉的第二 bank 起点（原 dump 内偏移；单 bank 时 None）。
+    /// 被裁掉的第二 bank 起点（原 dump 内偏移；单 bank/直通时 None）。
     pub cut_at: Option<usize>,
     /// 尾部擦除填充（超出最后一张镜像声明边界的字节）修剪量。
     pub tail_trimmed: usize,
     /// 是否兜底修复过 legacy checksum（上游补丁管线漏修时）。
     pub checksum_repaired: bool,
+    /// 预构建直通（`--payload` 通道：字节原样，只对账）。
+    pub shipped_raw: bool,
+    /// 全部预检警告（GSP 拒收点——拒绝 = 回落 stock = 安全失败，放行）。
+    pub warnings: Vec<String>,
 }
 
-/// 架构门：GSP override 只覆盖 Turing/Ampere/Ada/GB20x——Pascal 及更早无
-/// GSP-RM 车道（真刷 flash 是唯一路），未知 PCI ID 一并拒绝（fail-closed）。
-fn family_gate(data: &[u8], device: u16) -> Result<(), Error> {
+/// 架构门（警告化）：GSP override 只覆盖 Turing/Ampere/Ada/GB20x——Pascal
+/// 及更早无 GSP-RM（payload 对驱动惰性）、未知 PCI ID 一并警告。
+fn family_note(data: &[u8], device: u16) -> Option<String> {
     let versions = families::scan_bios_versions(data);
     let refs: Vec<&str> = versions.iter().map(String::as_str).collect();
     let arch = families::architecture(device, &refs);
@@ -86,52 +93,85 @@ fn family_gate(data: &[u8], device: u16) -> Result<(), Error> {
         arch.family,
         Some(Family::Turing | Family::Ampere | Family::Ada | Family::BlackwellGb20x)
     ) {
-        return Ok(());
+        return None;
     }
-    Err(Error::from(format!(
-        "vbios payload: PCI device 10de:{device:04x} is outside the GSP override scope \
-         (family {:?}) — Pascal and older GPUs have no GSP-RM lane, flash is the only path",
+    Some(format!(
+        "PCI device 10de:{device:04x} is outside the GSP override scope (family {:?}) — \
+         Pascal and older GPUs have no GSP-RM lane (the payload is inert); flash is the \
+         only path",
         arch.family.map(|f| f.name()).unwrap_or("unknown")
-    )))
+    ))
 }
 
-/// 从 vBIOS dump 构建 GSP override payload：
+/// 从 vBIOS dump 构建 GSP override payload。
 ///
-/// 1. 枚举 legacy 镜像候选；PCI ID 全体一致 + `expected` 对账 + 族门
-/// 2. ≥2 张（双 bank dump）→ 裁到第二张的起点（first-bank，vix `loader.bin`）
-/// 3. 尾部修剪：裁到最后一张镜像的声明边界（FF 擦除填充丢弃）
-/// 4. 重验"恰一"；legacy checksum 兜底修复
-/// 5. `sent = len - legacy_offset` 超 512 KiB → 报错（Ampere/Ada 需要
-///    representation 裁切——丢 EFI 镜像重组链，尚未实装）
-pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>) -> Result<Payload, Error> {
+/// - `transform=true`（dump + 补丁 → payload）：≥2 张 legacy 候选 → 裁到第二
+///   张的起点（first-bank，vix `loader.bin`）→ 尾部修剪到最后一张镜像边界 →
+///   legacy checksum 兜底修复。**全部预检只出 warning，不拦截**。
+/// - `transform=false`（`--payload` 预构建直通）：字节原样，仅对账。
+pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool) -> Payload {
+    let mut warnings = Vec::new();
     let images = legacy_images(dump);
-    let first = images.first().ok_or_else(|| {
-        Error::from(
-            "vbios payload: no legacy image (55AA + PCIR code type 0) in the dump — \
-             a full two-bank flash dump should carry two, an erased one none",
-        )
-    })?;
+    let Some(first) = images.first() else {
+        warnings.push(
+            "no legacy image (55AA + PCIR code type 0) in the bytes — GSP will refuse \
+             this payload and fall back to stock"
+                .to_string(),
+        );
+        return Payload {
+            bytes: dump.to_vec(),
+            legacy_offset: 0,
+            legacy_length: 0,
+            vendor: 0,
+            device: 0,
+            cut_at: None,
+            tail_trimmed: 0,
+            checksum_repaired: false,
+            shipped_raw: !transform,
+            warnings,
+        };
+    };
     let (vendor, device) = (first.vendor, first.device);
     for img in &images {
         if (img.vendor, img.device) != (vendor, device) {
-            return Err(Error::from(format!(
-                "vbios payload: legacy image at {:#x} has PCI ID {vendor:04x}:{device:04x} \
-                 but the one at {:#x} has {:04x}:{:04x} — GSP hard-matches every candidate \
-                 and would refuse the whole payload",
+            warnings.push(format!(
+                "legacy image at {:#x} has PCI ID {vendor:04x}:{device:04x} but the one \
+                 at {:#x} has {:04x}:{:04x} — GSP hard-matches every candidate and \
+                 would refuse the whole payload (stock fallback)",
                 first.offset, img.offset, img.vendor, img.device
-            )));
+            ));
+            break;
         }
     }
     if let Some((ev, ed)) = expected
         && (vendor, device) != (ev, ed)
     {
-        return Err(Error::from(format!(
-            "vbios payload: dump legacy image is {vendor:04x}:{device:04x} but the target \
-             device is {ev:04x}:{ed:04x} — GSP matches PCI ID at GSP-RM boot"
-        )));
+        warnings.push(format!(
+            "payload legacy image is {vendor:04x}:{device:04x} but the target device is \
+             {ev:04x}:{ed:04x} — GSP matches PCI ID at GSP-RM boot and will refuse \
+             (stock fallback)"
+        ));
     }
-    family_gate(dump, device)?;
+    if let Some(note) = family_note(dump, device) {
+        warnings.push(note);
+    }
 
+    if !transform {
+        return Payload {
+            bytes: dump.to_vec(),
+            legacy_offset: first.offset,
+            legacy_length: first.length,
+            vendor,
+            device,
+            cut_at: None,
+            tail_trimmed: 0,
+            checksum_repaired: false,
+            shipped_raw: true,
+            warnings,
+        };
+    }
+
+    // 变换：first-bank 裁切 → 尾部修剪 → checksum 兜底。
     let cut = images
         .get(1)
         .map(|second| second.offset)
@@ -139,8 +179,6 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>) -> Result<Payloa
     let cut_at = (cut < dump.len()).then_some(cut);
     let mut bytes = dump[..cut].to_vec();
 
-    // 尾部修剪：保留到最后一张镜像的声明边界（PCIR/NPDS 都算），之后的
-    // FF 擦除填充丢弃。
     let mut tail_trimmed = 0usize;
     {
         let (pci, npds, _) = image_chain::scan_images(&bytes);
@@ -159,47 +197,67 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>) -> Result<Payloa
     }
 
     let re = legacy_images(&bytes);
-    let img = re.first().ok_or_else(|| {
-        Error::from("vbios payload: after the first-bank cut no legacy image remains (internal)")
-    })?;
-    if re.len() != 1 {
-        return Err(Error::from(format!(
-            "vbios payload: {} legacy images remain after the cut at {:#x} — refusing",
-            re.len(),
-            cut
-        )));
+    match re.first() {
+        None => {
+            warnings.push(
+                "after the first-bank cut no legacy image remains — shipping the raw \
+                 dump unchanged (GSP will decide)"
+                    .to_string(),
+            );
+            Payload {
+                bytes: dump.to_vec(),
+                legacy_offset: first.offset,
+                legacy_length: first.length,
+                vendor,
+                device,
+                cut_at,
+                tail_trimmed,
+                checksum_repaired: false,
+                shipped_raw: false,
+                warnings,
+            }
+        }
+        Some(img) => {
+            if re.len() != 1 {
+                warnings.push(format!(
+                    "{} legacy images remain after the cut at {:#x} — GSP would refuse \
+                     the whole payload (stock fallback)",
+                    re.len(),
+                    cut
+                ));
+            }
+            let mut checksum_repaired = false;
+            if !img.checksum_ok {
+                let last = img.offset + img.length - 1;
+                let sum = bytes[img.offset..last]
+                    .iter()
+                    .fold(0u8, |a, &x| a.wrapping_add(x));
+                bytes[last] = sum.wrapping_neg();
+                checksum_repaired = true;
+            }
+            let sent = bytes.len() - img.offset;
+            if sent > GSP_RECEIVE_LIMIT {
+                warnings.push(format!(
+                    "{sent} bytes from the legacy image exceed the reported 512 KiB GSP \
+                     receiver limit — shipping anyway (GSP refuses → stock fallback); \
+                     the relocated representation (drop the EFI image / trim to the \
+                     last data image) would shrink this"
+                ));
+            }
+            Payload {
+                bytes,
+                legacy_offset: img.offset,
+                legacy_length: img.length,
+                vendor,
+                device,
+                cut_at,
+                tail_trimmed,
+                checksum_repaired,
+                shipped_raw: false,
+                warnings,
+            }
+        }
     }
-
-    let mut checksum_repaired = false;
-    if !img.checksum_ok {
-        let last = img.offset + img.length - 1;
-        let sum = bytes[img.offset..last]
-            .iter()
-            .fold(0u8, |a, &x| a.wrapping_add(x));
-        bytes[last] = sum.wrapping_neg();
-        checksum_repaired = true;
-    }
-
-    let sent = bytes.len() - img.offset;
-    if sent > GSP_RECEIVE_LIMIT {
-        return Err(Error::from(format!(
-            "vbios payload: {sent} bytes from the legacy image exceed the GSP receiver's \
-             512 KiB limit — this image needs the relocated representation (drop the EFI \
-             image / trim to the last data image, the vix `normalize --representation` \
-             lane; not implemented yet). Turing single-bank images fit as-is"
-        )));
-    }
-
-    Ok(Payload {
-        bytes,
-        legacy_offset: img.offset,
-        legacy_length: img.length,
-        vendor,
-        device,
-        cut_at,
-        tail_trimmed,
-        checksum_repaired,
-    })
 }
 
 #[cfg(test)]
@@ -207,7 +265,7 @@ mod tests {
     use super::*;
     use crate::vbios::image_chain::testutil::push_image;
 
-    /// 双 bank 合成 dump：bank0 = legacy + NPDS 数据镜像，bank1 = legacy 副本。
+    /// 双 bank 合成 dump：bank0 = legacy + 数据镜像 + FF 尾填充，bank1 = legacy 副本。
     #[test]
     fn two_bank_cut_keeps_exactly_one() {
         let mut dump = Vec::new();
@@ -218,7 +276,8 @@ mod tests {
         push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
         assert_eq!(legacy_images(&dump).len(), 2);
 
-        let p = build_payload(&dump, None).expect("cut to first bank");
+        let p = build_payload(&dump, None, true);
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert_eq!(p.legacy_offset, 0);
         assert_eq!(p.vendor, 0x10DE);
         assert_eq!(p.device, 0x1F08);
@@ -228,25 +287,34 @@ mod tests {
         assert_eq!(re.len(), 1);
         assert!(re[0].checksum_ok, "cut payload must checksum clean");
         assert!(p.bytes.len() - p.legacy_offset <= GSP_RECEIVE_LIMIT);
+        assert!(!p.shipped_raw);
     }
 
-    /// 第二 bank PCI ID 不同 → GSP 会整体拒收，构建器先行拒绝。
+    /// 第二 bank PCI ID 不同 → 不再拦截（用户裁定），警告 + GSP 拒 → stock。
     #[test]
-    fn mismatched_second_bank_id_refused() {
+    fn mismatched_second_bank_id_is_a_warning() {
         let mut dump = Vec::new();
         push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
         push_image(&mut dump, [0x55, 0xAA], 0, 0x1F82, false, 0x18, None);
-        let err = build_payload(&dump, None).unwrap_err();
-        assert!(err.to_string().contains("hard-matches"));
+        let p = build_payload(&dump, None, true);
+        assert!(
+            p.warnings.iter().any(|w| w.contains("hard-matches")),
+            "{:?}",
+            p.warnings
+        );
     }
 
-    /// expected 对账：目标卡 PCI ID 与 dump 不符 → 拒绝。
+    /// expected 对账：目标卡 PCI ID 与 dump 不符 → 警告（GSP 会拒 → stock）。
     #[test]
-    fn expected_pci_id_mismatch_refused() {
+    fn expected_pci_id_mismatch_is_a_warning() {
         let mut dump = Vec::new();
         push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
-        let err = build_payload(&dump, Some((0x10DE, 0x2504))).unwrap_err();
-        assert!(err.to_string().contains("target device"));
+        let p = build_payload(&dump, Some((0x10DE, 0x2504)), true);
+        assert!(
+            p.warnings.iter().any(|w| w.contains("target device")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     /// checksum 兜底：镜像内容被补丁管线弄坏后构建器修复并标记。
@@ -255,13 +323,31 @@ mod tests {
         let mut dump = Vec::new();
         push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
         dump[0x100] ^= 0xFF;
-        let p = build_payload(&dump, None).expect("repair");
+        let p = build_payload(&dump, None, true);
         assert!(p.checksum_repaired);
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert!(legacy_images(&p.bytes)[0].checksum_ok);
     }
 
-    /// 真 fixture：TU106（1.rom）/GB206（GB206.rom）——已裁切则恰一且不超限，
-    /// 超 512 KiB 则必须给出 representation 提示；Pascal（P104.rom）必须拒。
+    /// 预构建直通：字节原样（cut_at=None、不修复、shipped_raw）。
+    #[test]
+    fn prebuilt_passthrough_ships_raw() {
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F82, false, 0x18, None);
+        let p = build_payload(&dump, None, false);
+        assert!(p.shipped_raw);
+        assert_eq!(
+            p.bytes.len(),
+            dump.len(),
+            "raw passthrough must not transform"
+        );
+        assert_eq!(p.cut_at, None);
+        assert!(!p.checksum_repaired);
+    }
+
+    /// 真 fixture：TU106（1.rom）干净出 payload；GB206 超 512 KiB → 警告放行；
+    /// P104（Pascal）→ 警告（车道惰性）。
     #[test]
     fn real_fixtures() {
         for (name, path) in [("tu106", "../1.rom"), ("gb206", "../GB206.rom")] {
@@ -269,35 +355,32 @@ mod tests {
                 eprintln!("skip: {path} not present");
                 continue;
             };
-            match build_payload(&d, None) {
-                Ok(p) => {
-                    let sent = p.bytes.len() - p.legacy_offset;
-                    assert!(
-                        sent <= GSP_RECEIVE_LIMIT,
-                        "{name}: sent {sent} bytes over the GSP 512 KiB limit"
-                    );
-                    assert!(legacy_images(&p.bytes).len() == 1);
-                    println!(
-                        "{name}: legacy at {:#x}, payload {} bytes (sent {sent}, cut {:?}, trimmed {})",
-                        p.legacy_offset,
-                        p.bytes.len(),
-                        p.cut_at,
-                        p.tail_trimmed
-                    );
-                }
-                Err(e) => {
-                    assert!(
-                        e.to_string().contains("512 KiB"),
-                        "{name}: unexpected error {e}"
-                    );
-                    println!("{name}: over-limit (representation lane needed): {e}");
-                }
+            let p = build_payload(&d, None, true);
+            assert!(
+                !legacy_images(&p.bytes).is_empty(),
+                "{name} lost its legacy image"
+            );
+            let sent = p.bytes.len() - p.legacy_offset;
+            println!(
+                "{name}: legacy at {:#x}, payload {} bytes (sent {sent}, cut {:?}, trimmed {}, {} warning(s))",
+                p.legacy_offset,
+                p.bytes.len(),
+                p.cut_at,
+                p.tail_trimmed,
+                p.warnings.len()
+            );
+            for w in &p.warnings {
+                println!("  warn: {w}");
             }
         }
         if let Ok(d) = std::fs::read("../P104.rom") {
-            let err = build_payload(&d, None).unwrap_err();
-            assert!(err.to_string().contains("no GSP-RM lane"));
-            println!("p104: refused as expected: {err}");
+            let p = build_payload(&d, None, true);
+            assert!(
+                p.warnings.iter().any(|w| w.contains("no GSP-RM lane")),
+                "{:?}",
+                p.warnings
+            );
+            println!("p104: warning-only as expected");
         }
     }
 }

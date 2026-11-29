@@ -19,7 +19,7 @@
 //! [`platform_supported`]（CLI 层报 Linux-only）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
@@ -405,13 +405,35 @@ pub struct SetRequest {
     pub device: Option<String>,
     /// vBIOS dump（None = sysfs 现读）。
     pub image: Option<Vec<u8>>,
-    /// 预构建 payload（跳过补丁阶段；仍过 PCI ID/族/单镜像校验）。
+    /// 预构建 payload（字节原样直通，只出对账警告）。
     pub payload: Option<Vec<u8>>,
     pub patch: VbiosPatchSet,
     pub mode: ApplyMode,
     /// 热模式跳过占用检查（自担风险）。
     pub assume_yes: bool,
+    /// 应用后轮询设备回归；超时 = 自动回退**本次指令**的 conf+payload 更改
+    /// （Windows --auto-apply 的 Linux 同构物；开机期拒收本来就自动回落
+    /// stock——这是给"收下了但 GSP init 崩"的第三级失败补的网）。
+    pub auto_apply: bool,
+    /// auto-apply 轮询次数（500ms 间隔；默认 20 = 10s；测试调小）。
+    pub auto_apply_polls: u32,
     pub dry_run: bool,
+}
+
+impl Default for SetRequest {
+    fn default() -> Self {
+        Self {
+            device: None,
+            image: None,
+            payload: None,
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::None,
+            assume_yes: false,
+            auto_apply: false,
+            auto_apply_polls: 20,
+            dry_run: false,
+        }
+    }
 }
 
 /// `set-vbios-payload` 回执。
@@ -432,8 +454,67 @@ pub struct SetOutcome {
     pub conf_devices: Vec<String>,
     pub mode: ApplyMode,
     pub applied: bool,
+    /// auto-apply 验证失败 → 本次更改已自动还原（stock 在位）。
+    pub rolled_back: bool,
     pub dry_run: bool,
     pub notes: Vec<String>,
+}
+
+/// auto-apply：轮询 `/proc/driver/nvidia/gpus/<bdf>` 回归（驱动重 probe 的
+/// 正信号）；500ms 间隔。卡没回来 = 第三级失败（GSP init 崩）。
+fn wait_device_up(root: &Path, bdf: &str, polls: u32) -> bool {
+    let dev = root.join("proc/driver/nvidia/gpus").join(bdf);
+    // 先睡后查：GSP init 需要数秒，首轮立即查只会看到旧状态。
+    for _ in 0..polls {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if dev.exists() {
+            return true;
+        }
+    }
+    dev.exists()
+}
+
+/// 还原**本次指令**的更改：payload 恢复旧字节（或删新文件）+ conf 恢复旧
+/// 文本（或删文件）——Windows --auto-apply 的"只回退本次"语义。
+fn revert_payload_changes(
+    root: &Path,
+    prev_payload: &Option<(PathBuf, Vec<u8>)>,
+    new_payload_path: &Path,
+    prev_conf: &Option<String>,
+    conf_path: &Path,
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    match prev_payload {
+        Some((old_path, old_bytes)) => {
+            std::fs::write(old_path, old_bytes).map_err(|e| {
+                Error::from(format!("auto-apply revert: restore old payload ({e})"))
+            })?;
+            if new_payload_path != old_path.as_path() {
+                let _ = std::fs::remove_file(new_payload_path);
+            }
+            notes.push(format!(
+                "auto-apply: restored previous payload {}",
+                old_path.display()
+            ));
+        }
+        None => {
+            let _ = std::fs::remove_file(new_payload_path);
+            notes.push("auto-apply: removed this run's payload".to_string());
+        }
+    }
+    match prev_conf {
+        Some(text) => {
+            std::fs::write(conf_path, text)
+                .map_err(|e| Error::from(format!("auto-apply revert: restore conf ({e})")))?;
+            notes.push("auto-apply: restored previous conf".to_string());
+        }
+        None => {
+            let _ = std::fs::remove_file(conf_path);
+            notes.push("auto-apply: removed this run's conf".to_string());
+        }
+    }
+    let _ = root;
+    Ok(())
 }
 
 /// 完整流水线：dump/补丁 → payload 校验 → 安装 firmware → conf → apply。
@@ -445,13 +526,16 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
     let built_payload: Option<Payload>;
     let bytes: Vec<u8> = if let Some(pre) = &req.payload {
         built_payload = None;
-        // 预构建 payload 仍走全量校验（单镜像 + PCI ID 对账 + 族门 + 限长）。
-        let p = payload::build_payload(pre, Some((device.vendor, device.device)))?;
+        // 预构建 payload：字节原样直通（用户裁定不 clamp），只出对账警告。
+        let p = payload::build_payload(pre, Some((device.vendor, device.device)), false);
         notes.push(format!(
-            "prebuilt payload re-validated (legacy at {:#x}, {} bytes)",
+            "prebuilt payload shipped raw (legacy at {:#x}, {} bytes)",
             p.legacy_offset,
             p.bytes.len()
         ));
+        for w in &p.warnings {
+            notes.push(format!("warning: {w}"));
+        }
         p.bytes
     } else {
         let dump = match &req.image {
@@ -478,7 +562,10 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
         if !patches.is_empty() {
             notes.push(format!("{} patch write(s) applied", patches.len()));
         }
-        let p = payload::build_payload(&img, Some((device.vendor, device.device)))?;
+        let p = payload::build_payload(&img, Some((device.vendor, device.device)), true);
+        for w in &p.warnings {
+            notes.push(format!("warning: {w}"));
+        }
         built_payload = Some(p.clone());
         p.bytes
     };
@@ -535,10 +622,30 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
             conf_devices: devices.iter().map(|d| d.bdf.clone()).collect(),
             mode: req.mode,
             applied: false,
+            rolled_back: false,
             dry_run: true,
             notes,
         });
     }
+
+    // auto-apply 快照：本次指令写盘前的 payload/conf 原件（只回退本次）。
+    let prev_payload: Option<(PathBuf, Vec<u8>)> = {
+        // 同 BDF 的现行 payload（sha 前缀匹配的第一份）。
+        let mut hit = None;
+        if let Ok(dir) = std::fs::read_dir(root.join(PAYLOAD_DIR_REL)) {
+            for f in dir.flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if name.starts_with(&format!("{}-", device.bdf)) && name.ends_with(".bin") {
+                    if let Ok(bytes) = std::fs::read(f.path()) {
+                        hit = Some((f.path(), bytes));
+                    }
+                    break;
+                }
+            }
+        }
+        hit
+    };
+    let prev_conf = std::fs::read_to_string(&conf_path).ok();
 
     std::fs::create_dir_all(payload_path.parent().expect("has parent"))
         .map_err(|e| Error::from(format!("linux vbios: cannot create firmware dir ({e})")))?;
@@ -569,22 +676,60 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
     std::fs::write(&conf_path, &conf_text)
         .map_err(|e| Error::from(format!("linux vbios: cannot write conf ({e})")))?;
 
-    // 4) 应用。
-    let applied = match req.mode {
+    // 4) 应用 + auto-apply 验证（第三级失败网：GSP init 崩 → 自动还原本次更改）。
+    let mut applied = false;
+    let mut rolled_back = false;
+    match req.mode {
         ApplyMode::None => {
             notes.push("mode none: conf written; takes effect on next driver load".to_string());
-            false
+            if req.auto_apply {
+                notes.push("auto-apply has nothing to verify in mode none".to_string());
+            }
         }
-        ApplyMode::Hot => {
-            apply_hot(root, &device.bdf, req.assume_yes, &mut notes)?;
-            true
+        mode @ (ApplyMode::Hot | ApplyMode::Reload) => {
+            match mode {
+                ApplyMode::Hot => apply_hot(root, &device.bdf, req.assume_yes, &mut notes)?,
+                ApplyMode::Reload => apply_reload(root, &mut notes)?,
+                ApplyMode::None => unreachable!("matched above"),
+            }
+            applied = true;
+            if req.auto_apply {
+                let up = wait_device_up(root, &device.bdf, req.auto_apply_polls.max(1));
+                if up {
+                    notes.push("auto-apply: device is back — override accepted".to_string());
+                } else {
+                    notes.push(
+                        "auto-apply: device did NOT come back (GSP init failed) — rolling \
+                         back this command's changes"
+                            .to_string(),
+                    );
+                    revert_payload_changes(
+                        root,
+                        &prev_payload,
+                        &payload_path,
+                        &prev_conf,
+                        &conf_path,
+                        &mut notes,
+                    )?;
+                    match mode {
+                        ApplyMode::Hot => {
+                            apply_hot(root, &device.bdf, true, &mut notes)?;
+                        }
+                        ApplyMode::Reload => {
+                            apply_reload(root, &mut notes)?;
+                        }
+                        ApplyMode::None => unreachable!("matched above"),
+                    }
+                    rolled_back = true;
+                    applied = false;
+                    collect_override_log(root, &mut notes);
+                }
+            }
         }
-        ApplyMode::Reload => {
-            apply_reload(root, &mut notes)?;
-            true
-        }
-    };
-    collect_override_log(root, &mut notes);
+    }
+    if !rolled_back {
+        collect_override_log(root, &mut notes);
+    }
 
     Ok(SetOutcome {
         device,
@@ -605,6 +750,7 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
         conf_devices: devices.iter().map(|d| d.bdf.clone()).collect(),
         mode: req.mode,
         applied,
+        rolled_back,
         dry_run: false,
         notes,
     })
@@ -1342,6 +1488,8 @@ mod tests {
             },
             mode: ApplyMode::Hot,
             assume_yes: true,
+            auto_apply: false,
+            auto_apply_polls: 2,
             dry_run: false,
         };
         let err = set_vbios_payload(&root, &req).unwrap_err();
@@ -1364,6 +1512,8 @@ mod tests {
             patch: VbiosPatchSet::default(),
             mode: ApplyMode::None,
             assume_yes: false,
+            auto_apply: false,
+            auto_apply_polls: 2,
             dry_run: false,
         };
         let err = set_vbios_payload(&root, &req).unwrap_err();
@@ -1405,6 +1555,102 @@ mod tests {
             // 无 symlink 的测试环境只验占用扫描不炸。
             assert!(dev_nvidia_users(&root).is_empty());
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// auto-apply 成功路径：设备回归 → applied、不回退。
+    #[test]
+    fn auto_apply_success_keeps_changes() {
+        let root = temp_root("auto-ok");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        std::fs::write(
+            root.join(CONF_REL),
+            "# pre-existing conf
+",
+        )
+        .unwrap();
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
+        let req = SetRequest {
+            device: Some("0000-03-00-0".to_string()),
+            image: None,
+            payload: Some(dump),
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::Hot,
+            assume_yes: true,
+            auto_apply: true,
+            auto_apply_polls: 2,
+            dry_run: false,
+        };
+        let out = set_vbios_payload(&root, &req).expect("apply");
+        assert!(out.applied && !out.rolled_back, "{:?}", out.notes);
+        assert!(root.join(CONF_REL).is_file());
+        assert!(
+            out.notes.iter().any(|n| n.contains("device is back")),
+            "{:?}",
+            out.notes
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// auto-apply 回滚路径：设备不回归（假机缺 gpus 条目）→ 本次 conf+payload
+    /// 自动还原（Windows --auto-apply 的"只回退本次"语义）。
+    #[test]
+    fn auto_apply_rollback_restores_previous() {
+        let root = temp_root("auto-revert");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        // 第三级失败模拟：apply 后 gpus 条目不回归——select 仍需它存在，
+        // 由后台线程在首轮轮询前（100ms << 500ms）抽走。
+        std::thread::spawn({
+            let dir = root.join("proc/driver/nvidia/gpus/0000-03-00-0");
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        std::fs::write(
+            root.join(CONF_REL),
+            "# pre-existing conf
+",
+        )
+        .unwrap();
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
+        let req = SetRequest {
+            device: Some("0000-03-00-0".to_string()),
+            image: None,
+            payload: Some(dump),
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::Hot,
+            assume_yes: true,
+            auto_apply: true,
+            auto_apply_polls: 2,
+            dry_run: false,
+        };
+        let out = set_vbios_payload(&root, &req).expect("apply+rollback");
+        assert!(out.rolled_back && !out.applied, "{:?}", out.notes);
+        // payload 文件被删（无旧件可还原）、conf 恢复为旧文本。
+        let payload_dir = root.join(PAYLOAD_DIR_REL);
+        let leftovers: Vec<_> = std::fs::read_dir(&payload_dir)
+            .unwrap()
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(CONF_REL)).unwrap(),
+            "# pre-existing conf
+"
+        );
+        assert!(
+            out.notes.iter().any(|n| n.contains("rolling back")),
+            "{:?}",
+            out.notes
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

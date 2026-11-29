@@ -1899,10 +1899,11 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "perf-cf-target",
                         "perf-cf-policy",
                         "pascal-ladder",
+                        "auto-apply",
                         "dry-run",
                         "yes",
                     ])),
-                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), validate the GSP receiver contract (exactly one checksum-clean legacy image, PCI ID match, ≤512 KiB from the legacy image), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (refused); Ampere/Ada may exceed the 512 KiB receiver limit (refused until the relocated-representation lane lands). --payload FILE stages a prebuilt image (still fully validated). Rollback = reset-vbios-payload; a rejected payload falls back to stock automatically")
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), validate the GSP receiver contract (exactly one checksum-clean legacy image, PCI ID match, ≤512 KiB from the legacy image), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (refused); Ampere/Ada may exceed the 512 KiB receiver limit (refused until the relocated-representation lane lands). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
                 },
             ),
             (
@@ -2309,12 +2310,10 @@ fn parse_linux_patch_set(
                     .trim()
                     .parse()
                     .map_err(|e| CliError::new(format!("--fan-max: {e}")))?;
-                if n > 100 {
-                    return Err(CliError::new(format!(
-                        "--fan-max level {n}% outside 0..100"
-                    )));
-                }
-                Some(n as u8)
+                // 无 clamp（用户裁定）：duty 字节语义由卡/驱动裁。
+                Some(u8::try_from(n).map_err(|_| {
+                    CliError::new(format!("--fan-max level {n}% exceeds the u8 duty byte"))
+                })?)
             }
             None => None,
         };
@@ -2376,11 +2375,7 @@ fn parse_linux_patch_set(
             .trim()
             .parse()
             .map_err(|e| CliError::new(format!("--pascal-ladder: {e}")))?;
-        if !(100.0..=5000.0).contains(&mhz) {
-            return Err(CliError::new(format!(
-                "--pascal-ladder {mhz} MHz outside 100..5000"
-            )));
-        }
+        // 无 clamp（用户裁定）：编码域检查在 patch fn（u32 fixed-point）。
         set.pascal_ladder_mhz = Some(mhz);
     }
     Ok(set)
@@ -2418,6 +2413,8 @@ fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<R
         patch,
         mode: nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
         assume_yes: invocation.options.contains_key("yes"),
+        auto_apply: invocation.options.contains_key("auto-apply"),
+        auto_apply_polls: 20,
         dry_run: invocation.options.contains_key("dry-run"),
     };
     let out = nvoc_core::linux_vbios::set_vbios_payload(root, &req)
@@ -2438,6 +2435,7 @@ fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<R
                 "conf_devices": out.conf_devices,
                 "mode": out.mode.as_str(),
                 "applied": out.applied,
+                "rolled_back": out.rolled_back,
                 "dry_run": out.dry_run,
                 "notes": out.notes,
             }))?,
@@ -2473,6 +2471,8 @@ fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<R
             }
             if out.dry_run {
                 text.push("  DRY RUN — nothing written".to_string());
+            } else if out.rolled_back {
+                text.push("  auto-apply ROLLED BACK this run's changes — the device did not come back; stock is in place".to_string());
             } else if out.applied {
                 text.push(
                     "  applied — check dmesg `vbios_override` lines and nvidia-smi -q -d POWER"
@@ -8080,11 +8080,7 @@ fn execute_target(
                         .trim()
                         .parse()
                         .map_err(|e| CliError::new(format!("--thermal-temps temp {c:?}: {e}")))?;
-                    if !(-60.0..=200.0).contains(&c) {
-                        return Err(CliError::new(format!(
-                            "--thermal-temps temp {c}C outside the sane -60..200 C range"
-                        )));
-                    }
+                    // 无 clamp（用户裁定）：1/32 C 单元格由 i16 编码域裁。
                     raw[i] = (c * 32.0).round() as i16;
                 }
                 thermal_temps.push((idx, raw));
@@ -8167,11 +8163,7 @@ fn execute_target(
                         .trim()
                         .parse()
                         .map_err(|e| CliError::new(format!("--pascal-p0 {v:?}: {e}")))?;
-                    if !(100.0..=5000.0).contains(&mhz) {
-                        return Err(CliError::new(format!(
-                            "--pascal-p0 {mhz} MHz outside the sane 100..5000 MHz range"
-                        )));
-                    }
+                    // 无 clamp（用户裁定）：编码域检查在 patch fn（u16 half-MHz）。
                     limits[i] = mhz;
                 }
                 if parts.len() == 1 {
@@ -8198,11 +8190,7 @@ fn execute_target(
                             .trim()
                             .parse()
                             .map_err(|e| CliError::new(format!("--fan-max level {v:?}: {e}")))?;
-                        if n > 100 {
-                            return Err(CliError::new(format!(
-                                "--fan-max level {n}% outside 0..100 (duty percent)"
-                            )));
-                        }
+                        // 无 clamp（用户裁定）：duty 字节语义由卡/驱动裁。
                         Some(n as u8)
                     }
                     None => None,
@@ -8266,12 +8254,8 @@ fn execute_target(
                         .trim()
                         .parse()
                         .map_err(|e| CliError::new(format!("--pascal-ladder {v:?}: {e}")))?;
-                    if !(100.0..=5000.0).contains(&mhz) {
-                        return Err(CliError::new(format!(
-                            "--pascal-ladder {mhz} MHz outside the sane 100..5000 MHz range"
-                        )));
-                    }
-                    Ok(mhz)
+                    // 无 clamp（用户裁定）：编码域检查在 patch fn（u32 fixed-point）。
+                    Ok::<f64, CliError>(mhz)
                 })
                 .transpose()?;
             // 双模：--mode file（默认，vix 整镜像车道）/ --mode patch（mVolt
@@ -15068,10 +15052,12 @@ mod tests {
             "--mode",
             "hot",
             "--yes",
+            "--auto-apply",
         ])
         .unwrap();
         assert_eq!(invocation.command, Some(Command::SetVbiosPayload));
         assert!(invocation.options.contains_key("yes"));
+        assert!(invocation.options.contains_key("auto-apply"));
         assert!(invocation.options.contains_key("device"));
         assert_eq!(
             invocation.options.get("mode").and_then(|v| v.first()),

@@ -149,7 +149,7 @@ Linux-only；`NVOC_LINUX_VBIOS_ROOT` 指向假机树可在任意主机 dry-run �
 | 命令 | 作用 |
 |---|---|
 | `build-vbios-module --source <tree> [--jobs N] [--install] [--reload]` | 锚点补丁器（core/module_patch.rs，615/620 双锚点 fail-closed）→ `make modules` → `modinfo -F vbios_override_per_gpu nvidia.ko`==1 校验 → 装 `/usr/lib/modules/$(uname -r)/updates/vbios-override/` + `depmod -a` → 重载 |
-| `set-vbios-payload [--device BDF] [--image dump.rom] [--payload prebuilt.bin] [--mode hot\|reload\|none] [--yes] [--dry-run]` | dump（缺省 sysfs ROM）→ 同 set-vbios-override 的补丁集（--power-max-w/--volt-*-mv/--thermal-temps/--factory-clock/--factory-offset/--fan-max/--perf-cf-target/--perf-cf-policy/--pascal-ladder）→ GSP 契约校验（恰一 checksum 干净 legacy image + PCI ID 对账 + ≤512 KiB）→ `/lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin` + `/etc/modprobe.d/nvoc-vbios.conf` → 应用 |
+| `set-vbios-payload [--device BDF] [--image dump.rom] [--payload prebuilt.bin] [--mode hot\|reload\|none] [--yes] [--auto-apply] [--dry-run]` | dump（缺省 sysfs ROM）→ 同 set-vbios-override 的补丁集（--power-max-w/--volt-*-mv/--thermal-temps/--factory-clock/--factory-offset/--fan-max/--perf-cf-target/--perf-cf-policy/--pascal-ladder）→ payload 构建（**数值安全 clamp 一律不做**——全部预检降级为 warning：PCI ID 不符/族越界/超 512 KiB/多镜像都放行，GSP 拒收 = 回落 stock = 安全失败；`--payload` 字节原样直通只对账）→ `/lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin` + `/etc/modprobe.d/nvoc-vbios.conf` → 应用 |
 | `get-vbios-payload-status` | 只读对账：模块补丁判据（MODULE_INFO）/conf/payload SHA/kernel log `vbios_override` 行/nvidia-smi 功耗墙 |
 | `reset-vbios-payload [--device BDF] [--mode …]` | 删 conf + payload → reload/hot → stock 回落 |
 
@@ -171,6 +171,19 @@ Linux-only；`NVOC_LINUX_VBIOS_ROOT` 指向假机树可在任意主机 dry-run �
   boot args 每次 attach 重做 → **同字节数 payload 覆盖 + 单卡
   unbind/bind 即热换**；字节数变了（Size 是模块参数）必须 reload。
   热换前置 `/proc/*/fd` 扫 `/dev/nvidia*` 占用者（`--yes` 强行）。
+- **失败表现与自动回退（2026-11-29 第二十四轮补齐）**：Linux 无 code 43。
+  失败三级：① host 拒收（size/解析/PCI ID/checksum）→ patch 的 `done:` 块
+  `_kgspVbiosOverrideFree` + `"rejected override (0x%x); using stock VBIOS"`
+  日志，boot args 照常返回 NV_OK——驱动带 stock vBIOS 正常起来（开机期
+  自动回落，源码保证）；② GSP 固件拒收 → 预期静默回落 stock；③ 镜像收下
+  但 GSP init 崩 → 卡从 `/proc/driver/nvidia/gpus` 消失 + nvidia-smi
+  "No devices found"（显示黑屏、SSH 可用）。`--auto-apply`（Windows 同名
+  语义）= 应用后轮询 `/proc/driver/nvidia/gpus/<bdf>` 回归（10s），超时 =
+  自动还原**本次指令**的 payload/conf 更改（旧字节/旧 conf 回写 + 二次
+  reinit）。人工阶梯：`reset-vbios-payload --mode reload`；GRUB `e` 加
+  `nvidia.NVreg_RegistryDwords=RmLinuxVbiosOverrideDisable=1`（kill
+  switch，patch 首检，驱动照常加载）或
+  `module_blacklist=nvidia,…`；断电永远回 flash stock（无 flash 写入）。
 - modprobe 参数限 stock 1024 B/参数（约 4-6 卡；4094 扩容 patch 不在 B′）。
 - Windows 端到端预演已过：假机树 dry-run + 实写（payload 328192 B SHA
   `ef3e5da9…`、conf 语法、unbind/bind 文件、PCI ID 不符被拒）。

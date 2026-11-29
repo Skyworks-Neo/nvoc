@@ -1591,11 +1591,7 @@ pub fn locate_voltage_wall_writes(
                 writes.push((off, value_uv));
             }
         } else {
-            if value_uv < lo {
-                return Err(Error::from(format!(
-                    "vbios: {millivolts} mV is below the wall's existing min clamp ({lo} µV)"
-                )));
-            }
+            // 无 clamp（用户裁定）：min<=value 的值序约束撤除，写用户要的值。
             writes.push((at + 7, value_uv));
         }
         out.push(VoltageWallPatch3x {
