@@ -443,6 +443,46 @@ fn extract_wheel(wheel: &Path, into: &Path) -> Result<(), BackendError> {
     ))
 }
 
+
+/// Unix: for every collected versioned soname `lib<name>.so.<N>`, add an
+/// unversioned `lib<name>.so` symlink in the cache dir (idempotent). See the
+/// call site for why (cudarc's candidate list never matches the wheel name).
+#[cfg(unix)]
+fn add_soname_symlinks(out_dir: &Path) -> Result<(), BackendError> {
+    for entry in out_dir
+        .read_dir()
+        .map_err(|err| BackendError::Other(format!("cache dir scan: {err}")))?
+    {
+        let name = entry
+            .ok()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Some(dot_so) = name.rfind(".so.") else {
+            continue;
+        };
+        // Versioned soname only (`libX.so.<digits>`); skip existing links.
+        if name[..dot_so].ends_with(".so")
+            || !name[dot_so + 4..].bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let link = out_dir.join(&name[..dot_so + 3]);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        if std::os::unix::fs::symlink(&name, &link).is_ok() {
+            println!("[CUDA] lib provision: soname link {} -> {}", link.display(), name);
+        }
+    }
+    Ok(())
+}
+
+/// Non-unix: nothing to do (Windows DLL names already match the candidates).
+#[cfg(not(unix))]
+fn add_soname_symlinks(_out_dir: &Path) -> Result<(), BackendError> {
+    Ok(())
+}
+
 fn collect_binaries(root: &Path, windows: bool, out_dir: &Path) -> Result<usize, BackendError> {
     let wanted = wanted_binary_prefixes(windows);
     let mut copied = 0usize;
@@ -487,6 +527,16 @@ fn collect_binaries(root: &Path, windows: bool, out_dir: &Path) -> Result<usize,
                 .map_err(|err| BackendError::Other(format!("copy {}: {err}", path.display())))?;
             copied += 1;
         }
+    }
+    // Linux soname compatibility: cudarc's dlopen candidates start with the
+    // UNVERSIONED `lib<name>.so` (then Windows-style `64_<major>` variants),
+    // while wheels only ship the versioned `lib<name>.so.<N>` — neither form
+    // collides, so LD_LIBRARY_PATH never resolves and the loader falls
+    // through to the system libraries (observed: cublasLt=120803 instead of
+    // the cached 13.4). Compatibility symlinks make the unversioned
+    // candidate hit the cache first.
+    if !windows {
+        add_soname_symlinks(out_dir)?;
     }
     Ok(copied)
 }
