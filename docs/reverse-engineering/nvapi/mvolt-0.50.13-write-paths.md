@@ -534,6 +534,34 @@ vBIOS override 全车道（评估与勘误见
   NVIDIA exe = 7z SFX（bsdtar 可解）；528 时代包内驱动为截断名 + SZDD
   压缩（`nvlddmkm.sy_`）→ `System32\expand.exe` 解回（Git Bash 的 MSYS
   expand 抢名，须绝对路径）。
+
+## 20. nvflash 历时考古（2026-11-29 第二十五轮续）
+
+本地 14 版 nvflash（5.13→5.814，2010-2024+）字符串集逐代 diff——"新一代卡
+为什么需要新 nvflash"的完整答案（独立文档
+`docs/reverse-engineering/nvflash/nvflash-generational-requirements.md`，
+脚本 `nvflash_strings_survey.py` 可复跑）：
+
+1. **签名/证书体系**：5.218（Maxwell 2）HULK 安全 vBIOS 验证出现 →
+   5.227 CERT20 → 5.265 init 段签名 → 5.527（Turing）整体签名 + wrhlk →
+   5.541 XUSB FW 组件（Turing 把 USB-C 固件装进 vBIOS）→ 5.667 CERT 2.0 +
+   reference designator → 5.814 CEC-signed + secure version/key index +
+   HVCI 交互。安全面字符串 3→316→909→1262。
+2. **flash 访问协议换轨**：`\.\NVFLASH` 自装驱动（5.227）→
+   `nvapi_QueryInterface`（5.527，与我们 NVAPI 车道同源）→ **PushPoll
+   uCode 协议**（5.590，flash 操作委托卡上 uCode）→ SES/CEC（5.667）→
+   BMC/IPMI + AP0/AP1 SPI（5.780）→ SPI shmoo（5.814）。
+3. **flash 器件/文件系统**：preservation table → EEPROM FS ledger（5.590）
+   → SFDP（5.780）→ AP0/AP1 block protect。
+4. **ID 闸门加深**：PCI → Board ID（5.227）→ GPU/MCU ID（5.527）→
+   designator/system ID（5.667）→ secure version/key index（5.814）。
+5. **组件膨胀**：XUSB FW、InfoROM 对象、preservation tuning、MCU 双镜像。
+
+**对 nvoc 的意义**：nvflash 护城河全在 flash 写入路径；读取路径平凡（sysfs
+rom / payload 管线）。nvoc 不刷 flash，五层闸门全部不适用——"绕开 nvflash"
+成立的根本原因。芯片代际覆盖：5.590 起才有 TU10x、5.780 起 AD10x——Turing
+卡实际需要 5.590+（5.527 连 Turing 都不认识），与"新卡必须新 nvflash"的
+经验一致。
 - **Linux patcher 锚点矩阵**：615.71.09 / 615.78.08 / 620.70.06 /
   620.73.04 九锚点全部唯一命中 → 615.x 全线 + 620.x 线锚点稳定，锚缺失
   fail-closed。
