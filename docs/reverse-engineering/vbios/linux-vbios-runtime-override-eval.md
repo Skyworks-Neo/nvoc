@@ -341,3 +341,21 @@ driver first"）。与 sysfs 的真实关系是**互补而非替代**：
   Pascal 及更早走 legacy RM 但**没有任何 override 消费端**——Linux 的
   legacy 方向完全走不通，车道只有 GSP 一条。clamp 已拆：超 512 KiB 的
   payload 现在带 warning 直发，GSP 接受与否可实证探测（拒 = 回落 stock）。
+
+### 9.6 "Blackwell NVAPI 读只回核心段"彻底解答（第二十五轮续）
+
+**不是驱动的镜像就那么多，是我们自己的 buffer 上限。** nvapi-rs
+`vbios_image()` 的 `NvAPI_GPU_GetVbiosImage` 调用原来给 1 MiB buffer
+（docstring 写着 "typical VBIOS is 64–256 KiB"——391.35 时代 legacy GPU
+V/F 曲线用途的假设）。handler 语义 = 写 `min(image_size, buffer_size)` 并
+回填实际量：
+
+- Turing（328 KB / 双 bank ~500 KB）< 1 MiB → 装得下 → live == nvflash
+  字节级验证 ✓
+- Blackwell（flash ~1.9 MB、legacy+E0 链 ~1.1 MB）> 1 MiB → **静默截断**
+  → "只回核心段"的幻觉
+
+修复：buffer 提到 4 MiB（= RmLinuxVbiosOverride 上限，覆盖所有在售 flash
+尺寸；nvapi-rs 7525504）。残留一步：用户机 Blackwell 上 `get-vbios --out`
+对照 nvflash `--save` 尺寸，排除驱动端另有内部上限的可能（若仍 1 MiB 截断
+则驱动内部 buffer 上限实锤——两种结局都归档）。
