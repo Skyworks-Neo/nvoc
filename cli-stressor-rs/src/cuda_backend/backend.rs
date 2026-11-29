@@ -65,6 +65,8 @@ pub struct CudaBackend {
     /// dispatch variants).
     pub(super) memcpy_probe: bool,
     pub(super) memcpy_probe_reported: HashSet<usize>,
+    /// Sizes whose FP4 scale-mode availability line was already printed.
+    pub(super) fp4_probe_reported: HashSet<usize>,
     /// Wall time spent on first-encounter diagnostics (candidate listing /
     /// full kernel enumeration). The mixed stress loop drains this and
     /// excludes it from the duration budget — diagnostics must not consume
@@ -391,6 +393,7 @@ impl CudaBackend {
             classic_reported: HashSet::new(),
             memcpy_probe: false,
             memcpy_probe_reported: HashSet::new(),
+            fp4_probe_reported: HashSet::new(),
             diag_ns: std::cell::Cell::new(0),
             _atomic_module: atomic_module,
             atomic_fn,

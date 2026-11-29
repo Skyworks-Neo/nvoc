@@ -2237,9 +2237,13 @@ impl CudaBackend {
                     mx_probe_key,
                     Some((probe_sa_ptr as *const _, probe_sb_ptr as *const _)),
                 )?;
-                println!(
-                    "[GEMM-LT] FP4 scale-mode availability: NVFP4 (VEC16_UE4M3) = {nv_count} candidates, MXFP4 (VEC32_UE8M0) = {mx_count}"
-                );
+                // First encounter per size only: the query hits the plan
+                // cache after that, and the answer never changes mid-run.
+                if self.fp4_probe_reported.insert(size) {
+                    println!(
+                        "[GEMM-LT] FP4 scale-mode availability: NVFP4 (VEC16_UE4M3) = {nv_count} candidates, MXFP4 (VEC32_UE8M0) = {mx_count}"
+                    );
+                }
                 if nv_count == 0 {
                     return Err(BackendError::Unsupported(format!(
                         "cublasLt returned no FP4 (VEC16_UE4M3) candidates for size {size} —                          FP4 needs Blackwell (SM100/SM103/SM120) + a recent cublasLt"
