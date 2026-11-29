@@ -386,8 +386,22 @@ BUFFER (-174)`，而 nvflash 读出 **2,048,000 字节**（4 MiB > 2,048,000 →
    线性扫对不齐）；escape 号 0x0700004F 在 kernel 内无裸立即数（计算式
    构造）
 
-**工程处置（nvapi 75255xx+）**：尺寸阶梯 [4 MiB → 1,024,000]——4 MiB 被
-拒（-174）时降级到已知可用档，调用成功但 `size == 1,024,000` 时即 cap
-截断（GA106 拿到半个镜像）。**Windows 上 >1 MiB 全 flash 镜像 NVAPI 车道
-拿不到——nvflash --save / GPU-Z 是唯一出路**（或未来逆向 kernel handler
-的 size 校验绕法）。Linux sysfs 车道不受影响（无此 cap）。
+**GA106 3060 实测关闭全案（阶梯实跑）**：4 MiB → -174（预期）；
+1,024,000 档 → 驱动写入 **563,200 字节**并如实回报。**定性：563,200 =
+RM 完整提取的 vBIOS 镜像**（与 Linux `kvbiosExtractVbiosFromRom` 同一
+对象：base + expansions，非 flash 全量）——不是截断，是"完整但不同定义
+的镜像"。vBIOS 本体（power wall / thermal / factory clock / PERF_CF）
+全在其中，nvoc patch 所需齐备；nvflash 的 2,048,000 = 整个 flash
+（+InfoROM +preservation），两者本来就是不同对象。三个尺寸各归其位：
+
+| 对象 | GA106 | 通道 |
+|---|---|---|
+| RM 提取的 vBIOS | **563,200** | NVAPI（Windows）/ RM init（Linux）|
+| 整个 flash | 2,048,000 | nvflash --save |
+| option ROM 区 | — | sysfs rom（Linux）|
+
+"核心段"措辞作废。残留：Blackwell 新代码复测一次（若回报 size ≤
+1,024,000 即 RM 提取物完整返回，全代际关闭）。kernel 侧 4 MiB 拒收的
+size 校验点定位转为学术问题（阶梯已双分支覆盖），7 处 stamp 候选
+（rva 0x195e1/0x1a25f/0x3d6bba/0x3f1891/0x3f3cfd/0xaae40f/0xb650f6，
+nvlddmkm 621）留 idalib 会话。
