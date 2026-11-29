@@ -1,5 +1,5 @@
-//! CUDA runtime-library provisioning (`--cuda-lib-version` / `--cuda-dll-dir`
-//! / `--cuda-dll-mirror`): resolve, download, verify, extract, and preload
+//! CUDA runtime-library provisioning (`--cuda-lib-version` / `--cuda-lib-dir`
+//! / `--cuda-lib-mirror`): resolve, download, verify, extract, and preload
 //! the exact cublas/cublasLt/nvrtc/cudart binaries a run should use.
 //!
 //! Why: FP8/FP4 kernel availability is a property of the loaded
@@ -395,18 +395,26 @@ fn download_with_fallback(
 }
 
 fn extract_wheel(wheel: &Path, into: &Path) -> Result<(), BackendError> {
-    let status = std::process::Command::new("tar")
-        .args([
-            "-xf",
-            wheel.to_string_lossy().as_ref(),
-            "-C",
-            into.to_string_lossy().as_ref(),
-        ])
-        .status();
-    if status.as_ref().is_ok_and(|s| s.success()) {
-        return Ok(());
+    // Route by magic: wheels are ZIP (PEP 427, "PK"), so unzip is
+    // the primary extractor; GNU tar cannot read zip and would only spew
+    // errors before the fallback fires. tar remains for non-zip payloads.
+    let mut magic = [0u8; 4];
+    let is_zip = std::fs::File::open(wheel)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok_and(|()| magic == *b"PK");
+    if !is_zip {
+        let status = std::process::Command::new("tar")
+            .args([
+                "-xf",
+                wheel.to_string_lossy().as_ref(),
+                "-C",
+                into.to_string_lossy().as_ref(),
+            ])
+            .status();
+        if status.as_ref().is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
     }
-    // GNU tar (Linux default) cannot read zip; try unzip, then python3.
     let unzip = std::process::Command::new("unzip")
         .args([
             "-o",
