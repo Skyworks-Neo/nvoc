@@ -466,6 +466,15 @@ fn add_soname_symlinks(out_dir: &Path) -> Result<(), BackendError> {
         {
             continue;
         }
+        // NVRTC stays on the SYSTEM copy: its output is PTX that the driver
+        // JIT-compiles, so an NVRTC newer than the driver emits PTX the
+        // driver rejects (CUDA_ERROR_UNSUPPORTED_PTX_VERSION — observed with
+        // NVRTC 13.4 on a CUDA 13.0 driver, which disabled every NVRTC-built
+        // kernel). cublasLt is safe to take from the wheel: it ships
+        // precompiled SASS and never touches the driver's JIT.
+        if name.starts_with("libnvrtc") {
+            continue;
+        }
         let link = out_dir.join(&name[..dot_so + 3]);
         if link.symlink_metadata().is_ok() {
             continue;
