@@ -259,6 +259,22 @@ impl CudaBackend {
         // of that file, not of the installed driver.
         let dll_paths = loaded_cuda_dll_paths();
         println!("[CUDA] dlls: {dll_paths}");
+        // NVRTC drives every NVRTC-built kernel (atomic, intalu, gpu-fill)
+        // AND the ride-on-load verification engine. Unlike nvcuda/libcuda it
+        // is NOT shipped by the display driver on either OS (Windows installs
+        // only nvcuda.dll/nvapi64.dll; Linux driver packages only libcuda.so.1)
+        // — it comes from a CUDA toolkit, pip CUDA wheels, or app bundles. A
+        // machine without one silently loses ALL SDC detection, so say so
+        // loudly before any of the per-component warnings fire.
+        let nvrtc_present = (unsafe { cudarc::nvrtc::sys::is_culib_present() }) as bool;
+        if !nvrtc_present {
+            println!(
+                "Warning: NVRTC is not available on this machine — the ride-on-load verification engine, atomic, intalu, and --gpu-generate are DISABLED: the stress will run WITHOUT SDC detection."
+            );
+            println!(
+                "Warning: remediation: install the CUDA toolkit, or provision one with --cuda-lib-version <ver> [--cuda-lib-mirror tuna] (a provisioned NVRTC must not be newer than your driver's JIT — see any UNSUPPORTED_PTX_VERSION warnings)"
+            );
+        }
         let (atomic_module, atomic_fn) = match build_atomic_kernel(&ctx) {
             Ok((module, func)) => (Some(module), Some(func)),
             Err(err) => {

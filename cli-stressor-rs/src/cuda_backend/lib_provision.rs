@@ -443,7 +443,6 @@ fn extract_wheel(wheel: &Path, into: &Path) -> Result<(), BackendError> {
     ))
 }
 
-
 /// Unix: for every collected versioned soname `lib<name>.so.<N>`, add an
 /// unversioned `lib<name>.so` symlink in the cache dir (idempotent). See the
 /// call site for why (cudarc's candidate list never matches the wheel name).
@@ -480,7 +479,11 @@ fn add_soname_symlinks(out_dir: &Path) -> Result<(), BackendError> {
             continue;
         }
         if std::os::unix::fs::symlink(&name, &link).is_ok() {
-            println!("[CUDA] lib provision: soname link {} -> {}", link.display(), name);
+            println!(
+                "[CUDA] lib provision: soname link {} -> {}",
+                link.display(),
+                name
+            );
         }
     }
     Ok(())
