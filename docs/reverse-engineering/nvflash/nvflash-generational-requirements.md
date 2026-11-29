@@ -79,9 +79,32 @@ tuning（5.236）、双镜像 MCU/GMAC（5.227，移动）、InfoROM FS 结构�
 - nvflash 5.527+ 与我们同走 `nvapi_QueryInterface`——它的 NVAPI 枚举/
   D3-cold 能力探测可作为 Linux QI 车道的旁证。
 
-## 4. 语料与复现
+## 4. Linux 版 nvflash 的真实读路径（勘误，2026-11-29 第二次实查）
+
+初判"Linux RM ioctl 车道"**错误**。`NVFlash_Cert_Bypassed_v5.218.0.1_Linux`
+实查（Itanium mangled 类清单 + 路径字符串）：
+
+- **无驱动直读**：`CPCIBusUnixImpl`/`CPCIDeviceAccessorUnixImpl` 走
+  `/proc/bus/pci` + `/sys/bus/pci` 枚举、`/dev/mem` 映射 BAR，直接以寄存器
+  序列驱动 GPU 内部 EEPROM/SPI 控制器（`CEEPROMSerialAtmelImpl`/
+  `SerialSSTImpl`/`SerialMCImpl`/`SerialImpl`/`ParallelIntelImpl`——控制器
+  家族即 RE 蓝图）；`/proc/modules` 检查 + 字符串要求"先卸载 NVIDIA kernel
+  driver"。
+- 范围 = **全 flash 任意 offset**（vBIOS + InfoROM + preservation），
+  `--ifronly` / ROM Meld（`CROMMeldInforomFlashImpl`/`CROMMeldNVFLASHImpl`）
+  —— 刷 vBIOS 时 InfoROM 合并回写。
+- 桥片支持：`CDeviceBridgeBR04Impl` / `CDeviceBridgePLX8747Impl`（多 GPU 板
+  的 NVIDIA 桥片 / PLX 交换芯片下游 GPU）。
+- `CCrossPlatformUnixImpl` = 与 Windows 版共享的跨平台抽象（Windows 侧用
+  `\.\NVFLASH` 自装驱动做同样的事）。
+- 读取容忍未知 EEPROM：`unknown EEPROM acceptable for read operations
+  (level=1)`。
+- 与 sysfs 的关系 = **互补**：sysfs 在驱动绑定状态下可用、仅 option ROM 区；
+  nvflash 直读需卸载驱动、但全 flash + 写 + 桥片。
+
+## 5. 语料与复现
 
 - 语料：`reverse/NVflash/`（14 版本）
 - 脚本：`nvflash_strings_survey.py`（字符串集 diff + 关键字分类 + 代际计数）
 - Linux 覆盖：`NVFlash_Cert_Bypassed_v5.218.0.1_Linux/nvflash`（Linux 版
-  nvflash 自 5.218 就存在——cert-bypass 版，串接 RM ioctl）
+  nvflash 自 5.218 就存在——cert-bypass 版，**无驱动直读**非 RM ioctl）
