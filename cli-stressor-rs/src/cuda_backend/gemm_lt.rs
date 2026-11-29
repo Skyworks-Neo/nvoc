@@ -346,6 +346,32 @@ impl LtLane {
             }
             #[cfg(feature = "cuda11")]
             let _ = key.fast_accum;
+            // FP4 REQUIRES its block-scale mode on the descriptor: the
+            // default SCALAR_32F is invalid for CUDA_R_4F_E2M1 operands and
+            // yields zero heuristic candidates (observed on Blackwell with
+            // cublasLt 13.4 — the mode was missing from this descriptor).
+            // NVFP4 → 16-element UE4M3 blocks; MXFP4 → 32-element UE8M0.
+            // FP8's default tensorwide scalar scale needs no attribute.
+            #[cfg(not(feature = "cuda11"))]
+            if matches!(key.dtype, LtDtype::Fp4Nvfp4 | LtDtype::Fp4Mxfp4) {
+                let scale_mode = if key.dtype == LtDtype::Fp4Nvfp4 {
+                    lt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                } else {
+                    lt_sys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0
+                } as i32;
+                for attr in [
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                ] {
+                    lt_res::set_matmul_desc_attribute(
+                        desc,
+                        attr,
+                        (&scale_mode) as *const i32 as *const _,
+                        std::mem::size_of::<i32>(),
+                    )
+                    .map_err(|err| BackendError::Other(err.to_string()))?;
+                }
+            }
             // Square stress shapes make every layout (size, size) with ld =
             // size regardless of the op flags; the row-major upload identity
             // is the same as the classic path (see the gemm_sample_check
@@ -437,7 +463,9 @@ impl LtLane {
             // CUDA_R_4I candidate presence simply depends on the driver
             // release (empirically absent on some current drivers).
             let hint = match key.dtype {
-                LtDtype::Fp4Nvfp4 | LtDtype::Fp4Mxfp4 => " (FP4 needs CUDA 12.8+/R570+)",
+                LtDtype::Fp4Nvfp4 | LtDtype::Fp4Mxfp4 => {
+                    " (FP4 needs Blackwell + a cublasLt with VEC16_UE4M3 FP4 support)"
+                }
                 LtDtype::Fp8E5m2 => {
                     " (no E5M2xE5M2 kernels: cublasLt FP8 layouts require at least one E4M3 operand)"
                 }

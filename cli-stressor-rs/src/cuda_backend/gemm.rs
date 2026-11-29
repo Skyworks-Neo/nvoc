@@ -2200,15 +2200,17 @@ impl CudaBackend {
                     tb: false,
                     fast_accum: false,
                 };
+                // FP4 supports ONLY the VEC16_UE4M3 (NVFP4) scale mode per
+                // the cuBLASLt docs — the old MXFP4/UE8M0 fallback was an
+                // invalid operand combination (the docs restrict UE8M0 block
+                // scaling to FP8) and could never produce candidates.
+                let (dtype, mode, ab_code) = (LtDtype::Fp4Nvfp4, Fp4ScaleMode::Nvfp4, 5u32);
                 let nv_count = self.lt_for_lane_mut(0).heuristic_count(probe_key)?;
-                let (dtype, mode, ab_code) = if nv_count > 0 {
-                    (LtDtype::Fp4Nvfp4, Fp4ScaleMode::Nvfp4, 5u32)
-                } else {
-                    println!(
-                        "[GEMM-LT] FP4 NVFP4 scale mode unavailable (driver cublasLt < 12.8?); falling back to MXFP4 (UE8M0 block scales)"
-                    );
-                    (LtDtype::Fp4Mxfp4, Fp4ScaleMode::Mxfp4, 6u32)
-                };
+                if nv_count == 0 {
+                    return Err(BackendError::Unsupported(format!(
+                        "cublasLt returned no FP4 (VEC16_UE4M3) candidates for size {size} —                          FP4 needs Blackwell (SM100/SM103/SM120) + a recent cublasLt"
+                    )));
+                }
                 let lt_fill = |kernels: &super::gpu_fill::GpuFillKernels,
                                stream: &std::sync::Arc<cudarc::driver::CudaStream>,
                                fill_seed: u64,
