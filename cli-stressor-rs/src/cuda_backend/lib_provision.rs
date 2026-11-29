@@ -28,17 +28,17 @@ use std::path::{Path, PathBuf};
 
 use cli_stressor_rs::BackendError;
 
-/// User-facing provisioning configuration (`--cuda-dll-*` flags).
+/// User-facing provisioning configuration (`--cuda-lib-*` flags).
 #[derive(Debug, Clone, Default)]
 pub struct CudaLibProvision {
     /// `--cuda-lib-version <V>`: "12.8" (latest 12.8.*) or an exact wheel
     /// version ("12.8.4.1"). The major must match the build's CUDA feature.
     pub version: Option<String>,
-    /// `--cuda-dll-mirror tuna|aliyun|<index-base>`: PyPI simple-index mirror
+    /// `--cuda-lib-mirror tuna|aliyun|<index-base>`: PyPI simple-index mirror
     /// (mainland-China friendly). Default: pypi.org with automatic file
     /// fallback to TUNA/Aliyun.
     pub mirror: Option<String>,
-    /// `--cuda-dll-dir <DIR>`: skip download, preload DLLs from this directory.
+    /// `--cuda-lib-dir <DIR>`: skip download, preload DLLs from this directory.
     pub dir: Option<PathBuf>,
 }
 
@@ -581,7 +581,7 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
         Some(custom) if custom.starts_with("http") => format!("{custom}/simple"),
         Some(other) => {
             return Err(BackendError::Other(format!(
-                "--cuda-dll-mirror: unknown mirror {other} (use tuna, aliyun, or an index base URL)"
+                "--cuda-lib-mirror: unknown mirror {other} (use tuna, aliyun, or an index base URL)"
             )));
         }
         None => PYPI_INDEX.to_string(),
