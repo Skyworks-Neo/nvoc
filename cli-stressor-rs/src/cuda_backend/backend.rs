@@ -53,7 +53,8 @@ pub struct CudaBackend {
     pub(super) fp8_fast_accum: bool,
     /// `--gemm-classic-algo N`: pinned classic-cublasGemmEx algorithm index
     /// (parse-validated to 0..23 plain / 99 default-tensor / 100..115 tensor
-    /// ops; effective on Turing and older only).
+    /// ops; docs claim sm_80+ ignores the index, but Blackwell accepts the
+    /// full zoo with ~+-5% spread — DEFAULT lands in the best cluster).
     pub(super) classic_algo: Option<i32>,
     /// `--gemm-classic-algo-list`: time the classic algorithm zoo at the
     /// first encounter of each classic-path shape.
@@ -448,7 +449,7 @@ impl CudaBackend {
     pub fn configure_classic_gemm(&mut self, algo: Option<i32>, listing: bool) {
         if let Some(idx) = algo {
             println!(
-                "[GEMM-CLASSIC] pinning classic algo #{idx} (effective on Turing and older only)"
+                "[GEMM-CLASSIC] pinning classic algo #{idx} (docs claim sm_80+ ignores it; Blackwell empirically converges ~+-5%)"
             );
         }
         self.classic_algo = algo;

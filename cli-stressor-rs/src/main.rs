@@ -414,13 +414,13 @@ struct Args {
     #[arg(
         long,
         value_name = "N",
-        help = "Pin the classic-cublas GEMM algorithm (Turing and older only): 0-23 plain, 99 default-tensor, 100-115 tensor ops; implies --gemm-legacy-cublas"
+        help = "Pin the classic-cublas GEMM algorithm: 0-23 plain, 99 default-tensor, 100-115 tensor ops. Docs claim sm_80+ ignores the index; empirically Blackwell accepts the full zoo with ~+-5% spread and DEFAULT in the best cluster (Turing spreads 3x). Implies --gemm-legacy-cublas"
     )]
     gemm_classic_algo: Option<i32>,
 
     #[arg(
         long,
-        help = "Time the classic-cublas GEMM algorithm zoo at the first encounter of each shape (Turing and older only; implies --gemm-legacy-cublas)"
+        help = "Time the classic-cublas GEMM algorithm zoo at the first encounter of each shape (implies --gemm-legacy-cublas; Blackwell converges to a few IMMA variants ~+-5%, Turing spreads 3x)"
     )]
     gemm_classic_algo_list: bool,
 

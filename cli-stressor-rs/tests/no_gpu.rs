@@ -2,11 +2,11 @@ use cli_stressor_rs::{
     DetectorStats, DeviceInfo, Fp4ScaleMode, KernelType, PrecisionKind, StressResult, VerifyConfig,
     VerifyReport, choose_tolerance, classify, cpu_reference_int_tn, cpu_reference_int4_tn,
     dp4a_ref, fp4_e2m1_decode, fp4_e2m1_quantize, fp4_quantize_block, fp4_quantize_matrix,
-    fp4_scale_tiled_offset, fp8_e4m3_decode, fp8_e4m3_quantize,
-    fp8_e5m2_decode, fp8_e5m2_quantize, int4_pack, int4_unpack_nib, intalu_ref_element,
-    kernel_precision_compatible, pack4, parse_int_list, parse_kernel_mixture,
-    parse_kernel_param_overrides, parse_kernel_type_list, parse_precision_list,
-    parse_precision_mixture, parse_stream_mode, per_element_allclose, unpack4, vexpected_host,
+    fp4_scale_tiled_offset, fp8_e4m3_decode, fp8_e4m3_quantize, fp8_e5m2_decode, fp8_e5m2_quantize,
+    int4_pack, int4_unpack_nib, intalu_ref_element, kernel_precision_compatible, pack4,
+    parse_int_list, parse_kernel_mixture, parse_kernel_param_overrides, parse_kernel_type_list,
+    parse_precision_list, parse_precision_mixture, parse_stream_mode, per_element_allclose,
+    unpack4, vexpected_host,
 };
 
 #[test]
