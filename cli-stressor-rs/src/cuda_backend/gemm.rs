@@ -2224,6 +2224,22 @@ impl CudaBackend {
                     probe_key,
                     Some((probe_sa_ptr as *const _, probe_sb_ptr as *const _)),
                 )?;
+                // Diagnostic probe: does this cublasLt also expose the UE8M0
+                // 32-element block-scale mode for FP4 operands (MXFP4-style)?
+                // The docs map VEC32_UE8M0 to FP8 tensors only, but the
+                // tcgenexa hardware supports MXFP4 on Blackwell — probe,
+                // don't assume.
+                let mx_probe_key = LtShapeKey {
+                    dtype: LtDtype::Fp4Mxfp4,
+                    ..probe_key
+                };
+                let mx_count = self.lt_for_lane_mut(0).heuristic_count_ext(
+                    mx_probe_key,
+                    Some((probe_sa_ptr as *const _, probe_sb_ptr as *const _)),
+                )?;
+                println!(
+                    "[GEMM-LT] FP4 scale-mode availability: NVFP4 (VEC16_UE4M3) = {nv_count} candidates, MXFP4 (VEC32_UE8M0) = {mx_count}"
+                );
                 if nv_count == 0 {
                     return Err(BackendError::Unsupported(format!(
                         "cublasLt returned no FP4 (VEC16_UE4M3) candidates for size {size} —                          FP4 needs Blackwell (SM100/SM103/SM120) + a recent cublasLt"
