@@ -297,6 +297,24 @@ ampere/ada-relocated 同款语义；vix 的 Ada 版是 SHA 钉死的预审表，
 
 patcher 对 **615.x 全线 + 620.x 采样线** 锚点稳定 → 跨版本兼容无预期问题
 （锚缺失即 fail-closed 报版本不支持）。
+
+### 9.5 get-vbios live 车道接入 sysfs（第二十五轮续，"nvflash 替代品"问题闭环）
+
+`NvAPI_GPU_GetVbiosImage`（0xFC13EE11 → WDDM escape 0x0700004F）在 Linux
+RM 无实现（libnvidia-api 带这个 QI，其后的 control 在 GSP-RM 里
+not implemented）——`get-vbios` live 车道现已按平台分派：
+
+- Windows：NVAPI 原路（WDDM escape）不变；
+- **Linux：NVML minor number → `/proc/driver/nvidia/gpus` 映射 BDF →
+  pci-sysfs ROM dump（`echo 1 > rom` → 读 → `echo 0`，root）**，同一渲染
+  管线（`--out`/`--verbose`/`--dump` 全兼容），JSON 加
+  `source:"sysfs-rom"` + `bdf`。笔记本电脑注意 dGPU D3cold 时 sysfs ROM
+  读回空（报错指明）；真刷备份/校验场景不受影响。
+
+nvflash 的读取接口无需接——它的读路径（Windows 自装 NVFLASH 驱动 /
+Linux RM ioctl）没有 sysfs 之外的独特价值；nvflash 的护城河在 flash
+写入（五层闸门见 nvflash-generational-requirements.md），nvoc 不刷
+flash，全部不适用。
 - **512 KiB 与 Windows**（第二十四轮问答定案）：该限是 **GSP 固件 vBIOS
   staging 接收端属性**（Turing `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada
   容量审计），Windows 默认（非 GSP）模式无 GSP 参与、registry 镜像由

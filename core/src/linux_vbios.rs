@@ -154,6 +154,29 @@ pub fn select_device(root: &Path, requested: Option<&str>) -> Result<GpuIdentity
     }
 }
 
+/// minor number → BDF（扫 `/proc/driver/nvidia/gpus/*/information` 的
+/// `Device Minor:` 行）——NVML 侧只给 minor，sysfs ROM 路径要 BDF。
+pub fn bdf_for_minor(root: &Path, minor: u32) -> Result<String, Error> {
+    let gpus = discover_gpus(root)?;
+    for entry in std::fs::read_dir(root.join("proc/driver/nvidia/gpus"))
+        .map_err(|e| Error::from(format!("linux vbios: cannot list gpus ({e})")))?
+        .flatten()
+    {
+        let info = std::fs::read_to_string(entry.path().join("information")).unwrap_or_default();
+        for line in info.lines() {
+            if let Some(rest) = line.trim_start().strip_prefix("Device Minor:")
+                && rest.trim().parse::<u32>() == Ok(minor)
+            {
+                return Ok(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let _ = &gpus;
+    Err(Error::from(format!(
+        "linux vbios: no GPU with NVML minor {minor} in /proc/driver/nvidia/gpus"
+    )))
+}
+
 /// sysfs ROM dump（`echo 1 > …/rom` → 读 → `echo 0 > …/rom`；需 root）。
 pub fn read_sysfs_rom(root: &Path, bdf: &str) -> Result<Vec<u8>, Error> {
     let rom = root.join("sys/bus/pci/devices").join(bdf).join("rom");
@@ -1651,6 +1674,17 @@ mod tests {
             "{:?}",
             out.notes
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// minor → BDF 映射（fake machine 的 Device Minor 行）。
+    #[test]
+    fn bdf_for_minor_maps() {
+        let root = temp_root("minor");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        assert_eq!(bdf_for_minor(&root, 0).unwrap(), "0000-03-00-0");
+        let err = bdf_for_minor(&root, 7).unwrap_err();
+        assert!(err.to_string().contains("no GPU with NVML minor 7"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -8512,18 +8512,32 @@ fn execute_target(
             }))
         }
         Command::GetVbios => {
-            // WINDOWS-ONLY: NvAPI_GPU_GetVbiosImage routes through the
-            // WDDM/TCC kernel escape 0x0700004F — no Linux NVAPI equivalent.
-            // meta companions (best-effort): the VBIOS security word and the
-            // status string never gate the image read
+            // NvAPI_GPU_GetVbiosImage routes through the WDDM/TCC kernel
+            // escape 0x0700004F on Windows. On Linux the RM has NO
+            // implementation for it (libnvidia-api carries the QI but the
+            // control behind it is not implemented in GSP-RM) — the image
+            // comes from pci-sysfs instead (root; the same dump channel
+            // set-vbios-payload uses).
             let security_flags = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
             let status_string = run(target, QueryVbiosStatusString).ok().map(|r| r.output);
-            // NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F). Reads
-            // the full VBIOS image. Brief output by default (version, size,
-            // BIT location); --dump prints the full structural dump (BIT
-            // token table + Fermi-model raw blocks);
-            // --out <file> writes the raw image.
-            let image = run(target, QueryVbiosImage)?.output;
+            // Brief output by default (version, size, BIT location); --dump
+            // prints the full structural dump (BIT token table + Fermi-model
+            // raw blocks); --out <file> writes the raw image.
+            let mut linux_bdf: Option<String> = None;
+            let image = if cfg!(target_os = "linux") {
+                let minor = nvoc_core::nvml::query_nvml_minor_number(target.nvml()?, target.id.0)
+                    .map_err(|e| CliError::new(format!("get-vbios: NVML minor ({e})")))?;
+                let root = linux_vbios_root();
+                let bdf = nvoc_core::linux_vbios::bdf_for_minor(&root, minor)
+                    .map_err(|e| CliError::new(format!("get-vbios: {e}")))?;
+                let image = nvoc_core::linux_vbios::read_sysfs_rom(&root, &bdf).map_err(|e| {
+                    CliError::new(format!("get-vbios: sysfs rom read for {bdf}: {e}"))
+                })?;
+                linux_bdf = Some(bdf);
+                image
+            } else {
+                run(target, QueryVbiosImage)?.output
+            };
             // --verbose 合并了退役的 --enable-detail-parser /
             // --maxwell-vftable-decode（Boost 2.0 阶梯现为 detail 输出的一节）。
             let detail = invocation.options.contains_key("verbose");
@@ -8535,6 +8549,8 @@ fn execute_target(
                     let mut value = json!({
                         "size": image.len(),
                         "path": path,
+                        "source": linux_bdf.as_ref().map_or("nvapi", |_| "sysfs-rom"),
+                        "bdf": linux_bdf,
                         "bit_offset": find_bit_signature(&image),
                         "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
                         "status_string": status_string,
