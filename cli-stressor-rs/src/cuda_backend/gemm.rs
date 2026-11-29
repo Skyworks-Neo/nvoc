@@ -905,6 +905,17 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Human-readable family label for a classic algo index.
+    fn classic_algo_family(idx: i32) -> &'static str {
+        match idx {
+            -1 => "default",
+            99 => "default-tensor",
+            0..=23 => "plain",
+            100..=115 => "tensor-op",
+            _ => "?",
+        }
+    }
+
     /// `--gemm-classic-algo-list`: time the classic algorithm zoo for a
     /// freshly met shape (lane 0, 1 warmup + 3 timed iters each). Algorithm
     /// indices unsupported by this driver/arch fail their warmup launch and
@@ -948,7 +959,10 @@ impl CudaBackend {
             } else {
                 0.0
             };
-            println!("[GEMM-CLASSIC]   #{idx}: {tflops:8.2} TFLOPS");
+            println!(
+                "[GEMM-CLASSIC]   #{idx} [{}]: {tflops:8.2} TFLOPS",
+                Self::classic_algo_family(idx)
+            );
             rows.push((idx, tflops));
         }
         Ok(rows)
