@@ -291,8 +291,21 @@ impl LtLane {
     /// driver/device (e.g. FP4 on a pre-12.8 cublasLt) — callers fall back
     /// (NVFP4 → MXFP4) or fail with a clear message.
     pub(super) fn heuristic_count(&mut self, key: LtShapeKey) -> Result<usize, BackendError> {
+        self.heuristic_count_ext(key, None)
+    }
+
+    /// Like [`Self::heuristic_count`], with optional A/B scale pointers set
+    /// on the descriptor before the query. Block-scaled FP4 requires this:
+    /// its heuristics consult the scale-pointer alignment (the docs note
+    /// heuristics "depend on pointer values to determine expected pointer
+    /// alignment"), and NULL excludes every block-scaled kernel.
+    pub(super) fn heuristic_count_ext(
+        &mut self,
+        key: LtShapeKey,
+        scale_ptrs: Option<(*const std::ffi::c_void, *const std::ffi::c_void)>,
+    ) -> Result<usize, BackendError> {
         if !self.plans.contains_key(&key) {
-            let plan = self.build_plan(key)?;
+            let plan = self.build_plan(key, scale_ptrs)?;
             self.plans.insert(key, plan);
         }
         Ok(self
@@ -303,7 +316,11 @@ impl LtLane {
             .len())
     }
 
-    fn build_plan(&mut self, key: LtShapeKey) -> Result<LtPlan, BackendError> {
+    fn build_plan(
+        &mut self,
+        key: LtShapeKey,
+        scale_ptrs: Option<(*const std::ffi::c_void, *const std::ffi::c_void)>,
+    ) -> Result<LtPlan, BackendError> {
         let (ab_type, c_type, scale_type, compute) = key.dtype.types();
         // SAFETY: all descriptor/layout handles are owned by this plan and
         // destroyed in Drop; raw-pointer plumbing follows the cudarc
@@ -368,6 +385,29 @@ impl LtLane {
                         attr,
                         (&scale_mode) as *const i32 as *const _,
                         std::mem::size_of::<i32>(),
+                    )
+                    .map_err(|err| BackendError::Other(err.to_string()))?;
+                }
+            }
+            // Block-scaled heuristics consult the scale-pointer alignment;
+            // set the (never dereferenced) pointers before the query.
+            #[cfg(not(feature = "cuda11"))]
+            if let Some((sa, sb)) = scale_ptrs {
+                for (attr, ptr) in [
+                    (
+                        lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        sa,
+                    ),
+                    (
+                        lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        sb,
+                    ),
+                ] {
+                    lt_res::set_matmul_desc_attribute(
+                        desc,
+                        attr,
+                        (&ptr) as *const _ as *const _,
+                        std::mem::size_of::<*const std::ffi::c_void>(),
                     )
                     .map_err(|err| BackendError::Other(err.to_string()))?;
                 }
@@ -454,7 +494,7 @@ impl LtLane {
         beta: *const std::ffi::c_void,
     ) -> Result<(), BackendError> {
         if !self.plans.contains_key(&key) {
-            let plan = self.build_plan(key)?;
+            let plan = self.build_plan(key, None)?;
             self.plans.insert(key, plan);
         }
         let plan = self.plans.get(&key).expect("plan was just built");
@@ -638,7 +678,7 @@ impl LtLane {
         use lt_sys::cublasLtMatmulAlgoCapAttributes_t as cap_attr;
         use lt_sys::cublasLtMatmulAlgoConfigAttributes_t as cfg;
         if !self.plans.contains_key(&key) {
-            let plan = self.build_plan(key)?;
+            let plan = self.build_plan(key, None)?;
             self.plans.insert(key, plan);
         }
         let plan = self.plans.get(&key).expect("plan was just built");

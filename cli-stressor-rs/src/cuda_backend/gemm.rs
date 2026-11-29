@@ -2205,7 +2205,24 @@ impl CudaBackend {
                 // invalid operand combination (the docs restrict UE8M0 block
                 // scaling to FP8) and could never produce candidates.
                 let (dtype, mode, ab_code) = (LtDtype::Fp4Nvfp4, Fp4ScaleMode::Nvfp4, 5u32);
-                let nv_count = self.lt_for_lane_mut(0).heuristic_count(probe_key)?;
+                // Block-scaled heuristics consult the A/B scale-pointer
+                // alignment: provision two properly sized scratch scale
+                // buffers so the probe sees well-aligned pointers instead of
+                // NULL (NULL excludes every block-scaled kernel).
+                let kblocks = size / 16;
+                let probe_stream = self.stream_for_lane(0).clone();
+                let probe_sa = probe_stream
+                    .alloc_zeros::<u8>(kblocks * size)
+                    .map_err(|err| BackendError::Other(err.to_string()))?;
+                let probe_sb = probe_stream
+                    .alloc_zeros::<u8>(kblocks * size)
+                    .map_err(|err| BackendError::Other(err.to_string()))?;
+                let (probe_sa_ptr, _sa_sync) = probe_sa.device_ptr(&probe_stream);
+                let (probe_sb_ptr, _sb_sync) = probe_sb.device_ptr(&probe_stream);
+                let nv_count = self.lt_for_lane_mut(0).heuristic_count_ext(
+                    probe_key,
+                    Some((probe_sa_ptr as *const _, probe_sb_ptr as *const _)),
+                )?;
                 if nv_count == 0 {
                     return Err(BackendError::Unsupported(format!(
                         "cublasLt returned no FP4 (VEC16_UE4M3) candidates for size {size} —                          FP4 needs Blackwell (SM100/SM103/SM120) + a recent cublasLt"
