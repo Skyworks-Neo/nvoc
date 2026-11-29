@@ -1,4 +1,4 @@
-//! CUDA runtime-library provisioning (`--cuda-dll-version` / `--cuda-dll-dir`
+//! CUDA runtime-library provisioning (`--cuda-lib-version` / `--cuda-dll-dir`
 //! / `--cuda-dll-mirror`): resolve, download, verify, extract, and preload
 //! the exact cublas/cublasLt/nvrtc/cudart binaries a run should use.
 //!
@@ -31,7 +31,7 @@ use cli_stressor_rs::BackendError;
 /// User-facing provisioning configuration (`--cuda-dll-*` flags).
 #[derive(Debug, Clone, Default)]
 pub struct CudaLibProvision {
-    /// `--cuda-dll-version <V>`: "12.8" (latest 12.8.*) or an exact wheel
+    /// `--cuda-lib-version <V>`: "12.8" (latest 12.8.*) or an exact wheel
     /// version ("12.8.4.1"). The major must match the build's CUDA feature.
     pub version: Option<String>,
     /// `--cuda-dll-mirror tuna|aliyun|<index-base>`: PyPI simple-index mirror
@@ -558,11 +558,11 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
     let major = parse_version_segments(requested)
         .first()
         .copied()
-        .ok_or_else(|| BackendError::Other(format!("invalid --cuda-dll-version: {requested}")))?;
+        .ok_or_else(|| BackendError::Other(format!("invalid --cuda-lib-version: {requested}")))?;
     let build_major = build_cuda_major();
     if major != build_major {
         return Err(BackendError::Other(format!(
-            "--cuda-dll-version {requested} does not match this build's CUDA generation (CUDA {build_major} headers): rebuild with --features cuda{major}, e.g. cargo build -p cli-stressor-rs --features cuda{major} --release"
+            "--cuda-lib-version {requested} does not match this build's CUDA generation (CUDA {build_major} headers): rebuild with --features cuda{major}, e.g. cargo build -p cli-stressor-rs --features cuda{major} --release"
         )));
     }
     let dir = cache_root(requested)?;
