@@ -510,3 +510,28 @@ vBIOS override 全车道（评估与勘误见
   512 KiB = GSP 固件接收端属性，Windows 非 GSP 模式无此物；Linux
   Turing+ 强制 GSP（Pascal legacy RM 无任何 override 消费端）——
   Linux legacy 方向完全走不通，车道只有 GSP 一条。扫描表见 eval §8。
+
+## 19. relocation 车道 + 卡级实测 + Windows 版本覆盖（2026-11-29 第二十五轮）
+
+- **relocation 变换实装**（payload.rs `try_relocate`，vix ampere/ada-
+  relocated 同语义）：GSP 逻辑视图 = legacy + 连续 E0、EFI 跳过——丢 EFI
+  把 E0 拼到 legacy 后，bias=0 不变、镜像内零字节改动。宽松几何路径
+  （不依赖链身份/last 位严格性——GB20x E0 链无 PCIR last 位），超 512 KiB
+  才触发，形状不符不动 + warning（不拦截）。survey 测试
+  `target_card_payload_survey` 对主仓 reverse/VBIOS 档案实测。
+- **卡级实测判决**：3090 GA102 relocation 后 453,120 B ✓（**A6000 同
+  GA102 几何**）；CAH3090/Asus_3090 456-458 KB ✓；Ada 全代（4090/6000
+  Ada/4070S）528-545 KB 超 3-6%——warning 直发实测固件上限（vix 对未审
+  Ada 卡直接拒出 payload，nvoc 已超出其能力）；GB20x（5060Ti/5080/5090/
+  PRO 6000 GB202）无 EFI-E0 连续形态、~1.1 MB 现状直发——loader 对
+  Blackwell 从不 relocation 且实测通过 = **GB20x 接收端远大于 512 KiB**。
+  **用户三台测试机（A6000/3090/PRO 6000 Blackwell）全数就绪。**
+- **Windows registry 车道版本覆盖（nvlddmkm 字符串考古）**：546.33（官方
+  包解包）、591.86、621.01 三版 `vbios000`+`vbios`+`vbiosSource`+
+  `romOverride` 消费面完全一致（621 多 `RmIgnoreHulkErrors`）——下限
+  ≤546.33，vix "616.56+" 是实测好下限非机制下限；Windows 侧无跨版本
+  兼容问题预期。528.49 解包扫描进行中。工具链：NVIDIA exe = 7z SFX，
+  `C:\Windows\System32	ar.exe`（bsdtar）可直接解。
+- **Linux patcher 锚点矩阵**：615.71.09 / 615.78.08 / 620.70.06 /
+  620.73.04 九锚点全部唯一命中 → 615.x 全线 + 620.x 线锚点稳定，锚缺失
+  fail-closed。

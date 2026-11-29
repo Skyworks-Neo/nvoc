@@ -236,6 +236,63 @@ host 加载端；B = `vbiosOverrideArgs` NV_ABI_STABLE boot-args 字段；C =
   在 Linux 上无 vBIOS override 车道。615 = NVIDIA 落地该半成品的版本。
 - 525–570 段未逐版采样（网络受限），按 610 全零与 615 全有推断 ≤610 皆无；
   不影响判决。
+
+## 9. 卡级 512 KiB 实测表 + relocation 车道 + Windows 版本覆盖（2026-11-29 第二十五轮）
+
+### 9.1 relocation 变换（已实装，payload.rs `try_relocate`）
+
+GSP 表寻址走逻辑视图（legacy 后跟连续 E0 数据镜像，EFI 跳过）。stock bank
+里 EFI 横在 legacy 与首张 E0 之间 → 丢 EFI + 把 E0 拼到 legacy 之后 =
+逻辑视图 bias=0 不变、镜像内零字节改动、无指针移动（vix
+ampere/ada-relocated 同款语义；vix 的 Ada 版是 SHA 钉死的预审表，nvoc 的
+是通用几何变换，未审卡也能走）。宽松几何路径（legacy 结束处至多一张 EFI →
+连续 E0 run），形状不符不动 + warning，不拦截。
+
+### 9.2 真镜像实测（`target_card_payload_survey`，主仓 reverse/VBIOS 档案）
+
+| 卡 | 代际 | dump | legacy@ | 发送字节（变换后） | 判决 |
+|---|---|---|---|---|---|
+| 3090 GA102 371W | Ampere GA102 | 976 KB | 0x9200 | **453,120 ✓** | ≤512 KiB，直接可测 |
+| CAH3090 / Asus_3090 | Ampere | 976 KB | 0x9200 | 456-458 KB ✓ | 同上（**A6000 = GA102 同几何**） |
+| RTX 6000 Ada 48G | Ada AD102 | 2 MB | 0x9400 | 543,744（超 3.7%） | warning 直发，实测固件真实上限 |
+| 4090 / 4090D AD102 | Ada | 2 MB | 0x9400 | 528-545 KB（超 0.8-4%） | 同上 |
+| 4070S AD104 | Ada | 2 MB | 0x9400 | 545,280（超 6.5%） | 同上 |
+| 5060Ti GB206 | Blackwell | 1.9 MB | 0x35400 | 1,107,968（不 reloc） | **GB20x 无 EFI-E0 连续形态**，接收端已知接受 >512 KiB（loader 实测 Blackwell 从不 relocation） |
+| 5080/5090 GB202/203 | Blackwell | 1.9 MB | 0x38000 | ~1.1 MB | 同上（**PRO 6000 Blackwell = GB202 同核，现状即可测**） |
+
+判决：**A6000 / 3090 relocation 后全数可测；PRO 6000 Blackwell 现状即可
+（GB20x 接收端大得多）；Ada 全代超限 3-6%——GSP 拒则回落 stock，上限
+实证探测即可**（vix 对未审 Ada 卡本身也是拒绝出 payload，nvoc 已超出其
+能力）。
+
+### 9.3 Windows registry 车道版本覆盖（nvlddmkm.sys 字符串考古）
+
+消费值名 `vbios000` + `vbios` + `vbiosSource` + `romOverride`（GSP 逻辑
+视图三件套 + fragment 车道）：
+
+| 驱动 | vbios000 | vbiosSource | romOverride | 来源 |
+|---|---|---|---|---|
+| 546.33 (2023-12) | ✓ | ✓ | ✓ | 官方包解包实测 |
+| 591.86 | ✓ | ✓ | ✓ | 本地 |
+| 621.01 | ✓ | ✓ | ✓（+RmIgnoreHulkErrors） | 本地 |
+
+- **Windows registry 车道下限 ≤546.33**——vix 文档的 "616.56+" 是
+  实测过的已知好下限，不是机制下限；字符串证据把消费面再往前推了三代。
+  528.49 解包扫描进行中（进一步钉下限）。
+- 两版间消费值名完全一致（621 只多了 `RmIgnoreHulkErrors`）——Windows
+  侧无跨版本兼容性问题预期。
+
+### 9.4 Linux patcher 锚点矩阵（615/620 全线）
+
+| 驱动 | 九锚点（include/construct/bindata/exit_cleanup/registry×2/nvoc/nv.c/A 标记） |
+|---|---|
+| 615.71.09（原 patch 基线） | 全部唯一命中 |
+| 615.78.08 | 全部唯一命中 |
+| 620.70.06 | 全部唯一命中（集成测试直测） |
+| 620.73.04 | 全部唯一命中 |
+
+patcher 对 **615.x 全线 + 620.x 采样线** 锚点稳定 → 跨版本兼容无预期问题
+（锚缺失即 fail-closed 报版本不支持）。
 - **512 KiB 与 Windows**（第二十四轮问答定案）：该限是 **GSP 固件 vBIOS
   staging 接收端属性**（Turing `gsp_tu10x.bin` 静态分析 + loader Ampere/Ada
   容量审计），Windows 默认（非 GSP）模式无 GSP 参与、registry 镜像由

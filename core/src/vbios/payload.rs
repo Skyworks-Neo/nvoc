@@ -77,6 +77,8 @@ pub struct Payload {
     pub tail_trimmed: usize,
     /// 是否兜底修复过 legacy checksum（上游补丁管线漏修时）。
     pub checksum_repaired: bool,
+    /// relocation 变换后的新总长（None = 未触发）。
+    pub relocated_to: Option<usize>,
     /// 预构建直通（`--payload` 通道：字节原样，只对账）。
     pub shipped_raw: bool,
     /// 全部预检警告（GSP 拒收点——拒绝 = 回落 stock = 安全失败，放行）。
@@ -103,6 +105,53 @@ fn family_note(data: &[u8], device: u16) -> Option<String> {
     ))
 }
 
+/// relocation 变换：GSP 表寻址走逻辑视图（legacy 镜像后跟连续 E0 数据
+/// 镜像，EFI 跳过）。stock bank 里 EFI 横在 legacy 与首张 E0 之间——丢掉
+/// EFI 并把 E0 拼到 legacy 之后，逻辑视图 bias=0 不变、镜像内零字节改动、
+/// 无指针移动（vix ampere/ada-relocated 同款）。宽松几何路径：legacy 结束
+/// 处至多一张 EFI → 其后连续 E0 run；形状不符不动并出 warning，不拦截。
+fn try_relocate(bytes: &mut Vec<u8>, legacy: &LegacyImage, warnings: &mut Vec<String>) -> bool {
+    let (pci, npds, _) = image_chain::scan_images(bytes);
+    let legacy_end = legacy.offset + legacy.length;
+    let efi = pci.iter().find(|i| i.is_efi() && i.start == legacy_end);
+    let mut cursor = match &efi {
+        Some(e) => e.end,
+        None => {
+            // 已是 legacy+E0 连续形态：不移动任何东西。
+            return false;
+        }
+    };
+    let mut ext: Vec<&RomImage> = Vec::new();
+    while let Some(i) = npds
+        .iter()
+        .find(|i| i.image_type == 0xE0 && i.start == cursor && i.end <= bytes.len())
+    {
+        ext.push(i);
+        cursor = i.end;
+    }
+    if ext.is_empty() {
+        warnings.push(
+            "relocation: no contiguous E0 data run after the EFI image — shipping \
+             un-relocated"
+                .to_string(),
+        );
+        return false;
+    }
+    let mut out = bytes[..legacy_end].to_vec();
+    for e in &ext {
+        out.extend_from_slice(&bytes[e.start..e.end]);
+    }
+    warnings.push(format!(
+        "relocation: dropped the EFI image ({} bytes) and moved {} E0 image(s) ({}) \
+         to sit contiguously after the legacy image",
+        efi.unwrap().size,
+        ext.len(),
+        ext.iter().map(|e| e.size).sum::<usize>()
+    ));
+    *bytes = out;
+    true
+}
+
 /// 从 vBIOS dump 构建 GSP override payload。
 ///
 /// - `transform=true`（dump + 补丁 → payload）：≥2 张 legacy 候选 → 裁到第二
@@ -127,6 +176,7 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
             cut_at: None,
             tail_trimmed: 0,
             checksum_repaired: false,
+            relocated_to: None,
             shipped_raw: !transform,
             warnings,
         };
@@ -166,6 +216,7 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
             cut_at: None,
             tail_trimmed: 0,
             checksum_repaired: false,
+            relocated_to: None,
             shipped_raw: true,
             warnings,
         };
@@ -213,6 +264,7 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
                 cut_at,
                 tail_trimmed,
                 checksum_repaired: false,
+                relocated_to: None,
                 shipped_raw: false,
                 warnings,
             }
@@ -236,12 +288,28 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
                 checksum_repaired = true;
             }
             let sent = bytes.len() - img.offset;
+            let mut relocated = 0usize;
+            if sent > GSP_RECEIVE_LIMIT {
+                // 超限 → 尝试 relocation 变换（Ampere/Ada/GB20x 的 stock bank
+                // 里 EFI 镜像横在 legacy 与 E0 数据镜像之间；GSP 的逻辑视图
+                // 是"legacy 后跟连续 E0、EFI 跳过"——丢 EFI + 裁到末张 E0 后
+                // 逻辑视图 bias=0 不变，镜像内零字节改动。vix
+                // ampere/ada-relocated 的同款变换）。
+                if try_relocate(&mut bytes, img, &mut warnings) {
+                    relocated = bytes.len();
+                    warnings.push(format!(
+                        "relocated: EFI image dropped and chain trimmed to the last E0 \
+                         image — logical view unchanged at bias 0, sent now {} bytes",
+                        bytes.len() - img.offset
+                    ));
+                }
+            }
+            let sent = bytes.len() - img.offset;
             if sent > GSP_RECEIVE_LIMIT {
                 warnings.push(format!(
                     "{sent} bytes from the legacy image exceed the reported 512 KiB GSP \
                      receiver limit — shipping anyway (GSP refuses → stock fallback); \
-                     the relocated representation (drop the EFI image / trim to the \
-                     last data image) would shrink this"
+                     no further shrink available without relocating"
                 ));
             }
             Payload {
@@ -253,6 +321,7 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
                 cut_at,
                 tail_trimmed,
                 checksum_repaired,
+                relocated_to: (relocated > 0).then_some(relocated),
                 shipped_raw: false,
                 warnings,
             }
@@ -344,6 +413,61 @@ mod tests {
         );
         assert_eq!(p.cut_at, None);
         assert!(!p.checksum_repaired);
+    }
+
+    /// 用户机目标卡真镜像 survey（A6000/3090 = GA102 Ampere、PRO 6000
+    /// Blackwell = GB202——用 5090 ES 同核镜像代表）：对主仓 reverse/VBIOS
+    /// 档案里的每张相关 dump 跑完整构建管线，量出 legacy 偏移 / 发送字节 /
+    /// 裁切与 relocation 效果。档案不存在时整体跳过（CI/他机 no-op）。
+    #[test]
+    fn target_card_payload_survey() {
+        let dirs = ["../../nvoc/reverse/VBIOS", "../reverse/VBIOS"];
+        let Some(dir) = dirs
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|d| d.is_dir())
+        else {
+            eprintln!("skip: reverse/VBIOS archive not present");
+            return;
+        };
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|f| {
+                let n = f.file_name().to_string_lossy().to_lowercase();
+                n.ends_with(".rom")
+                    && (n.contains("3090")
+                        || n.contains("5090")
+                        || n.contains("6000 ada")
+                        || n.contains("5080")
+                        || n.contains("5060")
+                        || n.contains("4090")
+                        || n.contains("4070"))
+            })
+            .map(|f| f.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        for name in &names {
+            let Ok(d) = std::fs::read(dir.join(name)) else {
+                continue;
+            };
+            let p = build_payload(&d, None, true);
+            let sent = p.bytes.len() - p.legacy_offset;
+            println!(
+                "{:>62}: dump {:>9} → payload {:>9} (legacy @{:#x}, sent {:>7}, cut {:>8}, reloc {:>9}) {} warning(s)",
+                name,
+                d.len(),
+                p.bytes.len(),
+                p.legacy_offset,
+                sent,
+                p.cut_at.map(|c| format!("{c:#x}")).unwrap_or("none".into()),
+                p.relocated_to.map(|r| r.to_string()).unwrap_or("no".into()),
+                p.warnings.len()
+            );
+            for w in p.warnings.iter().take(2) {
+                println!("{:>74}{}", "", w);
+            }
+        }
     }
 
     /// 真 fixture：TU106（1.rom）干净出 payload；GB206 超 512 KiB → 警告放行；
