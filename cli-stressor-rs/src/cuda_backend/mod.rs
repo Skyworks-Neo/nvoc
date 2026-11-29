@@ -18,13 +18,13 @@
 mod atomic;
 mod backend;
 mod device;
-pub mod dll_provision;
 mod gemm;
 mod gemm_lt;
 mod gpu_fill;
 mod int_alu;
 mod kernels;
 mod lanes;
+pub mod lib_provision;
 mod mem_ops;
 mod verify_kernels;
 

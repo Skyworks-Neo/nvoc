@@ -146,13 +146,13 @@ impl CudaBackend {
     pub fn new_with_device_and_mem_mode(
         gpu_index: u32,
         mem_mode: MemMode,
-        dll: &super::dll_provision::CudaDllProvision,
+        dll: &super::lib_provision::CudaLibProvision,
         stream_count: usize,
     ) -> Result<Self, BackendError> {
         // Provision + preload the requested CUDA libraries BEFORE any CUDA
         // API use: the versions/dlls lines below then report exactly the
         // preloaded files, and cudarc's name-based lookups hit them.
-        if let Some(dir) = super::dll_provision::prepare(dll)? {
+        if let Some(dir) = super::lib_provision::prepare(dll)? {
             println!("[CUDA] dll provision: preloaded from {}", dir.display());
         }
         unsafe {

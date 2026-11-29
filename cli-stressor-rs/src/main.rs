@@ -449,21 +449,21 @@ struct Args {
         value_name = "VER",
         help = "Download + preload NVIDIA's official cublas/nvrtc/cudart binaries for this version (e.g. 12.8, 13.4) from PyPI into a per-version cache; major must match the build's CUDA feature"
     )]
-    cuda_dll_version: Option<String>,
+    cuda_lib_version: Option<String>,
 
     #[arg(
         long,
         value_name = "MIRROR",
-        help = "PyPI simple-index mirror for --cuda-dll-version: tuna | aliyun | an index base URL (default pypi.org with automatic TUNA/Aliyun file fallback)"
+        help = "PyPI simple-index mirror for --cuda-lib-version: tuna | aliyun | an index base URL (default pypi.org with automatic TUNA/Aliyun file fallback)"
     )]
-    cuda_dll_mirror: Option<String>,
+    cuda_lib_mirror: Option<String>,
 
     #[arg(
         long,
         value_name = "DIR",
         help = "Preload CUDA DLLs/SOs from this directory instead of downloading (pairs with the [CUDA] dlls report)"
     )]
-    cuda_dll_dir: Option<String>,
+    cuda_lib_dir: Option<String>,
 
     /// Run Vulkan-only stress (skip CUDA workload)
     #[arg(long, default_value_t = false)]
@@ -1732,11 +1732,11 @@ fn render_grouped_help() -> String {
             ),
             ("--fp8-fast-accum", "FP8 CUBLASLT_MATMUL_DESC_FAST_ACCUM"),
             (
-                "--cuda-dll-version <VER>",
+                "--cuda-lib-version <VER>",
                 "download+preload NVIDIA cublas/nvrtc/cudart wheels",
             ),
-            ("--cuda-dll-mirror <M>", "PyPI mirror: tuna/aliyun/URL"),
-            ("--cuda-dll-dir <DIR>", "preload CUDA DLLs from a directory"),
+            ("--cuda-lib-mirror <M>", "PyPI mirror: tuna/aliyun/URL"),
+            ("--cuda-lib-dir <DIR>", "preload CUDA DLLs from a directory"),
             (
                 "--mem-mode <M>",
                 "verify set: auto/resident (L2) / stream (slab)",
@@ -2075,10 +2075,10 @@ pub fn run_from_args() {
     };
 
     let mem_mode: cli_stressor_rs::MemMode = args.mem_mode.into();
-    let dll_provision = cuda_backend::dll_provision::CudaDllProvision {
-        version: args.cuda_dll_version.clone(),
-        mirror: args.cuda_dll_mirror.clone(),
-        dir: args.cuda_dll_dir.as_deref().map(std::path::PathBuf::from),
+    let lib_provision = cuda_backend::lib_provision::CudaLibProvision {
+        version: args.cuda_lib_version.clone(),
+        mirror: args.cuda_lib_mirror.clone(),
+        dir: args.cuda_lib_dir.as_deref().map(std::path::PathBuf::from),
     };
     let stream_mode = cli_stressor_rs::parse_stream_mode(&args.stream_mode).unwrap_or_else(|err| {
         eprintln!("{err}");
@@ -2087,7 +2087,7 @@ pub fn run_from_args() {
     let mut backend = match cuda_backend::CudaBackend::new_with_device_and_mem_mode(
         gpu_device_index,
         mem_mode,
-        &dll_provision,
+        &lib_provision,
         stream_mode.stream_count(),
     ) {
         Ok(backend) => backend,

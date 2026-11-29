@@ -30,7 +30,7 @@ use cli_stressor_rs::BackendError;
 
 /// User-facing provisioning configuration (`--cuda-dll-*` flags).
 #[derive(Debug, Clone, Default)]
-pub struct CudaDllProvision {
+pub struct CudaLibProvision {
     /// `--cuda-dll-version <V>`: "12.8" (latest 12.8.*) or an exact wheel
     /// version ("12.8.4.1"). The major must match the build's CUDA feature.
     pub version: Option<String>,
@@ -71,6 +71,46 @@ fn packages_for_major(major: u32, windows: bool) -> Vec<String> {
         pkgs.push(format!("nvidia-cuda-runtime{suffix}"));
     }
     pkgs
+}
+
+/// Resolve a PEP 503 simple-index href against the index URL it came from.
+/// pypi.org emits absolute `https://files.pythonhosted.org/...` hrefs while
+/// TUNA/aliyun emit relative ones (`../../packages/...`) — passing those
+/// through to curl unresolved yields a 404 (curl exit 22). `#sha256=...`
+/// fragments are stripped from the download URL; the checksum rides back
+/// separately (pick_wheel extracts it) and is verified after download.
+fn resolve_href(index_url: &str, href: &str) -> String {
+    let no_fragment = href.split('#').next().unwrap_or(href).to_string();
+    if no_fragment.starts_with("http://") || no_fragment.starts_with("https://") {
+        return no_fragment;
+    }
+    let (scheme, rest) = match index_url.split_once("://") {
+        Some(v) => v,
+        None => return no_fragment,
+    };
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if no_fragment.starts_with('/') {
+        // Site-absolute: attach the index host.
+        return format!("{scheme}://{host}{no_fragment}");
+    }
+    // Path-relative: merge against the index URL's directory, walking `../`.
+    let base = &rest[..rest.rfind('/').map_or(rest.len(), |p| p + 1)];
+    let mut segments: Vec<&str> = base
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in no_fragment.split('/') {
+        match seg {
+            ".." => {
+                segments.pop();
+            }
+            "." => {}
+            s => segments.push(s),
+        }
+    }
+    // The merged segments already lead with the host (base includes it).
+    format!("{scheme}://{}", segments.join("/"))
 }
 
 /// Parse a version string into numeric segments ("12.8.4.1" → [12, 8, 4, 1]);
@@ -258,10 +298,10 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
     let total = curl_head_size(url);
     match total {
         Some(n) => println!(
-            "[CUDA] dll provision: downloading {label} ({})...",
+            "[CUDA] lib provision: downloading {label} ({})...",
             fmt_mib(n)
         ),
-        None => println!("[CUDA] dll provision: downloading {label}..."),
+        None => println!("[CUDA] lib provision: downloading {label}..."),
     }
     let mut child = std::process::Command::new("curl")
         .args([
@@ -288,7 +328,7 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
                 if pct / 5 > last_step {
                     last_step = pct / 5;
                     println!(
-                        "[CUDA] dll provision:   {label}: {} / {} ({}%)",
+                        "[CUDA] lib provision:   {label}: {} / {} ({}%)",
                         fmt_mib(size),
                         fmt_mib(total),
                         pct
@@ -300,7 +340,7 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
                 if size / (50 * 1048576) > last_step {
                     last_step = size / (50 * 1048576);
                     println!(
-                        "[CUDA] dll provision:   {label}: {} downloaded",
+                        "[CUDA] lib provision:   {label}: {} downloaded",
                         fmt_mib(size)
                     );
                 }
@@ -321,7 +361,7 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
     }
     if let Some(total) = total {
         println!(
-            "[CUDA] dll provision:   {label}: {} downloaded (complete)",
+            "[CUDA] lib provision:   {label}: {} downloaded (complete)",
             fmt_mib(total)
         );
     }
@@ -345,7 +385,7 @@ fn download_with_fallback(
     let mut last_err = None;
     for src in &sources {
         let host = src.split('/').nth(2).unwrap_or(src).to_string();
-        println!("[CUDA] dll provision: source {host}");
+        println!("[CUDA] lib provision: source {host}");
         match curl_download_progress(src, out, label) {
             Ok(()) => return Ok(host),
             Err(err) => last_err = Some(err),
@@ -529,7 +569,7 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
     let marker = dir.join(".complete");
     if marker.exists() {
         println!(
-            "[CUDA] dll provision: {requested} already cached in {}",
+            "[CUDA] lib provision: {requested} already cached in {}",
             dir.display()
         );
         return Ok(dir);
@@ -551,7 +591,7 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
     let mut resolved: Vec<String> = Vec::new();
     for pkg in packages_for_major(major, windows) {
         let index_url = format!("{index_base}/{pkg}/");
-        println!("[CUDA] dll provision: resolving {pkg} from {index_url}");
+        println!("[CUDA] lib provision: resolving {pkg} from {index_url}");
         let index_html = curl_to_string(&index_url)?;
         let (filename, url, sha) =
             pick_wheel(&index_html, requested, windows).ok_or_else(|| {
@@ -559,7 +599,8 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
                     "no {pkg} wheel matching version {requested} for this platform on {index_url}"
                 ))
             })?;
-        println!("[CUDA] dll provision: {pkg} -> {filename}");
+        let url = resolve_href(&index_url, &url);
+        println!("[CUDA] lib provision: {pkg} -> {filename}");
         let wheel_path = tmp.join(&filename);
         let source = download_with_fallback(&url, &wheel_path, &filename, mirror)?;
         let got = sha256_hex_file(&wheel_path)?;
@@ -568,7 +609,7 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
                 "sha256 mismatch for {filename}: expected {sha}, got {got}"
             )));
         }
-        println!("[CUDA] dll provision: {filename} sha256 OK (from {source})");
+        println!("[CUDA] lib provision: {filename} sha256 OK (from {source})");
         let copied =
             extract_wheel(&wheel_path, &tmp).and_then(|_| collect_binaries(&tmp, windows, &dir))?;
         if copied == 0 {
@@ -591,7 +632,7 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
 /// Entry point called before any CUDA API use: provisions (if a version is
 /// requested) and preloads (Windows) the DLLs, returning the directory they
 /// came from (None = system libraries, behavior unchanged).
-pub fn prepare(provision: &CudaDllProvision) -> Result<Option<PathBuf>, BackendError> {
+pub fn prepare(provision: &CudaLibProvision) -> Result<Option<PathBuf>, BackendError> {
     let windows = cfg!(windows);
     let dir = match (&provision.dir, &provision.version) {
         (Some(d), _) => {
@@ -603,12 +644,12 @@ pub fn prepare(provision: &CudaDllProvision) -> Result<Option<PathBuf>, BackendE
             let loaded = preload_dir(&d, windows)?;
             if windows {
                 println!(
-                    "[CUDA] dll provision: preloaded {loaded} DLL(s) from {}",
+                    "[CUDA] lib provision: preloaded {loaded} DLL(s) from {}",
                     d.display()
                 );
             } else {
                 println!(
-                    "[CUDA] dll provision: libraries cached in {} - run with LD_LIBRARY_PATH=\"{}:$LD_LIBRARY_PATH\"",
+                    "[CUDA] lib provision: libraries cached in {} - run with LD_LIBRARY_PATH=\"{}:$LD_LIBRARY_PATH\"",
                     d.display(),
                     d.display()
                 );
@@ -643,6 +684,29 @@ mod tests {
         assert_eq!(parse_version_segments("12.8.4.1"), vec![12, 8, 4, 1]);
         assert!(parse_version_segments("12.9.3.13") > parse_version_segments("12.9.3.4"));
         assert_eq!(parse_version_segments("12.8"), vec![12, 8]);
+    }
+
+    #[test]
+    fn resolve_href_variants() {
+        let tuna = "https://pypi.tuna.tsinghua.edu.cn/simple/nvidia-cublas/";
+        // TUNA-style path-relative href with ../ segments and a sha fragment.
+        assert_eq!(
+            resolve_href(tuna, "../../packages/42/4c/88be/x.whl#sha256=56682"),
+            "https://pypi.tuna.tsinghua.edu.cn/packages/42/4c/88be/x.whl"
+        );
+        // pypi.org-style absolute href: unchanged, fragment stripped.
+        assert_eq!(
+            resolve_href(
+                tuna,
+                "https://files.pythonhosted.org/packages/aa/x.whl#sha256=abc"
+            ),
+            "https://files.pythonhosted.org/packages/aa/x.whl"
+        );
+        // Site-absolute href: host joined.
+        assert_eq!(
+            resolve_href("https://pypi.org/simple/nvidia-cublas/", "/packages/x.whl"),
+            "https://pypi.org/packages/x.whl"
+        );
     }
 
     #[test]
