@@ -359,3 +359,35 @@ V/F 曲线用途的假设）。handler 语义 = 写 `min(image_size, buffer_size
 尺寸；nvapi-rs 7525504）。残留一步：用户机 Blackwell 上 `get-vbios --out`
 对照 nvflash `--save` 尺寸，排除驱动端另有内部上限的可能（若仍 1 MiB 截断
 则驱动内部 buffer 上限实锤——两种结局都归档）。
+
+### 9.7 GA106 实测修正 + 级联逆向（第二十五轮终）
+
+**GA106 3060 实测推翻"buffer 越大越好"**：4 MiB 请求 → `NVAPI_INSUFFICIENT_
+BUFFER (-174)`，而 nvflash 读出 **2,048,000 字节**（4 MiB > 2,048,000 →
+"buffer < 镜像"语义不成立）。结论：**kernel 侧 handler 对 `size` 参数有
+上限校验**（介于 1,024,000 可用与 4 MiB 被拒之间），超限报 -174；同一位
+1 MiB 级 cap 也解释了 Blackwell 的静默截断。两个现象一个墙。
+
+级联逆向（capstone 纯静态，`nvapi_cascade.py`）：
+
+1. `nvapi64.dll`（shim）无 0xFC13EE11 → 实现在 `nvapi64_impl.dll`：
+   QI 分发站 ×2（`cmp 0xFC13EE11`）+ 表项 ×2（fn rva 0x1AA950 巨型多路
+   共享分发器 / 0xB99F0 转发族 → 运行时注册指针）
+2. **escape 0x0700004F 全 DLL 唯一提交点 rva 0x155C26**（函数域
+   ~0x1559B0-0x155CB8）：版本门 `[r14]==0x10008`（非我们的 0x20010！
+   另有路径）→ `call 0x180380f00` / `0x1801bdac0` → 全局 flag 位 0x800
+   test → `cmp ecx, 0xdead000` 魔数闸 → escape 提交（共享助手
+   0x180399920）
+3. **函数域内无 -174 立即数** → INSUFFICIENT_BUFFER 由 kernel 侧
+   （nvlddmkm escape handler）产生后映射回来
+4. kernel 侧：nvlddmkm 621 中 stamp 0x20010 命中 7 处（rva 0x195e1 /
+   0x1a25f / 0x3d6bba / 0x3f1891 / 0x3f3cfd / 0xaae40f / 0xb650f6）——
+   handler 的 stamp 校验候选待函数对齐反汇编（需 idalib 会话，capstone
+   线性扫对不齐）；escape 号 0x0700004F 在 kernel 内无裸立即数（计算式
+   构造）
+
+**工程处置（nvapi 75255xx+）**：尺寸阶梯 [4 MiB → 1,024,000]——4 MiB 被
+拒（-174）时降级到已知可用档，调用成功但 `size == 1,024,000` 时即 cap
+截断（GA106 拿到半个镜像）。**Windows 上 >1 MiB 全 flash 镜像 NVAPI 车道
+拿不到——nvflash --save / GPU-Z 是唯一出路**（或未来逆向 kernel handler
+的 size 校验绕法）。Linux sysfs 车道不受影响（无此 cap）。
