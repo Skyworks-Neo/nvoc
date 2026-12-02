@@ -292,6 +292,33 @@ def _start_matplotlib_warmup() -> "threading.Event":
     return ready
 
 
+def _configure_linux_shape_font(root: tk.Tk) -> None:
+    """Keep CTk from drawing substituted text glyphs in place of rounded corners."""
+    if ctk.DrawEngine.preferred_drawing_method not in ("font_shapes", "circle_shapes"):
+        return
+    family = "CustomTkinter_shapes_font"
+    lookup = ("font", "actual", family, "-family")
+    resolved = root.tk.call(*lookup)
+    if resolved != family:
+        # CTk copies this font to ~/.fonts, which fontconfig need not scan.
+        # Register the bundled OTF with Tk/Xft's current process instead.
+        path = os.path.join(
+            os.path.dirname(ctk.__file__), "assets", "fonts", family + ".otf"
+        )
+        try:
+            add_font = ctypes.CDLL("libfontconfig.so.1").FcConfigAppFontAddFile
+            add_font.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+            add_font.restype = ctypes.c_int
+            if add_font(None, os.fsencode(path)):
+                resolved = root.tk.call(*lookup)
+        except (OSError, AttributeError):
+            pass
+    # Without the exact face, use geometry rather than the fallback font's letters.
+    ctk.DrawEngine.preferred_drawing_method = (
+        "font_shapes" if resolved == family else "polygon_shapes"
+    )
+
+
 class App(ctk.CTk):
     """Main application window."""
 
@@ -303,6 +330,8 @@ class App(ctk.CTk):
         # windowed exe has no stderr to show it).
         self._startup_geometry_reapply: Optional[str] = None
         super().__init__()
+        if sys.platform.startswith("linux"):
+            _configure_linux_shape_font(self)
 
         # Warm matplotlib (font cache) on a background thread before any tab
         # builds its chart — keeps the Tk event loop responsive.

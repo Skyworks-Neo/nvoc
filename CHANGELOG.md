@@ -15,6 +15,8 @@ single source of truth is `[workspace.package].version` in the root
   matplotlib chart DPI; Windows behavior is unchanged.
 - pynvoc: backfill missing Linux dashboard board power from NVML so GUI
   and TUI can display watts when the NVAPI board rail has no reading.
+- gui: fix broken rounded corners on Linux buttons and tab selectors when
+  Tk cannot find CustomTkinter's shape font in the system font search path.
 
 ## [0.3.1-alpha.1] — 2026-10-25
 
