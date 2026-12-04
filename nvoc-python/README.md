@@ -78,6 +78,13 @@ If Pillow or other libraries installed from PyPI become corrupted (e.g. from an 
 uv sync --reinstall-package pillow
 ```
 
+#### "Both VIRTUAL_ENV and CONDA_PREFIX are set" from maturin
+`uv run` exports `VIRTUAL_ENV` for the workspace environment, while an active conda shell also exports `CONDA_PREFIX`; maturin's `develop` refuses to choose between them. This is common on Linux machines with conda in the shell profile. `cargo xtask setup` runs all of its uv commands without `CONDA_PREFIX` automatically; for a manual build, do the same:
+
+```bash
+env -u CONDA_PREFIX uv run maturin develop
+```
+
 ---
 
 <a id="chinese"></a>
@@ -152,4 +159,11 @@ uv run pytest
 **修复方法：** 使用 `uv` 强制重新安装该包：
 ```bash
 uv sync --reinstall-package pillow
+```
+
+#### maturin 报错 "Both VIRTUAL_ENV and CONDA_PREFIX are set"
+`uv run` 会为工作区环境设置 `VIRTUAL_ENV`，而激活的 conda shell 同时会设置 `CONDA_PREFIX`，maturin 的 `develop` 无法在两者之间选择。这在 shell 配置里带有 conda 的 Linux 机器上很常见。`cargo xtask setup` 会自动让它派生的所有 uv 命令都不带 `CONDA_PREFIX`；手动构建时同样处理：
+
+```bash
+env -u CONDA_PREFIX uv run maturin develop
 ```

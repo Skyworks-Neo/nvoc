@@ -350,7 +350,7 @@ fn check_native_toolchain(_flavor: ToolchainFlavor) -> usize {
 /// Returns true when uv is available afterwards.
 fn check_uv(args: &SetupArgs) -> bool {
     if util::have("uv") {
-        let mut command = Command::new("uv");
+        let mut command = util::uv_command();
         command.arg("--version");
         let version = util::capture(&mut command).unwrap_or_default();
         println!("  [ok]   uv ({version})");
@@ -457,7 +457,7 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
         ("pynvoc", "sync pynvoc environment"),
     ] {
         println!("  [..]   {label}");
-        let mut command = Command::new("uv");
+        let mut command = util::uv_command();
         command
             .args([
                 "sync",
@@ -469,7 +469,6 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
                 "--no-config",
             ])
             .current_dir(root);
-        util::apply_uv_index(&mut command);
         match util::run_dry(&mut command, args.dry_run) {
             Ok(()) => println!("  [ok]   {label}"),
             Err(error) => {
@@ -481,26 +480,7 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
     }
 
     println!("  [..]   building pynvoc native extension (maturin develop --release)");
-    let mut command = Command::new("uv");
-    command
-        .args([
-            "run",
-            "--locked",
-            "--package",
-            "pynvoc",
-            "--group",
-            "dev",
-            "--no-config",
-            "maturin",
-            "develop",
-            "--release",
-        ])
-        // maturin resolves pyproject.toml from the working directory; invoked
-        // from the repo root it reads the uv-workspace manifest (no
-        // [build-system]) and aborts, leaving whatever stale wheel uv sync
-        // had cached in place — which then fails the import check below.
-        .current_dir(root.join("nvoc-python"));
-    util::apply_uv_index(&mut command);
+    let mut command = util::maturin_develop(root);
     match util::run_dry(&mut command, args.dry_run) {
         Ok(()) => println!("  [ok]   pynvoc native extension built"),
         Err(error) => {
@@ -552,7 +532,7 @@ fn diagnose_tkinter(root: &Path, install_missing: bool) {
         &["python", "-c", "import sys; print(sys.base_prefix)"],
     );
     let prefix = util::capture(&mut prefix).unwrap_or_default();
-    let mut managed_dir = Command::new("uv");
+    let mut managed_dir = util::uv_command();
     managed_dir.args(["python", "dir"]);
     let managed_dir = util::capture(&mut managed_dir).unwrap_or_default();
 
@@ -657,19 +637,19 @@ fn repair_tkinter(root: &Path, flavor: InterpFlavor) -> bool {
     match flavor {
         InterpFlavor::UvManaged => {
             println!("  [..]   reinstalling the uv-managed python {version} (bundles Tcl/Tk)");
-            let mut command = Command::new("uv");
+            let mut command = util::uv_command();
             command.args(["python", "install", &version, "--reinstall"]);
             util::run(&mut command).is_ok() && tkinter_import_ok(root)
         }
         InterpFlavor::SourceBuilt => {
             println!("  [..]   provisioning uv's Tcl/Tk-bundled python {version}");
-            let mut install = Command::new("uv");
+            let mut install = util::uv_command();
             install.args(["python", "install", &version]);
             if util::run(&mut install).is_err() {
                 return false;
             }
             println!("  [..]   recreating the environment with it (the next uv run re-syncs)");
-            let mut venv = Command::new("uv");
+            let mut venv = util::uv_command();
             venv.args(["venv", "--clear", "--python", &version]);
             venv.current_dir(root);
             if util::run(&mut venv).is_err() {

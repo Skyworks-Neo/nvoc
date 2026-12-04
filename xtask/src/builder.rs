@@ -343,7 +343,7 @@ impl PyJob {
     }
 
     fn sync_command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new("uv");
+        let mut command = crate::util::uv_command();
         command
             .args(["sync", "--locked", "--group", self.group, "--no-config"])
             .arg("--no-editable")
@@ -355,12 +355,11 @@ impl PyJob {
             // rebuild from the current tree every onefile build.
             .args(["--refresh-package", "pynvoc"])
             .current_dir(cwd);
-        crate::util::apply_uv_index(&mut command);
         command
     }
 
     fn pyinstaller_command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new("uv");
+        let mut command = crate::util::uv_command();
         command
             .args(["run", "--locked", "--group", self.group, "--no-config"])
             .arg("--no-editable")
@@ -376,24 +375,10 @@ impl PyJob {
 /// are reported with their dist paths.
 fn py_onefile(root: &Path) -> Res<()> {
     // Both specs bundle the pynvoc native extension, so it must be installed
-    // into the uv environment before pyinstaller freezes it. Same invocation
-    // as doctor::setup (and release.yml): from nvoc-python, not the root.
+    // into the uv environment before pyinstaller freezes it. Shared with
+    // doctor::setup (and release.yml) through util::maturin_develop.
     util::step("pyinstaller prerequisite: pynvoc (maturin develop --release)");
-    let mut maturin = Command::new("uv");
-    maturin
-        .args([
-            "run",
-            "--locked",
-            "--package",
-            "pynvoc",
-            "--group",
-            "dev",
-            "--no-config",
-            "maturin",
-            "develop",
-            "--release",
-        ])
-        .current_dir(root.join("nvoc-python"));
+    let mut maturin = util::maturin_develop(root);
     util::run(&mut maturin)?;
 
     util::step("pyinstaller: onefile GUI + TUI (concurrent)");
@@ -508,13 +493,16 @@ mod tests {
 
     #[test]
     fn stressor_features_mirror_the_dependency_edge() {
+        // `stressor-bundled` pulls cli-stressor-rs/{cuda,vulkan,video}; the
+        // standalone invocations must request the same set, with the CUDA
+        // generation named explicitly since it left the default features.
         assert_eq!(
             super::stressor_feature_args(CudaMode::Cuda12),
-            vec!["--features", "vulkan"]
+            vec!["--features", "cuda12,vulkan,video"]
         );
         assert_eq!(
             super::stressor_feature_args(CudaMode::Cuda11),
-            vec!["--no-default-features", "--features", "cuda11,vulkan"]
+            vec!["--no-default-features", "--features", "cuda11,vulkan,video"]
         );
         assert_eq!(
             super::stressor_feature_args(CudaMode::Off),
