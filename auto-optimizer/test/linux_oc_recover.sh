@@ -63,12 +63,15 @@
 #                           directly in the upstream bridge's Bridge Control
 #                           (link/LTSSM level, covers states FLR cannot).
 #                           Topology-gated: strict mode requires the target to
-#                           be the only device on its bus AND the kernel to
-#                           list "bus"; --raw-sbr-siblings allows the card's
-#                           own other functions, whose drivers are unbound
-#                           best-effort (a stuck unbind is skipped, never
-#                           blocking the reset). Another slot on the bus is
-#                           always refused.
+#                           be the ONLY device on its bus (the bus number is
+#                           parsed from the BDF — endpoints have no bus_number
+#                           sysfs file). The cached reset_method list is only
+#                           logged: it is an enumeration-order artifact that
+#                           re-probing can remove even on a sole-device bus.
+#                           --raw-sbr-siblings allows the card's own other
+#                           functions, whose drivers are unbound best-effort
+#                           (a stuck unbind is skipped, never blocking the
+#                           reset). Another slot on the bus is always refused.
 #
 # Every run prints DIAGNOSIS: <signature codes> (Xid 154 recovery action,
 # PMU halt / WPR2 / RmInitAdapter, RC watchdog, non-zero usage count, D-state
@@ -104,12 +107,18 @@ FORCE=0
 SINGLE=0
 ALL_WEDGED=0
 RAW_FLR=1          # last resort at the give-up point; --no-raw-flr disables
-RAW_SBR=1          # deeper last resort (strict: sole device + kernel lists bus)
+RAW_SBR=1          # deeper last resort (strict: sole device on the bus)
 RAW_SBR_SIBLINGS=0 # allow same-card sibling functions (unbind best-effort, then SBR)
-FORCE_RELOAD=0     # set only by raw_flr_rescue to bypass tier5's wedge gate
+FORCE_RELOAD=0     # set only by the raw rescue to bypass tier5's wedge gate
+RAW_TIER=""        # tier label of the path that actually finished the raw rescue
+RAW_FLR_STAGE=""   # delivery outcome of the last raw FLR attempt (ledger/debug)
+RAW_SBR_STAGE=""   # delivery outcome of the last raw SBR attempt (ledger/debug)
+RAW_RESULT=""      # drain/recovery outcome after a raw reset (ledger/debug)
+LAST_DEADLINE_PID="" # pid abandoned by the most recent run_deadline timeout
 SBR_BRIDGE=""      # upstream bridge BDF, set by sbr_topology_check
 SBR_SIBLINGS=()    # same-card functions other than the target
 SBR_UNBOUND=()     # "bdf drv" pairs unbound before SBR
+SBR_ASSERT_SEEN=0  # bit 6 observed set during deassert (abandoned assert landed)
 LEDGER_PATH=""
 gpu_pci=""
 gpu_pci_short=""
@@ -160,7 +169,7 @@ usage() {
   echo "  --probe-cmd CMD extra health gate: run CMD deadline-guarded after NVML checks — plug your own RM/NVAPI query" 1>&2
   echo "  --no-purge      skip the post-recovery driver-state purge (default ON: full module reload when no fd remains — the only driver-side residue cleaner)" 1>&2
   echo "  --no-raw-flr    disable the last-resort config-space FLR at the give-up point (D-lock + every driver path exhausted)" 1>&2
-  echo "  --no-raw-sbr    disable the deeper raw SBR after a failed raw FLR (strict mode: sole device on the bus + kernel lists 'bus')" 1>&2
+  echo "  --no-raw-sbr    disable the deeper raw SBR after a failed raw FLR (strict mode: sole device on the bus; same-card siblings need --raw-sbr-siblings)" 1>&2
   echo "  --raw-sbr-siblings  allow raw SBR when the bus carries this card's other functions (audio/USB); their drivers are unbound best-effort, a stuck unbind is skipped (surprise reset accepted)" 1>&2
   echo "  --ledger PATH   append one JSON line per card (diagnosis/tier/result) for OC-scan fault datasets" 1>&2
 }
@@ -233,6 +242,7 @@ fi
 # Shared poll loop for run_deadline / run_deadline_out.
 _run_deadline_poll() { # $1 = sec, $2 = pid, $3 = desc; command status or 124
   local sec="$1" pid="$2" desc="$3" waited=0
+  LAST_DEADLINE_PID=""
   while kill -0 "$pid" 2>/dev/null && (( waited < sec )); do
     sleep 1
     waited=$((waited + 1))
@@ -243,6 +253,7 @@ _run_deadline_poll() { # $1 = sec, $2 = pid, $3 = desc; command status or 124
     # it may complete late or keep holding the device lock. Tracked so verdicts
     # can report lingering writers and the ladder can avoid piling more.
     ABANDONED_WRITERS+=("${desc:-[unnamed writer]} (pid $pid)")
+    LAST_DEADLINE_PID="$pid"
     return 124
   fi
   wait "$pid"
@@ -1092,6 +1103,7 @@ finish_wedged() { # $1 = tier label for the ledger
 }
 
 tier4_remove_rescan() {
+  local allow_verdict="${1:-}"
   echo "=== Tier 4: PCI remove + rescan ==="
   # removing a BOUND device goes through the driver's remove path (device
   # lock + usage count) — gated like the other driver-path ops; removing an
@@ -1108,7 +1120,7 @@ tier4_remove_rescan() {
       bash -c "echo 1 > '/sys/bus/pci/devices/$gpu_pci/remove'"; then
     remove_ok=1
   fi
-  if (( ! remove_ok )) && gpu_wedged_below_driver; then
+  if (( ! remove_ok )) && [[ "$allow_verdict" != "--no-verdict" ]] && gpu_wedged_below_driver; then
     finish_wedged "tier4-remove"
   fi
   sleep 1
@@ -1137,7 +1149,7 @@ tier5_module_reload() {
     return 2
   fi
   local -a removed=()
-  local m r
+  local m r nvidia_unloaded=0
   # rmmod, not `modprobe -r`: same cascade hazard as unload_client_modules —
   # removing uvm first would cascade nvidia away and shuffle the removal set.
   for m in nvidia_peermem nvidia_uvm nvidia_drm nvidia_modeset nvidia; do
@@ -1145,6 +1157,7 @@ tier5_module_reload() {
     if run_deadline "$TIMEOUT_MOD" "rmmod $m" -- rmmod "$m"; then
       removed+=("$m")
       UNLOADED_CLIENTS+=("$m")
+      [[ "$m" == "nvidia" ]] && nvidia_unloaded=1
     else
       echo "  unload $m failed (still in use)"
     fi
@@ -1153,6 +1166,9 @@ tier5_module_reload() {
   if (( ${#removed[@]} == 0 )); then
     echo "  nothing could be unloaded"
     return 1
+  fi
+  if (( ! nvidia_unloaded )); then
+    echo "  reload skipped: nvidia is still in use (other GPUs' clients or a stuck writer) — the module stack was not rebuilt"
   fi
   # modprobe pulls dependencies itself, so loading nvidia covers the stack
   for m in nvidia nvidia_modeset nvidia_drm nvidia_uvm nvidia_peermem; do
@@ -1173,7 +1189,11 @@ tier5_module_reload() {
   fi
   IDX="$(pci_to_index || true)"
   if [[ -n "$IDX" ]] && gpu_healthy "$IDX"; then return 0; fi
-  echo "  modules reloaded but GPU not healthy"
+  if (( nvidia_unloaded )); then
+    echo "  modules reloaded but GPU not healthy"
+  else
+    echo "  GPU not healthy and the module stack was not rebuilt (nvidia in use)"
+  fi
   return 1
 }
 
@@ -1392,17 +1412,21 @@ dlock_detected() {
 
 raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
   local devcap="" devsta="" orig="" newhex rc waited=0 mode
+  RAW_FLR_STAGE=""
   command -v setpci >/dev/null 2>&1 || {
+    RAW_FLR_STAGE="no-setpci"
     echo "  raw FLR: setpci not installed (pciutils) — cannot bypass the lock"
     return 1
   }
   [[ -e "/sys/bus/pci/devices/$gpu_pci" ]] || {
+    RAW_FLR_STAGE="no-device"
     echo "  raw FLR: device is not on the bus"
     return 1
   }
   # Respect the kernel's quirk/reset-method verdict when readable.
   mode="$(cat "/sys/bus/pci/devices/$gpu_pci/reset_method" 2>/dev/null || true)"
   if [[ -n "$mode" && "$mode" != *flr* ]]; then
+    RAW_FLR_STAGE="reset-method"
     echo "  raw FLR: kernel does not list 'flr' for this device (supported: ${mode//$'\n'/ }) — skipped"
     return 1
   fi
@@ -1411,10 +1435,12 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
   rc=$?
   if (( rc != 0 )) || [[ ! "$devcap" =~ ^[0-9a-fA-F]{1,8}$ ]] \
       || [[ "${devcap,,}" == "ffffffff" ]]; then
+    RAW_FLR_STAGE="devcap-read"
     echo "  raw FLR: cannot read PCIe Device Capabilities"
     return 1
   fi
   if (( (16#$devcap & 0x10000000) == 0 )); then
+    RAW_FLR_STAGE="no-cap"
     echo "  raw FLR: device does not advertise Function Level Reset — skipped"
     return 1
   fi
@@ -1430,11 +1456,15 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
     capture_output "$TIMEOUT_SYSFS" devsta "setpci read DEVSTA" -- \
       setpci -s "$gpu_pci" CAP_EXP+a.w
   done
+  if [[ "$devsta" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$devsta & 0x20) != 0 )); then
+    echo "  raw FLR: Transactions Pending still set after 2s — proceeding anyway (DMA/P2P traffic may be lost)" 1>&2
+  fi
   capture_output "$TIMEOUT_SYSFS" orig "setpci read DEVCTL" -- \
     setpci -s "$gpu_pci" CAP_EXP+8.w
   rc=$?
   if (( rc != 0 )) || [[ ! "$orig" =~ ^[0-9a-fA-F]{1,4}$ ]] \
       || [[ "${orig,,}" == "ffff" ]]; then
+    RAW_FLR_STAGE="devctl-read"
     echo "  raw FLR: cannot read PCIe Device Control"
     return 1
   fi
@@ -1442,7 +1472,12 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
   echo "  raw FLR: writing Initiate FLR (bypasses device_lock — the PCI core is not told)"
   if ! run_deadline "$TIMEOUT_SYSFS" "setpci FLR initiate" -- \
       setpci -s "$gpu_pci" "CAP_EXP+8.w=$newhex"; then
-    echo "  raw FLR: config-space write failed (pci_cfg_access_lock held?)"
+    RAW_FLR_STAGE="write-failed"
+    echo "  raw FLR: config-space write failed/timed out (pci_cfg_access_lock held?) — the write may still land; restoring Device Control"
+    # If the abandoned writer lands later, bit 15 would otherwise stay set
+    # until the next FLR. Self-clearing in practice, but restore anyway.
+    run_deadline "$TIMEOUT_SYSFS" "setpci restore DEVCTL" -- \
+      setpci -s "$gpu_pci" "CAP_EXP+8.w=$(printf '%x' "$((16#$orig))")" || true
     return 1
   fi
   sleep 1
@@ -1451,6 +1486,7 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
     capture_output "$TIMEOUT_SYSFS" devsta "setpci poll FLR" -- \
       setpci -s "$gpu_pci" CAP_EXP+8.w
     if [[ "$devsta" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$devsta & 0x8000) == 0 )); then
+      RAW_FLR_STAGE="delivered"
       echo "  raw FLR: completed (FLR bit cleared)"
       run_deadline "$TIMEOUT_SYSFS" "setpci restore DEVCTL" -- \
         setpci -s "$gpu_pci" "CAP_EXP+8.w=$(printf '%x' "$((16#$orig))")" || true
@@ -1459,6 +1495,7 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
     sleep 1
     waited=$((waited + 1))
   done
+  RAW_FLR_STAGE="no-complete"
   echo "  raw FLR: FLR bit did not clear within 5s (write accepted, completion not seen)"
   run_deadline "$TIMEOUT_SYSFS" "setpci restore DEVCTL" -- \
     setpci -s "$gpu_pci" "CAP_EXP+8.w=$(printf '%x' "$((16#$orig))")" || true
@@ -1466,8 +1503,16 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
 }
 
 # Common tail of both raw-reset rescues: wait for the stuck clients to drain,
-# then force the module reload (the driver saw a surprise reset and must be
-# rebuilt). $1 = holder pids captured before the reset, $2 = reset label.
+# then finish the job. The raw reset frees the device lock but does not rebuild
+# driver state, so retry the least-invasive paths first:
+#   1. tier 3 (targeted unbind/bind) — no global module operation;
+#   2. tier 4 (remove/rescan) — no rmmod, re-enumerates one device;
+#   3. full module-stack reload — host-global, fails on a busy multi-GPU node.
+# Live 2026-12-05: the raw FLR completed and drained, but the global reload
+# could not unload nvidia (three other GPUs in use), while tier 4 had been
+# skipped by HOLDGATE earlier; the next run recovered through tier 4. Retrying
+# the per-device tiers here, with the lock known free, closes that gap.
+# $1 = holder pids captured before the reset, $2 = reset label.
 raw_rescue_drain_reload() {
   local pids="$1" label="$2" pid alive=0 waiting=0
   [[ -n "$pids" ]] && echo "  clients pinning the node before the reset: $pids"
@@ -1481,7 +1526,7 @@ raw_rescue_drain_reload() {
     refresh_diagnosis >/dev/null 2>&1
     (( DIAG_STUCK_WRITERS > 0 )) && alive=1
     if (( ! alive )); then
-      echo "  clients drained after ${waiting}s; device lock free — forcing module reload"
+      echo "  clients drained after ${waiting}s; device lock free"
       break
     fi
     (( waiting % 15 == 0 )) \
@@ -1490,22 +1535,43 @@ raw_rescue_drain_reload() {
     waiting=$((waiting + 5))
   done
   if (( alive )); then
+    RAW_RESULT="stuck"
     echo "  clients did not drain within ${TIMEOUT_RAW_DRAIN}s — the raw ${label} did not unblock the ioctl"
     return 1
   fi
+  RAW_TIER=""
+  echo "  retrying the per-device tiers the D-lock had skipped (no global module operation)"
+  if tier3_flr_rebind; then
+    RAW_TIER="tier3-raw${label,,}"
+    RAW_RESULT="tier3"
+    echo "  recovered via $RAW_TIER (targeted rebind, no global module rebuild)"
+    return 0
+  fi
+  if tier4_remove_rescan --no-verdict; then
+    RAW_TIER="tier4-raw${label,,}"
+    RAW_RESULT="tier4"
+    echo "  recovered via $RAW_TIER (remove/rescan, no global module rebuild)"
+    return 0
+  fi
+  echo "  per-device retries did not restore the GPU — trying the full module-stack reload"
   FORCE_RELOAD=1
   if tier5_module_reload; then
     FORCE_RELOAD=0
+    RAW_TIER="tier5-raw${label,,}"
+    RAW_RESULT="reload"
     return 0
   fi
   FORCE_RELOAD=0
+  RAW_RESULT="reload-failed"
   echo "  forced reload after the raw ${label} did not restore the GPU"
   return 1
 }
 
-raw_flr_rescue() { # last resort: deliver FLR, wait for drain, force reload
+raw_flr_rescue() { # last resort: deliver FLR, wait for drain, rebuild the device
   local pids
-  echo "=== Last resort: raw FLR + forced driver reload (device-lock bypass) ==="
+  echo "=== Last resort: raw FLR + driver rebuild (device-lock bypass) ==="
+  RAW_TIER=""
+  RAW_RESULT=""
   pids="$(gpu_node_holders | tr '\n' ' ')"
   raw_flr_deliver || return 1
   raw_rescue_drain_reload "$pids" "FLR"
@@ -1514,9 +1580,12 @@ raw_flr_rescue() { # last resort: deliver FLR, wait for drain, force reload
 # ---- deeper last resort: raw SBR ----------------------------------------------
 # SBR resets the whole secondary bus (link/LTSSM level), which covers states
 # FLR cannot. It is gated by topology, never by hope:
-#   A (default): the target is the ONLY device on its bus and the kernel lists
-#      "bus" in reset_method (sole-device check, no NO_BUS_RESET quirk, no CXL
-#      SBR mask) — we only bypass the device_lock, not the kernel's policy.
+#   A (default): the target is the ONLY device on its bus. The bus number is
+#      parsed from the BDF (endpoints have no bus_number sysfs attribute) and
+#      compared with the upstream bridge's secondary_bus_number. The cached
+#      reset_method list is logged but NOT required: "bus" is an
+#      enumeration-order artifact that re-probing can remove even on a
+#      sole-device bus, so it cannot serve as a quirk gate.
 #   B (--raw-sbr-siblings): the bus carries this card's own other functions
 #      (audio/USB). The kernel refuses that by design; we accept the override
 #      because those functions are out of scope. Their drivers are unbound
@@ -1526,7 +1595,7 @@ raw_flr_rescue() { # last resort: deliver FLR, wait for drain, force reload
 # A different slot on the bus (another card, NVMe, switch endpoint) is always
 # refused: that is the line the kernel itself draws.
 sbr_topology_check() {
-  local syspath parent bridge secbus tbus slot kids=() d bdf rm
+  local syspath parent bridge secbus tbus tbus_hex slot d bdf rm
   SBR_BRIDGE=""
   SBR_SIBLINGS=()
   syspath="$(readlink -f "/sys/bus/pci/devices/$gpu_pci" 2>/dev/null)" || return 1
@@ -1541,9 +1610,19 @@ sbr_topology_check() {
     return 1
   }
   secbus="$(cat "$parent/secondary_bus_number" 2>/dev/null || true)"
-  tbus="$(cat "/sys/bus/pci/devices/$gpu_pci/bus_number" 2>/dev/null || true)"
-  if [[ -z "$secbus" || "$secbus" != "$tbus" ]]; then
-    echo "  raw SBR: bridge secondary bus ($secbus) != target bus ($tbus) — skipped"
+  # Parse the bus id from the BDF itself: /sys/bus/pci/devices/<bdf> has no
+  # bus_number file for endpoints (only bridges expose secondary/subordinate
+  # bus numbers). This is the bug that made raw SBR unreachable on real
+  # hardware (live 2026-12-05: bridge 82 vs target bus "").
+  tbus_hex="${gpu_pci#*:}"
+  tbus_hex="${tbus_hex%%:*}"
+  if [[ ! "$tbus_hex" =~ ^[0-9a-fA-F]{2}$ ]] || [[ ! "$secbus" =~ ^[0-9]+$ ]]; then
+    echo "  raw SBR: cannot derive the target bus (BDF '$gpu_pci', bridge secondary '$secbus') — skipped"
+    return 1
+  fi
+  tbus=$((16#$tbus_hex))
+  if (( 10#$secbus != tbus )); then
+    echo "  raw SBR: bridge secondary bus ($secbus) != target bus $tbus (from BDF) — skipped"
     return 1
   fi
   slot="${gpu_pci%.*}"
@@ -1559,17 +1638,16 @@ sbr_topology_check() {
   done
   if (( ${#SBR_SIBLINGS[@]} == 0 )); then
     rm="$(cat "/sys/bus/pci/devices/$gpu_pci/reset_method" 2>/dev/null || true)"
-    if [[ -z "$rm" || " $rm " != *" bus "* ]]; then
-      echo "  raw SBR: kernel does not list 'bus' (supported: ${rm:-none}) — strict mode skipped"
-      return 1
+    echo "  raw SBR: strict topology OK (bridge $bridge, bus $tbus, only $gpu_pci)"
+    if [[ -n "$rm" && " ${rm//$'\n'/ } " != *" bus "* ]]; then
+      echo "  raw SBR: note: cached reset_method (${rm//$'\n'/ }) does not list 'bus'; topology is the gate (the cached list is an enumeration artifact)"
     fi
-    echo "  raw SBR: strict topology OK (bridge $bridge, bus $secbus, only $gpu_pci)"
   else
     if (( ! RAW_SBR_SIBLINGS )); then
       echo "  raw SBR: same-card siblings present (${SBR_SIBLINGS[*]}) — pass --raw-sbr-siblings to allow"
       return 1
     fi
-    echo "  raw SBR: same-card topology OK (bridge $bridge, bus $secbus; siblings: ${SBR_SIBLINGS[*]})"
+    echo "  raw SBR: same-card topology OK (bridge $bridge, bus $tbus; siblings: ${SBR_SIBLINGS[*]})"
   fi
   SBR_BRIDGE="$bridge"
   return 0
@@ -1622,55 +1700,99 @@ sbr_restore_siblings() {
   return "$fail"
 }
 
+# Clear Secondary Bus Reset on $SBR_BRIDGE. Fresh-read RMW: only bit 6 is
+# touched, and every write is verified by reading the register back. This must
+# run after ANY assert attempt, including a timed-out one — run_deadline does
+# not kill the abandoned writer, so the assert can land after we gave up.
+# Leaving bit 6 set holds the whole slot in reset.
+# $1 = last known Bridge Control value (fallback when the read fails).
+sbr_deassert_best_effort() {
+  local fallback="${1:-0}" cur v tries=0
+  while (( tries < 5 )); do
+    tries=$((tries + 1))
+    capture_output "$TIMEOUT_SYSFS" cur "setpci read BRIDGE_CONTROL (verify)" -- \
+      setpci -s "$SBR_BRIDGE" 3e.w
+    if [[ "$cur" =~ ^[0-9a-fA-F]{1,4}$ ]]; then
+      if (( (16#$cur & 0x40) == 0 )); then
+        (( tries > 1 )) && echo "  raw SBR: Secondary Bus Reset cleared (verified, attempt $tries)"
+        return 0
+      fi
+      SBR_ASSERT_SEEN=1
+      v="$(printf '%x' "$((16#$cur & ~0x40))")"
+    else
+      v="$(printf '%x' "$((16#$fallback & ~0x40))")"
+    fi
+    run_deadline "$TIMEOUT_SYSFS" "setpci SBR deassert" -- \
+      setpci -s "$SBR_BRIDGE" "3e.w=$v" || true
+    sleep 1
+  done
+  echo "  raw SBR: WARNING — Secondary Bus Reset is still asserted on $SBR_BRIDGE (bit 6 could not be cleared; slot held in reset; reboot required)"
+  return 1
+}
+
 raw_sbr_deliver() { # 0 = SBR delivered and the target came back on the bus
-  local orig newhex v rc waited=0
+  local orig newhex v rc waited=0 assert_rc=0 pid grace=0
+  RAW_SBR_STAGE=""
   command -v setpci >/dev/null 2>&1 || {
+    RAW_SBR_STAGE="no-setpci"
     echo "  raw SBR: setpci not installed (pciutils)"
     return 1
   }
   [[ -e "/sys/bus/pci/devices/$gpu_pci" ]] || {
+    RAW_SBR_STAGE="no-device"
     echo "  raw SBR: device is not on the bus"
     return 1
   }
-  sbr_topology_check || return 1
+  sbr_topology_check || {
+    RAW_SBR_STAGE="topology"
+    return 1
+  }
   sbr_quiesce_siblings
   capture_output "$TIMEOUT_SYSFS" orig "setpci read BRIDGE_CONTROL" -- \
     setpci -s "$SBR_BRIDGE" 3e.w
   rc=$?
   if (( rc != 0 )) || [[ ! "$orig" =~ ^[0-9a-fA-F]{1,4}$ ]] \
       || [[ "${orig,,}" == "ffff" ]]; then
+    RAW_SBR_STAGE="bridge-read"
     echo "  raw SBR: cannot read the upstream bridge's Bridge Control"
     sbr_restore_siblings || true
     return 1
   fi
   newhex="$(printf '%x' "$((16#$orig | 0x40))")"   # bit 6 = Secondary Bus Reset
+  SBR_ASSERT_SEEN=0
   echo "  raw SBR: asserting Secondary Bus Reset on $SBR_BRIDGE (bypasses device_lock)"
-  if ! run_deadline "$TIMEOUT_SYSFS" "setpci SBR assert" -- \
-      setpci -s "$SBR_BRIDGE" "3e.w=$newhex"; then
-    echo "  raw SBR: config-space write failed (pci_cfg_access_lock held?)"
+  run_deadline "$TIMEOUT_SYSFS" "setpci SBR assert" -- \
+    setpci -s "$SBR_BRIDGE" "3e.w=$newhex" || assert_rc=$?
+  if (( assert_rc != 0 )); then
+    RAW_SBR_STAGE="assert-failed"
+    echo "  raw SBR: config-space write failed/timed out (pci_cfg_access_lock held?) — forcing deassert anyway (the write may still land)"
+    # Give the abandoned assert writer a bounded grace period. It may be
+    # waiting on pci_cfg_access_lock; once it lands, our deassert can clear it.
+    pid="${LAST_DEADLINE_PID:-}"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      echo "  raw SBR: waiting up to 5s for the abandoned assert writer (pid $pid)"
+      while (( grace < 5 )) && kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        grace=$((grace + 1))
+      done
+    fi
+  else
+    sleep 1   # spec minimum Trst is 1ms (kernel sleeps 2ms); 1s gives margin
+  fi
+  # Safety-critical: clear bit 6 and VERIFY it, on every path after the assert
+  # attempt. A bus left in reset is worse than the failure we came from.
+  if ! sbr_deassert_best_effort "$orig"; then
+    RAW_SBR_STAGE="deassert-failed"
     sbr_restore_siblings || true
     return 1
   fi
-  sleep 1   # spec minimum Trst is 1ms (kernel sleeps 2ms); 1s gives margin
-  # Deassert is safety-critical: if the write does not land, the bridge keeps
-  # the whole slot in reset. A kernel writer can grab the bridge's config
-  # access lock between assert and deassert, so retry a few times before
-  # declaring failure (the caller then warns that only a reboot clears it).
-  local tries=0 cleared=0
-  while (( tries < 3 )); do
-    tries=$((tries + 1))
-    if run_deadline "$TIMEOUT_SYSFS" "setpci SBR deassert" -- \
-        setpci -s "$SBR_BRIDGE" "3e.w=$(printf '%x' "$((16#$orig))")"; then
-      cleared=1
-      break
-    fi
-    echo "  raw SBR: deassert write failed (attempt $tries/3), retrying"
-    sleep 1
-  done
-  if (( ! cleared )); then
-    echo "  raw SBR: WARNING — Secondary Bus Reset is still asserted on $SBR_BRIDGE (slot held in reset; reboot required)"
+  if (( assert_rc != 0 )); then
     sbr_restore_siblings || true
-    return 1
+    if (( SBR_ASSERT_SEEN )); then
+      echo "  raw SBR: the abandoned assert did land and was cleared — treating the reset as delivered"
+    else
+      return 1
+    fi
   fi
   # The kernel waits 100ms + a speed-dependent window and then polls the
   # target for presence; do the same with the vendor ID.
@@ -1686,17 +1808,21 @@ raw_sbr_deliver() { # 0 = SBR delivered and the target came back on the bus
     waited=$((waited + 1))
   done
   if (( waited >= 10 )); then
+    RAW_SBR_STAGE="no-return"
     echo "  raw SBR: target did not come back within 10s"
     sbr_restore_siblings || true
     return 1
   fi
+  RAW_SBR_STAGE="delivered"
   sbr_restore_siblings || true
   return 0
 }
 
 raw_sbr_rescue() {
   local pids
-  echo "=== Deeper last resort: raw SBR + forced driver reload (topology-gated) ==="
+  echo "=== Deeper last resort: raw SBR + driver rebuild (topology-gated) ==="
+  RAW_TIER=""
+  RAW_RESULT=""
   pids="$(gpu_node_holders | tr '\n' ' ')"
   raw_sbr_deliver || return 1
   raw_rescue_drain_reload "$pids" "SBR"
@@ -1707,11 +1833,13 @@ ledger_append() { # $1 result, $2 tier
   [[ -n "$LEDGER_PATH" ]] || return 0
   local codes="-"
   (( ${#DIAG_CODES[@]} > 0 )) && codes="${DIAG_CODES[*]}"
-  printf '{"ts":"%s","bdf":"%s","result":"%s","tier":"%s","diagnosis":"%s","xid154_action":"%s","stuck_writers":%d,"abandoned_writers":%d,"had_holders":%d,"duration_s":%d}\n' \
+  printf '{"ts":"%s","bdf":"%s","result":"%s","tier":"%s","diagnosis":"%s","xid154_action":"%s","stuck_writers":%d,"abandoned_writers":%d,"had_holders":%d,"raw_flr":"%s","raw_sbr":"%s","raw_result":"%s","duration_s":%d}\n' \
     "$(date -Is 2>/dev/null || date +%Y-%m-%dT%H:%M:%S)" \
     "$gpu_pci" "$1" "$2" "$codes" \
     "${DIAG_XID154_ACTION:--}" "$DIAG_STUCK_WRITERS" \
-    "${#ABANDONED_WRITERS[@]}" "$HAD_HOLDERS" "$(( SECONDS - START_SECONDS ))" \
+    "${#ABANDONED_WRITERS[@]}" "$HAD_HOLDERS" \
+    "${RAW_FLR_STAGE:--}" "${RAW_SBR_STAGE:--}" "${RAW_RESULT:--}" \
+    "$(( SECONDS - START_SECONDS ))" \
     >>"$LEDGER_PATH" 2>/dev/null \
     || echo "  (ledger write to $LEDGER_PATH failed)"
   return 0
@@ -1841,6 +1969,12 @@ finish_ok() { # $1 = tier label for the ledger
     echo "RECOVERY: PARTIAL — the GPU is healthy, but the nvidia module set is not back to its"
     echo "  pre-run shape (see the missing modules above). Load them manually or reboot."
     exit 1
+  fi
+  if [[ "$result" == "success-residue-risk" ]]; then
+    echo "RECOVERY: SUCCESS (RESIDUE RISK — the driver-state purge did not run)"
+    echo "  Re-verify with a real client (--probe-cmd) before work; a deep query can hit"
+    echo "  pre-wedge residue that NVML alone cannot see."
+    exit 0
   fi
   echo "RECOVERY: SUCCESS"
   exit 0
@@ -2033,6 +2167,7 @@ if (( ! SINGLE )); then
   done <"$CHILD_WORK_FILE"
   rm -f "$CHILD_WORK_FILE"
   purge_done=0
+  residue_risk=0
   if (( PURGE )) && (( worst == 0 )) && (( did_work )); then
     if (( purge_needed )); then
       echo
@@ -2052,6 +2187,7 @@ if (( ! SINGLE )); then
         sleep 3
       else
         echo "  purge did not run (see the reason above) — child verdicts stand; residue risk is in the ledger"
+        residue_risk=1
         # A half-finished purge may have unloaded client modules before nvidia
         # refused: put them back so the other GPUs keep uvm/drm/modeset.
         restore_client_modules
@@ -2100,6 +2236,22 @@ if (( ! SINGLE )); then
     echo "RECOVERY: PARTIAL — the GPU(s) are healthy, but the nvidia module set is not back"
     echo "  to its pre-run shape (see the missing modules above). Load them manually or reboot."
     worst=1
+  fi
+  if (( residue_risk )) && (( worst == 0 )); then
+    # The child verdicts are "success" (GPU side), but the ONE host-global
+    # driver-state rebuild did not run because nvidia stayed loaded. Do not let
+    # a bare RECOVERY: SUCCESS hide the detonation risk (live 2026-11-21: an
+    # NVAPI read deadlocked the whole stack after a superficially clean run).
+    echo
+    echo "RECOVERY: SUCCESS (RESIDUE RISK — host driver state was not rebuilt)"
+    echo "  nvidia stayed loaded (other GPUs or a stuck client still use it), so the"
+    echo "  client/resource-server residue was not cleared. Re-verify with a real client"
+    echo "  (--probe-cmd) before returning this node to service."
+    for t in "${targets[@]}"; do
+      gpu_pci="$t"
+      ledger_append "success-residue-risk" "parent-purge-skipped"
+    done
+    gpu_pci=""
   fi
   # Global services last, once: the children never restarted them; this is the
   # run-start snapshot (plus anything the parent stopped for its own purge).
@@ -2207,13 +2359,13 @@ if tier6b_rtd3; then finish_ok "tier6b"; fi
 # then drain; the desynchronized driver is reloaded unconditionally. Failure
 # falls through to the unchanged reboot verdict.
 if dlock_detected; then
-  if (( RAW_FLR )) && raw_flr_rescue; then finish_ok "tier5-rawflr"; fi
+  if (( RAW_FLR )) && raw_flr_rescue; then finish_ok "${RAW_TIER:-tier5-rawflr}"; fi
   # FLR resets function state only. If it failed (delivery, drain or reload),
   # go one level deeper: a topology-gated SBR (link/LTSSM reset). Strict mode
-  # requires the target to be alone on its bus and the kernel to list "bus";
+  # requires the target to be alone on its bus (bus parsed from the BDF);
   # --raw-sbr-siblings allows the card's own other functions (unbind is
   # best-effort and a stuck one never blocks the reset).
-  if (( RAW_SBR )) && raw_sbr_rescue; then finish_ok "tier5-rawsbr"; fi
+  if (( RAW_SBR )) && raw_sbr_rescue; then finish_ok "${RAW_TIER:-tier5-rawsbr}"; fi
 fi
 if gpu_wedged_below_driver; then finish_wedged "ladder-end"; fi
 finish_fail
