@@ -229,6 +229,18 @@ jobs:
       - name: Test (non-GPU)
         run: cargo test --package nvoc-auto-optimizer --all-targets --features stressor-bundled-cuda12
 
+  shell-oc-recover-mocks:
+    name: oc-recover (linux mocks)
+    needs: changes
+    if: >-
+      needs.changes.outputs.ci_config == 'true' ||
+      needs.changes.outputs.auto_optimizer == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Linux recovery-script mock tests
+        run: bash auto-optimizer/test/linux_oc_recover_mock_test.sh
+
   rust-srv:
     name: srv (windows)
     needs: changes
@@ -487,6 +499,7 @@ jobs:
       - rust-nvoc-cli
       - rust-nvoc-python
       - rust-auto-optimizer
+      - shell-oc-recover-mocks
       - rust-srv
       - rust-stressor-cuda-rs
       - rust-crate-versions
