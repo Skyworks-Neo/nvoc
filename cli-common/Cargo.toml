@@ -14,9 +14,15 @@ serde_json = { workspace = true }
 
 # ghelper_guard.rs walks the Toolhelp32 process snapshot for the live
 # GHelper.exe warning; the Win32 umbrella feature does not pull in the
-# sub-namespaces (same as core).
+# sub-namespaces (same as core). elevation.rs needs the token probe.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
 ] }
+
+# elevation.rs: geteuid()==0 for the systemd/cron installers.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

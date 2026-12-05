@@ -11,6 +11,7 @@
 | NVOC-GUI | `gui/` | Desktop GUI for dashboard, autoscan, overclock, and live runner views. |
 | NVOC-TUI | `tui/` | Textual-based terminal frontend for headless or SSH workflows. |
 | NVOC-SRV | `srv/` | Service wrapper + localhost HTTP control endpoint. |
+| NVOC-AUTOSTART | `autostart/` | Boot-time OC profile apply: systemd/cron on Linux, Task Scheduler on Windows, with readiness wait and crash-loop guard. |
 
 ## Library / Shared Components
 
