@@ -8,6 +8,17 @@ single source of truth is `[workspace.package].version` in the root
 
 ## [Unreleased]
 
+### Added
+
+- autostart: `nvoc-autostart` installs a one-shot boot hook that applies a
+  named overclock profile to every GPU — systemd oneshot + health timer or a
+  root `cron @reboot` block on Linux, Task Scheduler at boot (SYSTEM) or
+  logon on Windows. Readiness wait, per-GPU UUID slot resolution, child-process
+  apply, crash-loop guard, and `status`/`uninstall`/`reset`.
+- cli: `profile-apply --skip-missing` skips GPUs without the named slot (an
+  all-skipped run is still an error) and `--require-success` makes a rollback
+  exit non-zero; both are mirrored in `pynvoc.profile_apply`.
+
 ### Fixed
 
 - gui: Linux HiDPI scaling now derives its factor from the `Xft.dpi` X

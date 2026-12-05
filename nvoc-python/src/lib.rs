@@ -5862,6 +5862,8 @@ fn profile_apply(
     rebase: Option<bool>,
     profile_root: Option<&str>,
     backends: Option<&str>,
+    skip_missing: Option<bool>,
+    require_success: Option<bool>,
 ) -> PyResult<Py<PyAny>> {
     let gpu = gpu.to_string();
     let name = name.trim().to_owned();
@@ -5871,6 +5873,14 @@ fn profile_apply(
         let dry_run = dry_run.unwrap_or(false);
         with_target(&gpu, &backends, |target| {
             let (info, identity) = profile_err(nvoc_core::profile::live_identity(target))?;
+            if skip_missing.unwrap_or(false) && !store.exists(&identity, &name) {
+                return Ok(json!({
+                    "skipped": true,
+                    "profile": name,
+                    "uuid": identity.uuid,
+                    "reason": format!("no profile named {name:?} saved for this GPU"),
+                }));
+            }
             let doc = profile_err(store.load_profile(&identity, &name))?;
             let gpu_type =
                 fetch_gpu_type(&info).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -5922,9 +5932,23 @@ fn profile_apply(
             );
             if report.is_success() {
                 profile_err(store.set_active(&identity, Some(doc.name.as_str())))?;
+            } else if require_success.unwrap_or(false) {
+                return Err(PyRuntimeError::new_err(format!(
+                    "profile-apply failed: rolled_back={}, domains={}",
+                    report.rolled_back,
+                    report
+                        .outcomes
+                        .iter()
+                        .map(|(domain, outcome)| {
+                            format!("{}={}", domain.as_str(), profile_outcome_value(outcome))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
             Ok(json!({
                 "profile": doc.name,
+                "uuid": identity.uuid.clone(),
                 "identity": profile_verdict_text(&plan.identity),
                 "success": report.is_success(),
                 "rolled_back": report.rolled_back,

@@ -887,13 +887,13 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 Command::ProfileApply,
                 CommandSpec {
                     arity: (1, 1),
-                    options: Box::leak(Box::new(["dry-run", "no-verify", "no-rollback", "rebase", "profile-root"])),
+                    options: Box::leak(Box::new(["dry-run", "no-verify", "no-rollback", "rebase", "skip-missing", "require-success", "profile-root"])),
                     positionals: Box::leak(Box::new([PositionalArg::free(
                     "arg_name",
                     "NAME",
                     "Profile slot to apply",
                 )])),
-                    ..CommandSpec::new("profile-apply", Group::Profile, "Apply a saved profile to every selected GPU (default: all; narrow with --gpu): per GPU identity check -> plan -> backup-last.json -> write -> read-back verify -> rollback on failure; --dry-run prints the plan only")
+                    ..CommandSpec::new("profile-apply", Group::Profile, "Apply a saved profile to every selected GPU (default: all; narrow with --gpu): per GPU identity check -> plan -> backup-last.json -> write -> read-back verify -> rollback on failure; --dry-run prints the plan only; --skip-missing skips GPUs without the slot; --require-success exits non-zero when a GPU rolls back")
                 },
             ),
             (
@@ -2020,6 +2020,18 @@ impl Execution {
     }
 }
 
+/// `profile-apply --skip-missing` marks per-GPU skips in the JSON output
+/// rather than failing the target; this predicate lets the fan-out detect a
+/// run that applied nothing at all.
+fn result_is_skipped(result: &TargetResult) -> bool {
+    result
+        .output
+        .as_ref()
+        .and_then(|value| value.get("skipped"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 pub fn parse_args<I, S>(args: I) -> CliResult<Invocation>
 where
     I: IntoIterator<Item = S>,
@@ -2465,6 +2477,14 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("rebase")
             .action(ArgAction::SetTrue)
             .help("Re-bind the profile to this GPU despite a hardware-fingerprint drift (VBIOS flash / subsystem change); refresh the baseline afterwards"),
+        "skip-missing" => Arg::new("skip-missing")
+            .long("skip-missing")
+            .action(ArgAction::SetTrue)
+            .help("profile-apply: skip (instead of failing) GPUs that have no slot with this name; a run where every GPU skips is still an error"),
+        "require-success" => Arg::new("require-success")
+            .long("require-success")
+            .action(ArgAction::SetTrue)
+            .help("profile-apply: exit non-zero when any GPU rolls back or does not fully apply (boot-time hosts gate on the exit code)"),
         "on-conflict" => Arg::new("on-conflict")
             .long("on-conflict")
             .value_name("POLICY")
@@ -2876,6 +2896,8 @@ fn collect_named_options(
             | "no-verify"
             | "no-rollback"
             | "rebase"
+            | "skip-missing"
+            | "require-success"
             | "freq-mode"
             | "raw"
             | "raw-converted"
@@ -3175,6 +3197,23 @@ fn execute_backend(
             },
         };
         results.push(result);
+    }
+
+    // `profile-apply --skip-missing` tolerates GPUs without the slot, but a
+    // name that matches nothing (typo, wrong --profile-root) must not look
+    // like a successful boot apply.
+    if command == Command::ProfileApply
+        && option_bool(invocation, "skip-missing", false)?
+        && results.iter().all(result_is_skipped)
+    {
+        return Err(CliError::new(format!(
+            "no selected GPU has a profile named {:?}",
+            invocation
+                .positionals
+                .first()
+                .map(String::as_str)
+                .unwrap_or("")
+        )));
     }
 
     Ok(Execution {
@@ -3626,7 +3665,23 @@ fn execute_target(
         Command::ProfileApply => {
             let store = profile_store(invocation)?;
             let (info, identity) = profile_live_identity(target)?;
-            let doc = store.load_profile(&identity, invocation.positionals[0].trim())?;
+            let name = invocation.positionals[0].trim();
+            let skip_missing = option_bool(invocation, "skip-missing", false)?;
+            if skip_missing && !store.exists(&identity, name) {
+                // Multi-GPU boot apply: a card without this slot is not an
+                // error. The per-GPU result stays ok so the other cards'
+                // applier results are not masked; `execute_backend` turns an
+                // all-skipped run into a hard error.
+                return Ok(json!({
+                    "skipped": true,
+                    "profile": name,
+                    "uuid": identity.uuid,
+                    "reason": format!(
+                        "no profile named {name:?} saved for this GPU"
+                    ),
+                }));
+            }
+            let doc = store.load_profile(&identity, name)?;
             let gpu_type = fetch_gpu_type(&info).map_err(|e| CliError::new(e.to_string()))?;
             let options = PlanOptions {
                 rebase: option_bool(invocation, "rebase", false)?,
@@ -3662,9 +3717,30 @@ fn execute_target(
             );
             if report.is_success() {
                 store.set_active(&identity, Some(doc.name.as_str()))?;
+            } else if option_bool(invocation, "require-success", false)? {
+                // Boot-time hosts cannot read the JSON report; a rolled-back
+                // or partially applied profile must surface as a non-zero
+                // exit code instead of a successful one.
+                return Err(CliError::new(format!(
+                    "profile-apply failed for GPU {} ({:?}): rolled_back={}, domains={}",
+                    target.id.0,
+                    identity.uuid,
+                    report.rolled_back,
+                    report
+                        .outcomes
+                        .iter()
+                        .map(|(domain, outcome)| format!(
+                            "{}={}",
+                            domain.as_str(),
+                            outcome_json(outcome)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
             Ok(json!({
                 "profile": doc.name,
+                "uuid": identity.uuid.clone(),
                 "active_marker": report.is_success(),
                 "rolled_back": report.rolled_back,
                 "warnings": plan.warnings,
@@ -11573,6 +11649,52 @@ mod tests {
             MultiGpuMode::Aggregate
         );
         assert_eq!(multi_gpu_mode(Command::GetStatus), MultiGpuMode::PerGpu);
+    }
+
+    /// Boot-host flags: `--skip-missing` / `--require-success` must be in the
+    /// spec registry (clap rejects unknown options) and default off.
+    #[test]
+    fn profile_apply_boot_flags_parse() {
+        let invocation = parse_args([
+            "profile-apply",
+            "daily",
+            "--skip-missing",
+            "--require-success",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::ProfileApply));
+        assert_eq!(invocation.positionals, vec!["daily".to_string()]);
+        assert!(option_bool(&invocation, "skip-missing", false).unwrap());
+        assert!(option_bool(&invocation, "require-success", false).unwrap());
+
+        let invocation = parse_args(["profile-apply", "daily"]).unwrap();
+        assert!(!option_bool(&invocation, "skip-missing", false).unwrap());
+        assert!(!option_bool(&invocation, "require-success", false).unwrap());
+    }
+
+    /// An all-skipped `profile-apply --skip-missing` run is a hard error; the
+    /// predicate is also careful not to mistake a failed target for a skip.
+    #[test]
+    fn skipped_results_are_detected() {
+        let with_output = |output: Value| TargetResult {
+            gpu_id: Some(0x100),
+            backend: "nvapi",
+            ok: true,
+            output: Some(output),
+            error: None,
+        };
+        assert!(result_is_skipped(&with_output(json!({"skipped": true}))));
+        assert!(!result_is_skipped(&with_output(json!({"skipped": false}))));
+        assert!(!result_is_skipped(&with_output(
+            json!({"profile": "daily"})
+        )));
+        assert!(!result_is_skipped(&TargetResult {
+            gpu_id: Some(0x100),
+            backend: "nvapi",
+            ok: false,
+            output: None,
+            error: Some("boom".to_owned()),
+        }));
     }
 
     /// Mode-0 control VALUE is signed (i32 kHz, stored two's complement):
