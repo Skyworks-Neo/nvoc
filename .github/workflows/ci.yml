@@ -83,6 +83,7 @@ jobs:
       nvoc_python: ${{ steps.filter.outputs.nvoc_python }}
       auto_optimizer: ${{ steps.filter.outputs.auto_optimizer }}
       srv: ${{ steps.filter.outputs.srv }}
+      autostart: ${{ steps.filter.outputs.autostart }}
       tui: ${{ steps.filter.outputs.tui }}
       gui: ${{ steps.filter.outputs.gui }}
       stressor_cuda_rs: ${{ steps.filter.outputs.stressor_cuda_rs }}
