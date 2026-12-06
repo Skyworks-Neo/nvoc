@@ -34,6 +34,7 @@ impl TestPlan {
                 "nvoc-core",
                 "nvoc-cli",
                 "nvoc-srv",
+                "nvoc-autostart",
                 "pynvoc",
                 "nvoc-auto-optimizer",
                 "cli-stressor-rs",
@@ -82,6 +83,13 @@ const COMPONENTS: &[Component] = &[
         name: "nvoc-srv",
         globs: &["srv/"],
         crates: &["nvoc-srv"],
+        pytest: &[],
+    },
+    Component {
+        // Uses cli-common's elevation probe.
+        name: "nvoc-autostart",
+        globs: &["autostart/", "cli-common/"],
+        crates: &["nvoc-autostart"],
         pytest: &[],
     },
     Component {

@@ -1134,6 +1134,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvoc-autostart"
+version = "0.3.1-alpha.1"
+dependencies = [
+ "clap",
+ "nvoc-cli-common",
+ "serde",
+ "serde_json",
+ "time",
+]
+
+[[package]]
 name = "nvoc-cli"
 version = "0.3.1-alpha.1"
 dependencies = [
@@ -1150,6 +1161,7 @@ name = "nvoc-cli-common"
 version = "0.3.1-alpha.1"
 dependencies = [
  "colored 3.1.1",
+ "libc",
  "serde_json",
  "windows-sys 0.61.2",
 ]
