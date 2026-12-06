@@ -884,7 +884,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     options: Box::leak(Box::new(["out", "dump", "verbose", "input"])),
                     formatter: Some(output::format_maxwell_vftable_output),
-                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F, Windows-only). Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
+                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F) on Windows, or the pci-sysfs ROM (root) on Linux. Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
                 },
             ),
             (
@@ -1903,7 +1903,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "dry-run",
                         "yes",
                     ])),
-                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), validate the GSP receiver contract (exactly one checksum-clean legacy image, PCI ID match, ≤512 KiB from the legacy image), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (refused); Ampere/Ada may exceed the 512 KiB receiver limit (refused until the relocated-representation lane lands). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (warning only — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
                 },
             ),
             (
@@ -2262,21 +2262,25 @@ fn parse_linux_patch_set(
         }
         set.thermal_temps.push((idx, vals));
     }
+    // Help/Windows lane use MHz; the patch functions store kHz — multiply here
+    // (the raw-value form was a 1000x unit bug on the Linux lane).
     for spec in invocation
         .options
         .get("factory-clock")
         .into_iter()
         .flatten()
     {
-        let (idx, khz) = spec.split_once(':').ok_or_else(|| {
-            CliError::new(format!("--factory-clock {spec:?}: expected INDEX:KHZ"))
+        let (idx, mhz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-clock {spec:?}: expected INDEX:MHZ"))
         })?;
         set.factory_clock_khz.push((
             idx.parse()
                 .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?,
-            khz.trim()
-                .parse::<i64>()
-                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?,
+            (mhz.trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?
+                * 1000.0)
+                .round() as i64,
         ));
     }
     for spec in invocation
@@ -2285,15 +2289,17 @@ fn parse_linux_patch_set(
         .into_iter()
         .flatten()
     {
-        let (idx, khz) = spec.split_once(':').ok_or_else(|| {
-            CliError::new(format!("--factory-offset {spec:?}: expected INDEX:KHZ"))
+        let (idx, mhz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-offset {spec:?}: expected INDEX:MHZ"))
         })?;
         set.factory_offset_khz.push((
             idx.parse()
                 .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?,
-            khz.trim()
-                .parse::<i64>()
-                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?,
+            (mhz.trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?
+                * 1000.0)
+                .round() as i64,
         ));
     }
     for spec in invocation.options.get("fan-max").into_iter().flatten() {
@@ -3636,7 +3642,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("mode")
             .value_name("MODE")
             .action(ArgAction::Set)
-            .help("Whisper Mode 2.0 acoustic mode: quieter, quiet, or balanced (or 0/1/2); on reset-private-vftable-offset: freq or raw (clear only that mode's offsets, default both — same plane as --freq/--volt and --slot 0/1); on set-vbios-override: file (default — whole-image `vbios` value, vix lane) or patch (mVolt direct lane — romOverride wildcard fragment for the cap byte)"),
+            .help("Whisper Mode 2.0 acoustic mode: quieter, quiet, or balanced (or 0/1/2); on reset-private-vftable-offset: freq or raw (clear only that mode's offsets, default both — same plane as --freq/--volt and --slot 0/1); on set-vbios-override: file (default — whole-image `vbios` value, vix lane) or patch (mVolt direct lane — romOverride wildcard fragment for the cap byte); on set-vbios-payload/reset-vbios-payload: hot (per-GPU unbind/bind), reload (rmmod+modprobe), or none (files only — default for set, reload for reset)"),
         "out" => Arg::new("out")
             .long("out")
             .value_name("FILE")
@@ -3856,7 +3862,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("payload")
             .value_name("FILE")
             .action(ArgAction::Set)
-            .help("set-vbios-payload: stage a prebuilt payload .bin (skips the dump+patch stage; still fully validated against the GSP receiver contract)"),
+            .help("set-vbios-payload: stage a prebuilt payload .bin (skips the dump+patch stage; still reconciled against the GSP receiver contract — warnings only)"),
         "yes" => Arg::new("yes")
             .long("yes")
             .action(ArgAction::SetTrue)
@@ -15081,6 +15087,19 @@ mod tests {
         );
         let invocation = parse_args(["set-vbios-payload", "--mode", "hot", "--dry-run"]).unwrap();
         assert!(invocation.options.contains_key("dry-run"));
+        // MHz -> kHz: the patch functions store kHz; help and the Windows lane
+        // use MHz (the raw-value form was a 1000x unit bug).
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--factory-clock",
+            "1:1650",
+            "--factory-offset",
+            "1:-45",
+        ])
+        .unwrap();
+        let set = parse_linux_patch_set(&invocation).unwrap();
+        assert_eq!(set.factory_clock_khz, vec![(1, 1_650_000)]);
+        assert_eq!(set.factory_offset_khz, vec![(1, -45_000)]);
         let invocation = parse_args([
             "reset-vbios-payload",
             "--device",
