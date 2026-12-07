@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from nvoc_tui.app import NVOCApp, _is_offline_error
+from nvoc_tui.controllers import vfcurve
 from nvoc_tui.controllers.console import ConsoleController
 from nvoc_tui.controllers.dashboard import DashboardController
 from nvoc_tui.controllers.header import HeaderController
 from nvoc_tui.controllers.overclock import OverclockController
-from nvoc_tui.controllers.vfcurve import VFCurveController
+from nvoc_tui.controllers.vfcurve import VFCurveController, plot_marker
 from nvoc_tui.models import AppConfig, CurveData, GpuCache, GpuDescriptor
 
 
@@ -3398,3 +3399,50 @@ def test_fan_curve_loaded_without_max_rpm_disables_pwm() -> None:
     assert app.widgets["#fan-curve-p0"].disabled is True
     # RPM column still carries the driver truth.
     assert app.widgets["#fan-curve-r0"].value == "800"
+
+
+def _plot_marker_env(monkeypatch, term: str, tty_name: str | None = None) -> None:
+    monkeypatch.delenv("NVOC_TUI_PLOT_MARKER", raising=False)
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setattr(vfcurve.sys, "__stdin__", SimpleNamespace(fileno=lambda: 0))
+    if tty_name is not None:
+        monkeypatch.setattr(vfcurve.os, "ttyname", lambda fd: tty_name, raising=False)
+
+
+def test_plot_marker_keeps_braille_on_pty(monkeypatch) -> None:
+    _plot_marker_env(monkeypatch, "xterm-256color", "/dev/pts/3")
+
+    assert plot_marker() == "braille"
+
+
+def test_plot_marker_falls_back_on_linux_console_term(monkeypatch) -> None:
+    _plot_marker_env(monkeypatch, "linux")
+
+    assert plot_marker() == "*"
+
+
+def test_plot_marker_falls_back_on_kernel_vt_stdin(monkeypatch) -> None:
+    _plot_marker_env(monkeypatch, "xterm-256color", "/dev/tty1")
+
+    assert plot_marker() == "*"
+
+
+def test_plot_marker_env_override_wins(monkeypatch) -> None:
+    _plot_marker_env(monkeypatch, "linux", "/dev/tty1")
+
+    monkeypatch.setenv("NVOC_TUI_PLOT_MARKER", "braille")
+    assert plot_marker() == "braille"
+
+    monkeypatch.setenv("NVOC_TUI_PLOT_MARKER", "ascii")
+    assert plot_marker() == "*"
+
+
+def test_plot_marker_survives_missing_ttyname(monkeypatch) -> None:
+    _plot_marker_env(monkeypatch, "xterm-256color")
+
+    def _no_tty(fd: int) -> str:
+        raise OSError("no tty")
+
+    monkeypatch.setattr(vfcurve.os, "ttyname", _no_tty, raising=False)
+
+    assert plot_marker() == "braille"

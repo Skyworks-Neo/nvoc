@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import re
+import sys
 import threading
 
 from rich.text import Text
@@ -41,6 +44,43 @@ def _curve_colors_for(cid: str) -> tuple[str, str]:
     (plotext's fixed 16-color terminal palette has no yellow-green:
     yellow ≈ light, green ≈ dark)."""
     return _CURVE_COLORS.get(cid) or ("yellow", "green")
+
+
+_PLOT_MARKER_ASCII = "*"
+_PLOT_MARKER_BRAILLE = "braille"
+
+
+def _stdin_is_linux_console() -> bool:
+    """True when stdin is a kernel virtual console (VT).
+
+    The VT renders with the kernel console font, which has no braille
+    glyphs. SSH and tmux sessions run on ptys and report False."""
+    try:
+        name = os.ttyname(sys.__stdin__.fileno())
+    except (AttributeError, ValueError, OSError):
+        return False
+    return re.fullmatch(r"/dev/tty\d+", name) is not None
+
+
+def plot_marker() -> str:
+    """plotext point marker suited to the current terminal.
+
+    Braille (U+2800–U+28FF) gives plotext sub-cell resolution, but the
+    Linux console font has no braille glyphs: the kernel draws the code
+    point/placeholder instead, turning the VF curve into noise (seen on a
+    server's directly attached screen). ``TERM=linux`` or a ``/dev/ttyN``
+    stdin identifies that console; SSH, tmux and graphical terminals keep
+    braille. ``NVOC_TUI_PLOT_MARKER=braille|ascii`` forces either choice
+    (e.g. tmux attached to a VT, where the pty hides the console font).
+    """
+    override = os.environ.get("NVOC_TUI_PLOT_MARKER", "").strip().lower()
+    if override in ("braille", "ascii"):
+        return _PLOT_MARKER_BRAILLE if override == "braille" else _PLOT_MARKER_ASCII
+    if os.environ.get("TERM", "").strip().lower() == "linux":
+        return _PLOT_MARKER_ASCII
+    if _stdin_is_linux_console():
+        return _PLOT_MARKER_ASCII
+    return _PLOT_MARKER_BRAILLE
 
 
 _CURVE_ORDER = ("gpc", "gpc_oc", "xbar", "msd")
@@ -490,18 +530,19 @@ class VFCurveController(PaneController):
         plt.clear_figure()
         plt.clear_data()
         plt.clear_color()
+        marker = plot_marker()
         for curve in visible:
             current_color, default_color = _curve_colors_for(curve.curve_id)
             label = self._curve_label(curve.curve_id)
             plt.plot(
                 curve.voltages,
                 curve.frequencies,
-                marker="braille",
+                marker=marker,
                 color=current_color,
                 label=label,
             )
             plt.scatter(
-                curve.voltages, curve.defaults, marker="braille", color=default_color
+                curve.voltages, curve.defaults, marker=marker, color=default_color
             )
             # Effective series: the base curve forward-shifted by its own
             # ClkDomains slot0/slot1 offsets (positive-slot1 display — the
@@ -513,7 +554,7 @@ class VFCurveController(PaneController):
                 plt.plot(
                     eff.voltages,
                     eff.freqs,
-                    marker="braille",
+                    marker=marker,
                     color="yellow",
                     label=f"{label} EFF",
                 )
@@ -533,7 +574,7 @@ class VFCurveController(PaneController):
             plt.plot(
                 ext["volts"],
                 ext["freqs"],
-                marker="braille",
+                marker=marker,
                 color=_EXT_PLOTEXT_COLORS.get(ext["label"], "yellow"),
                 label=f"{ext['label']}·ext",
             )
@@ -548,21 +589,21 @@ class VFCurveController(PaneController):
                 plt.plot(
                     [p["v_min_mv"], p["v_max_mv"]],
                     [p["freq_mhz"], p["freq_mhz"]],
-                    marker="braille",
+                    marker=marker,
                     color="cyan",
                     label="BIOS Range" if i == 0 else None,
                 )
             plt.plot(
                 [p["v_max_mv"] for p in ladder_pts],
                 [p["freq_mhz"] for p in ladder_pts],
-                marker="braille",
+                marker=marker,
                 color="cyan+",
                 label="BIOS Max",
             )
             plt.plot(
                 [p["v_min_mv"] for p in ladder_pts],
                 [p["freq_mhz"] for p in ladder_pts],
-                marker="braille",
+                marker=marker,
                 color="white",
                 label="BIOS Min",
             )
@@ -599,7 +640,7 @@ class VFCurveController(PaneController):
             plt.scatter(
                 [live_point[0]],
                 [live_point[1]],
-                marker="braille",
+                marker=marker,
                 color=live_color,
                 label="Live Point",
             )
@@ -1184,6 +1225,7 @@ class VFCurveController(PaneController):
         plt.clear_figure()
         plt.clear_data()
         plt.clear_color()
+        marker = plot_marker()
         plt.title("vBIOS VF ladder (read-only)")
         plt.xlabel("mV")
         plt.ylabel("MHz")
@@ -1191,21 +1233,21 @@ class VFCurveController(PaneController):
             plt.plot(
                 [p["v_min_mv"], p["v_max_mv"]],
                 [p["freq_mhz"], p["freq_mhz"]],
-                marker="braille",
+                marker=marker,
                 color="cyan",
                 label="BIOS Range" if i == 0 else None,
             )
         plt.plot(
             [p["v_max_mv"] for p in ladder_pts],
             [p["freq_mhz"] for p in ladder_pts],
-            marker="braille",
+            marker=marker,
             color="cyan+",
             label="BIOS Max",
         )
         plt.plot(
             [p["v_min_mv"] for p in ladder_pts],
             [p["freq_mhz"] for p in ladder_pts],
-            marker="braille",
+            marker=marker,
             color="white",
             label="BIOS Min",
         )
@@ -1222,7 +1264,7 @@ class VFCurveController(PaneController):
             plt.scatter(
                 [float(live_voltage)],
                 [float(live_clock)],
-                marker="braille",
+                marker=marker,
                 color="green+",
                 label="Live Point",
             )
