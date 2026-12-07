@@ -37,8 +37,9 @@ class _FakeTermios:
         return [0, 0, 0, 0, self.speed, self.speed, b"\x00" * 32]
 
     def tcsetattr(self, fd: int, when: int, attrs: list) -> None:
-        # CPython 3.14 feeds tcgetattr()'s BOTHER value back through
-        # cfsetispeed()/cfsetospeed(), which glibc rejects with EINVAL.
+        # A legacy-ABI Python (conda) feeds tcgetattr()'s BOTHER value
+        # (4096) back through cfsetispeed()/cfsetospeed(), which glibc
+        # rejects with EINVAL before any TCSETS ioctl.
         if attrs[4] == BOTHER or attrs[5] == BOTHER:
             raise self.error(22, "Invalid argument")
         self.writes.append((attrs[4], attrs[5]))
@@ -110,3 +111,13 @@ def test_prepare_terminal_skips_non_tty_stdin(monkeypatch) -> None:
 
     assert __main__._prepare_terminal() is None
     assert fake.writes == []
+
+
+def test_prepare_terminal_leaves_roundtrippable_custom_speed_alone(monkeypatch) -> None:
+    # A distro Python with the new speed ABI reads the numeric 14400 back
+    # and writes it unchanged; the preflight must not rewrite it.
+    fake = _FakeTermios(speed=14400)
+    _patch_terminal(monkeypatch, fake)
+
+    assert __main__._prepare_terminal() is None
+    assert fake.writes == [(14400, 14400)]  # only the NOP probe

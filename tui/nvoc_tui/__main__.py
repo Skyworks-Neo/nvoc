@@ -96,13 +96,16 @@ def _prepare_terminal() -> str | None:
 
     A pty whose speed was set to a nonstandard rate (``BOTHER`` — e.g. a
     server's serial/SOL console baud such as 14400 leaking into the login
-    session) breaks that round-trip: Python 3.14's ``termios.tcsetattr``
-    feeds the ``BOTHER`` value back through ``cfsetispeed()`` /
-    ``cfsetospeed()`` and gets EINVAL before issuing any ``TCSETS`` ioctl.
-    A pty's line speed has no effect on I/O, so normalize it to a standard
-    rate. A real serial console keeps its speed — changing it would break
-    the console — so report the failure and let main() exit with a message
-    instead of hanging.
+    session) is reported differently depending on the glibc speed ABI the
+    Python build uses. A build linked against the legacy interface (conda's
+    Python) reads the ``BOTHER`` constant (4096) back and
+    ``cfsetispeed()`` / ``cfsetospeed()`` reject it with EINVAL before any
+    ``TCSETS`` ioctl; a distro Python using the new interface reads 14400
+    and round-trips fine. Only the legacy build hung here. A pty's line
+    speed has no effect on I/O, so normalize it to a standard rate. A real
+    serial console keeps its speed — changing it would break the console —
+    so report the failure and let main() exit with a message instead of
+    hanging.
     """
     if not sys.platform.startswith("linux"):
         return None
