@@ -84,6 +84,76 @@ def _run_ghelper_guard() -> None:
         _support_log_line(line)
 
 
+def _prepare_terminal() -> str | None:
+    """Normalize a pty speed that would make Textual's driver bail out.
+
+    Textual's LinuxDriver validates the tty with a NOP
+    ``tcsetattr(fd, TCSANOW, tcgetattr(fd))`` and silently returns from
+    ``start_application_mode()`` — before creating its writer thread — when
+    that raises ``termios.error``. The app then paints nothing and looks
+    hung until Ctrl-C, where the "Driver must be in application mode"
+    assertion cascade appears.
+
+    A pty whose speed was set to a nonstandard rate (``BOTHER`` — e.g. a
+    server's serial/SOL console baud such as 14400 leaking into the login
+    session) breaks that round-trip: Python 3.14's ``termios.tcsetattr``
+    feeds the ``BOTHER`` value back through ``cfsetispeed()`` /
+    ``cfsetospeed()`` and gets EINVAL before issuing any ``TCSETS`` ioctl.
+    A pty's line speed has no effect on I/O, so normalize it to a standard
+    rate. A real serial console keeps its speed — changing it would break
+    the console — so report the failure and let main() exit with a message
+    instead of hanging.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import termios
+    except ImportError:
+        return None
+    try:
+        fd = sys.__stdin__.fileno()
+    except (AttributeError, ValueError, OSError):
+        return None
+    if not os.isatty(fd):
+        return None
+
+    try:
+        attrs = list(termios.tcgetattr(fd))
+    except termios.error as exc:
+        return (
+            f"cannot read terminal attributes ({exc}); "
+            "run nvoc-tui under tmux or a fresh SSH session"
+        )
+    try:
+        # Exactly the probe LinuxDriver.start_application_mode() runs.
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        return None
+    except termios.error:
+        pass
+
+    try:
+        tty_name = os.ttyname(fd)
+    except OSError:
+        tty_name = ""
+    if not tty_name.startswith("/dev/pts/"):
+        return (
+            "terminal rejects its termios and it is not a pty; "
+            "run nvoc-tui over SSH/tmux or use a standard baud rate"
+        )
+
+    attrs[4] = attrs[5] = termios.B38400
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        # Textual will run this same probe; fail now instead of hanging.
+        termios.tcsetattr(fd, termios.TCSANOW, termios.tcgetattr(fd))
+    except termios.error as exc:
+        return (
+            f"cannot normalize pty speed ({exc}); "
+            "run nvoc-tui under tmux or a fresh SSH session"
+        )
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nvoc-tui",
@@ -119,6 +189,12 @@ def main() -> int:
     args = _build_parser().parse_args()
     apply_native_paths(args.nvapi_path, args.nvml_path, override=True)
     _run_ghelper_guard()
+    terminal_problem = _prepare_terminal()
+    if terminal_problem:
+        print(f"nvoc-tui: {terminal_problem}", file=sys.stderr)
+        _support_log_line(terminal_problem)
+        return 2
+    _boot_marker("terminal preflight ok")
     app = NVOCApp()
     _boot_marker("NVOCApp constructed")
     app.run()
