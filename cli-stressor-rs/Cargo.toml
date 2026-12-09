@@ -42,6 +42,13 @@ thiserror = "2.0.18"
 # Workspace sha2 (0.11) keeps crypto-common/digest/block-buffer single-version in
 # Cargo.lock — pinning 0.10 here re-splits the chain and fails the duplicate-crate CI check.
 sha2 = { workspace = true }
+# Pure-Rust wheel extraction for lib provision: stock Windows ships no
+# unzip/python (GNU tar cannot read zip), so a machine without a dev
+# environment still extracts the cublas/nvrtc wheels. Stored+deflate only —
+# no optional codec features, keeping the dep tree flat. Version 9 is
+# required by the RustSec advisory set fixed across 3.x-9.x
+# (RUSTSEC-2026-0367/0368/0369/0429/0545/0548 all resolve at >=9.0.5).
+zip = { version = "9", default-features = false, features = ["deflate"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"

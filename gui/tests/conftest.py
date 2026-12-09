@@ -71,7 +71,46 @@ def _ensure_tk_usable() -> None:
             pass
 
 
+def _harden_tk_init() -> None:
+    """Retry tkinter.Tk creation through the uv-python Tcl transient.
+
+    Fixing discovery (above) is not enough: on python-build-standalone the
+    SECOND and later Tk interpreters in one process can still fail re-sourcing
+    init.tcl with ``couldn't read file ...: No error`` — a transient Windows
+    read failure (errno 0) observed on roughly every other full-suite run, and
+    only there: solo module runs create 1-2 interpreters and never trip it,
+    while pytest's collection pass instantiates every module's Tk probe in one
+    process. Same root count, different outcome = transient, so a short
+    backoff-and-retry makes creation deterministic. Errors that do not mention
+    the Tcl data files (no display, headless CI) re-raise immediately so the
+    module-level clean skips keep working."""
+    import time
+    import tkinter
+
+    if getattr(tkinter.Tk.__init__, "_nvoc_retrying", False):
+        return
+    orig = tkinter.Tk.__init__
+
+    def retrying_init(self, *args, **kwargs):
+        last: Exception | None = None
+        for attempt in range(4):
+            try:
+                orig(self, *args, **kwargs)
+                return
+            except tkinter.TclError as err:
+                if "init.tcl" not in str(err) and "tk.tcl" not in str(err):
+                    raise
+                last = err
+                time.sleep(0.15 * (attempt + 1))
+        assert last is not None
+        raise last
+
+    retrying_init._nvoc_retrying = True  # type: ignore[attr-defined]
+    tkinter.Tk.__init__ = retrying_init  # type: ignore[method-assign]
+
+
 _ensure_tk_usable()
+_harden_tk_init()
 
 
 @pytest.fixture(autouse=True)
