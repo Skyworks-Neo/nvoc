@@ -102,7 +102,9 @@ TIMEOUT_MOD="${TIMEOUT_MOD:-30}"
 TIMEOUT_PROBE="${TIMEOUT_PROBE:-10}"
 # Last-resort raw FLR: how long to wait for the stuck clients to drain after a
 # config-space FLR (nvidia's RM waits have long timeouts; 90s covers them).
+# Overridable via the environment or the --raw-drain flag; 0 skips the wait.
 TIMEOUT_RAW_DRAIN="${TIMEOUT_RAW_DRAIN:-90}"
+RAW_DRAIN_SET=0     # --raw-drain seen on the command line (forwarded to children)
 
 KILL_HOLDERS=0
 FORCE=0
@@ -179,6 +181,7 @@ usage() {
   echo "  --no-raw-flr    disable the last-resort config-space FLR at the give-up point (D-lock + every driver path exhausted)" 1>&2
   echo "  --no-raw-sbr    disable the deeper raw SBR after a failed raw FLR (strict mode: sole device on the bus + kernel lists 'bus'; same-card siblings need --raw-sbr-siblings)" 1>&2
   echo "  --raw-sbr-siblings  allow raw SBR when the bus carries this card's other functions (audio/USB); their drivers are unbound best-effort, a stuck unbind is skipped (surprise reset accepted)" 1>&2
+  echo "  --raw-drain SEC cap the post-raw-reset client drain wait (default 90; 0 = skip the wait, retry the per-device tiers immediately and fail fast if holders persist)" 1>&2
   echo "  --ledger PATH   append one JSON line per card (diagnosis/tier/result) for OC-scan fault datasets" 1>&2
 }
 
@@ -208,6 +211,16 @@ while [[ $# -gt 0 ]]; do
         exit 127
       fi
       LEDGER_PATH="$2"
+      shift
+      ;;
+    --raw-drain)
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "--raw-drain requires a non-negative integer (seconds; 0 skips the wait)" 1>&2
+        usage
+        exit 127
+      fi
+      TIMEOUT_RAW_DRAIN="$2"
+      RAW_DRAIN_SET=1
       shift
       ;;
     -h|--help) usage; exit 0 ;;
@@ -1530,7 +1543,11 @@ raw_flr_deliver() { # 0 = FLR bit cleared within the timeout
 raw_rescue_drain_reload() {
   local pids="$1" label="$2" pid alive=0 waiting=0
   [[ -n "$pids" ]] && echo "  clients pinning the node before the reset: $pids"
-  echo "  waiting up to ${TIMEOUT_RAW_DRAIN}s for the stuck clients to drain (fd / usage count)"
+  if (( TIMEOUT_RAW_DRAIN == 0 )); then
+    echo "  client drain wait disabled (--raw-drain 0) — retrying the per-device tiers immediately"
+  else
+    echo "  waiting up to ${TIMEOUT_RAW_DRAIN}s for the stuck clients to drain (fd / usage count; --raw-drain SEC to adjust)"
+  fi
   while (( waiting < TIMEOUT_RAW_DRAIN )); do
     alive=0
     for pid in $pids; do
@@ -1551,6 +1568,7 @@ raw_rescue_drain_reload() {
   if (( alive )); then
     RAW_RESULT="stuck"
     echo "  clients did not drain within ${TIMEOUT_RAW_DRAIN}s — the raw ${label} did not unblock the ioctl"
+    echo "  (--raw-drain SECONDS shortens this wait; 0 skips it — the retry tiers then fail fast instead)"
     return 1
   fi
   RAW_TIER=""
@@ -2228,6 +2246,14 @@ if (( ! SINGLE )); then
   child_args+=(--no-purge)
   [[ -n "$PROBE_CMD" ]] && child_args+=(--probe-cmd "$PROBE_CMD")
   [[ -n "$LEDGER_PATH" ]] && child_args+=(--ledger "$LEDGER_PATH")
+  # The raw-rescue policy flags are per-run operator choices: without this
+  # forwarding, `--raw-sbr-siblings` etc. were silently dropped in multi-card
+  # mode (live 2026-12-09: the child still refused with "pass
+  # --raw-sbr-siblings to allow" although the parent had been given it).
+  (( ! RAW_FLR )) && child_args+=(--no-raw-flr)
+  (( ! RAW_SBR )) && child_args+=(--no-raw-sbr)
+  (( RAW_SBR_SIBLINGS )) && child_args+=(--raw-sbr-siblings)
+  (( RAW_DRAIN_SET )) && child_args+=(--raw-drain "$TIMEOUT_RAW_DRAIN")
   # Children mark this file when they actually ran recovery work (the
   # already-healthy short-circuit does not): explicitly-passed healthy cards
   # must not trigger a gratuitous global module reload.

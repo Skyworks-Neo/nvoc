@@ -308,7 +308,56 @@ raw_rescue_drain_reload "" FLR >"$TMP/out" 2>&1
 check_eq "all retries failing returns 1" 1 "$?"
 
 # ---------------------------------------------------------------------------
-# 6. Sibling residue: SBR succeeds for the GPU core, rebind failure is visible.
+# 6. --raw-drain: parse and wait-skip (before section 7 stubs the drain helper).
+# ---------------------------------------------------------------------------
+# Flag parsing happens in the sourced argument loop; drive it via positionals
+# in a subshell so the main shell's lib instance is unaffected.
+parse_out="$(bash -c '
+  set -- --raw-drain 7 --ledger /dev/null
+  SINGLE=1; TIMEOUT_SYSFS=1
+  . "'"$TMP"'/lib.sh"
+  echo "$TIMEOUT_RAW_DRAIN $RAW_DRAIN_SET"
+' 2>/dev/null)"
+check_eq "--raw-drain sets the drain timeout" "7 1" "$parse_out"
+parse_bad="$(bash -c '
+  set -- --raw-drain nope
+  SINGLE=1; TIMEOUT_SYSFS=1
+  . "'"$TMP"'/lib.sh"
+  echo "rc=$?"
+' 2>&1)"
+if grep -Fq -- "requires a non-negative integer" <<<"$parse_bad"; then
+  echo "PASS: --raw-drain rejects non-numeric values"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: --raw-drain accepts non-numeric values (got: $parse_bad)"
+  FAIL=$((FAIL + 1))
+fi
+
+# With the wait disabled, a live holder must not cause any sleeping: the
+# rescue proceeds straight to the per-device retry tiers (fail fast).
+make_topology
+reset_globals
+sleep 30 & HOLDER_PID=$!
+tier3_flr_rebind() { return 0; }
+tier4_remove_rescan() { return 1; }
+tier5_module_reload() { return 1; }
+TIMEOUT_RAW_DRAIN=0
+start=$SECONDS
+raw_rescue_drain_reload "$HOLDER_PID" FLR >"$TMP/out" 2>&1
+rc=$?
+elapsed=$((SECONDS - start))
+kill "$HOLDER_PID" 2>/dev/null || true
+wait "$HOLDER_PID" 2>/dev/null || true
+HOLDER_PID=""
+TIMEOUT_RAW_DRAIN=5
+check_eq "--raw-drain 0 retries the tiers immediately" 0 "$rc"
+check_eq "  tier3 second pass ran" tier3-rawflr "$RAW_TIER"
+(( elapsed < 3 )) && { echo "PASS: skip-wait returns fast (${elapsed}s)"; PASS=$((PASS + 1)); } \
+  || { echo "FAIL: skip-wait took ${elapsed}s"; FAIL=$((FAIL + 1)); }
+check_contains "  disabled-wait message" "client drain wait disabled" "$TMP/out"
+
+# ---------------------------------------------------------------------------
+# 7. Sibling residue: SBR succeeds for the GPU core, rebind failure is visible.
 # ---------------------------------------------------------------------------
 make_topology
 reset_globals
@@ -327,6 +376,28 @@ check_eq "  sibling rebind failure is recorded" 1 "$SBR_SIBLING_REBIND_FAILED"
 raw_rescue_drain_reload() { return 0; }
 raw_sbr_rescue >"$TMP/out" 2>&1
 check_contains "  sibling residue warning" "SIBLING RESIDUE" "$TMP/out"
+
+# ---------------------------------------------------------------------------
+# 8. Multi-card forwarding tripwires: the parent builds child_args from these
+# operator flags; dropping them silently re-enabled the default policy in
+# children (live 2026-12-09: --raw-sbr-siblings given to the parent, the child
+# still refused with "pass --raw-sbr-siblings to allow").
+# ---------------------------------------------------------------------------
+for line in \
+  '(( ! RAW_FLR )) && child_args+=(--no-raw-flr)' \
+  '(( ! RAW_SBR )) && child_args+=(--no-raw-sbr)' \
+  '(( RAW_SBR_SIBLINGS )) && child_args+=(--raw-sbr-siblings)' \
+  '(( RAW_DRAIN_SET )) && child_args+=(--raw-drain "$TIMEOUT_RAW_DRAIN")'; do
+  flag="${line##*child_args+=}"
+  flag="${flag//[()]/}"
+  if grep -Fq -- "$line" "$SRC"; then
+    echo "PASS: parent forwards $flag"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: parent forwarding missing: $flag"
+    FAIL=$((FAIL + 1))
+  fi
+done
 
 echo
 echo "linux_oc_recover mock tests: $PASS passed, $FAIL failed"
