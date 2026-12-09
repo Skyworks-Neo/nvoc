@@ -2,7 +2,7 @@
 # NVOC GPU recovery for Linux — merge of the original unbind+FLR path and the
 # nvidia-smi -r / module-reload escalation ladder, hang-proofed.
 #
-# Expect: this_script [--kill-holders] [--force] BDF... | --all-wedged
+# Expect: this_script [--no-kill-holders] [--force] BDF... | --all-wedged
 #         BDF = 0000:ce:00.0 (or the NVML 8-digit form); almost every GPU is
 #         00000000:<bus>:00.0, so the bus id alone ("CE") or "ce:00.0" works.
 #
@@ -15,11 +15,14 @@
 #     against a deadline, so the script itself can never wedge;
 #   - reports /dev/nvidia* holders up front (fuser, fallback lsof) plus any
 #     docker containers holding the device (their containerd-shim shows in
-#     fuser but not what it serves); with --kill-holders it SIGKILLs the
-#     holders and stops those containers first (kills ALL GPU clients
-#     machine-wide; stopped containers are restarted on exit);
-#   - stops nvidia-persistenced — the by-design permanent fd holder — before
-#     tearing anything down, and restarts it at the end.
+#     fuser but not what it serves); by default it SIGKILLs the holders and
+#     stops those containers first (kills ALL GPU clients machine-wide;
+#     stopped containers are restarted on exit) — a holder is only reapable
+#     BEFORE the first reset, after which it D-states under the reset and
+#     SIGKILL stops working (--no-kill-holders opts out);
+#   - stops nvidia-persistenced AND nv-hostengine (the vGPU host engine holds
+#     every node and systemd-respawns faster than PIDs can be killed) before
+#     tearing anything down, and restarts them at the end.
 #
 # "Healthy" means more than nvidia-smi answering: a wedged board can still
 # respond to NVML while fields read ERR! (nvidia-smi -q carries more of the
@@ -106,7 +109,12 @@ TIMEOUT_PROBE="${TIMEOUT_PROBE:-10}"
 TIMEOUT_RAW_DRAIN="${TIMEOUT_RAW_DRAIN:-90}"
 RAW_DRAIN_SET=0     # --raw-drain seen on the command line (forwarded to children)
 
-KILL_HOLDERS=0
+# Killing holders is the DEFAULT: a holder is only reapable before the first
+# reset lands. Once a reset breaks the GSP under a live client's ioctl, that
+# client wedges in D-state and SIGKILL can no longer reap it (live 2026-12-09:
+# the pre-reset holders were killable; the next run's -KILL proved circular
+# deadlock). --no-kill-holders opts out.
+KILL_HOLDERS=1
 FORCE=0
 SINGLE=0
 ALL_WEDGED=0
@@ -135,6 +143,7 @@ gpu_pci_short=""
 DRV_DIR=/sys/bus/pci/drivers/nvidia
 PERSISTED_STOPPED=0
 DM_STOPPED=0
+HOSTENGINE_STOPPED=0
 DOCKER_GPU_CONTAINERS=()
 DOCKER_STOPPED=()
 UNLOADED_CLIENTS=()
@@ -166,6 +175,7 @@ MODULES_AT_START=()
 # snapshot ONCE after the global purge. DOCKER_AT_START entries are "id name".
 SVC_PERSISTENCED_AT_START=0
 SVC_DM_AT_START=0
+SVC_HOSTENGINE_AT_START=0
 DOCKER_AT_START=()
 
 usage() {
@@ -173,7 +183,8 @@ usage() {
   echo "  BDF like 0000:ce:00.0 — or just the PCI bus id (CE, D6), since almost every GPU" 1>&2
   echo "  is 00000000:<bus>:00.0. --all-wedged auto-detects. Every run does one GPU-side" 1>&2
   echo "  reset per card, then ONE driver-state purge for the whole incident." 1>&2
-  echo "  --kill-holders  SIGKILL holders of each target GPU's device node and stop docker GPU containers (restarted on exit)" 1>&2
+  echo "  --kill-holders  (default ON) SIGKILL holders of each target GPU's device node and stop docker GPU containers (restarted on exit)" 1>&2
+  echo "  --no-kill-holders   do NOT kill holders: they will likely wedge in D-state under the first reset and become unkillable — only for scripted dry runs" 1>&2
   echo "  --all-wedged    auto-detect wedged cards (full health gate per card: table + fast fields + -q; plus PCI-bound-but-NVML-invisible)" 1>&2
   echo "  --force         skip the health probe, run the ladder regardless" 1>&2
   echo "  --probe-cmd CMD extra health gate: run CMD deadline-guarded after NVML checks — plug your own RM/NVAPI query" 1>&2
@@ -188,6 +199,7 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -k|--kill-holders) KILL_HOLDERS=1 ;;
+    --no-kill-holders) KILL_HOLDERS=0 ;;
     -f|--force) FORCE=1 ;;
     --no-purge) PURGE=0 ;;
     --no-raw-flr) RAW_FLR=0 ;;
@@ -566,7 +578,8 @@ holders_gate() { # $1 = op description; exit 0 = proceed, 1 = holders pin the pa
     return 1
   fi
   echo "  $1 skipped: fd holders pin this GPU's usage count (pids: $(echo "$pids" | tr '\n' ' '))"
-  echo "  every device-lock write would wedge in D-state — rerun with --kill-holders"
+  echo "  --no-kill-holders is set — a reset under these holders is likely to wedge them in"
+  echo "  D-state permanently; rerun without --no-kill-holders to kill them first"
   HOLDGATE=1
   return 1
 }
@@ -594,6 +607,28 @@ quiesce_persistenced() {
   fi
 }
 
+# nv-hostengine (vGPU host engine) holds every /dev/nvidia* node open and is
+# systemd-managed with respawn: killing its PIDs just frees the slot for the
+# next instance, which immediately re-opens the nodes and wedges in D-state
+# again on the still-broken GPU (live 2026-12-09: kill churn 3221 -> 500155 ->
+# ... -> 500658, every new instance deadlocked; the killable pre-reset window
+# was wasted). Stop the SERVICE instead, like persistenced; restored at
+# finish. A wedged main PID can make `systemctl stop` block forever, so it
+# runs under a deadline; a timeout still usually lands the stop late, which
+# is enough to end the respawn churn.
+quiesce_nv_hostengine() {
+  systemctl is-active --quiet nv-hostengine 2>/dev/null || return 0
+  echo "Stopping nv-hostengine (vGPU host engine; killing it would just respawn — restarted at the end)"
+  if run_deadline "$TIMEOUT_SYSFS" "systemctl stop nv-hostengine" -- \
+      systemctl stop nv-hostengine 2>/dev/null; then
+    HOSTENGINE_STOPPED=1
+  else
+    echo "  nv-hostengine stop timed out (main PID likely D-state) — the late stop may still end the respawn churn"
+    systemctl is-active --quiet nv-hostengine 2>/dev/null || HOSTENGINE_STOPPED=1
+  fi
+  return 0
+}
+
 # The display manager holds /dev/nvidia* fds through its session (a stopped
 # gdm still leaves the seat session's clients alive — live 2026-10-12: -r
 # kept answering "In use by another client" AFTER gdm died until the client
@@ -615,6 +650,7 @@ quiesce_display_manager() {
 clear_service_bookkeeping() {
   PERSISTED_STOPPED=0
   DM_STOPPED=0
+  HOSTENGINE_STOPPED=0
   DOCKER_STOPPED=()
   return 0
 }
@@ -659,6 +695,12 @@ restore_services() {
     systemctl start display-manager 2>/dev/null || true
   fi
   DM_STOPPED=0
+  if (( SVC_HOSTENGINE_AT_START || HOSTENGINE_STOPPED )) \
+      && ! systemctl is-active --quiet nv-hostengine 2>/dev/null; then
+    echo "Restarting nv-hostengine"
+    systemctl start nv-hostengine 2>/dev/null || true
+  fi
+  HOSTENGINE_STOPPED=0
   return 0
 }
 
@@ -762,7 +804,7 @@ quiesce_docker_containers() {
       fi
     done
   else
-    echo "Docker GPU containers are holding the device — rerun with --kill-holders to stop them"
+    echo "Docker GPU containers are holding the device — rerun without --no-kill-holders to stop them"
   fi
 }
 
@@ -910,7 +952,7 @@ unload_client_modules() {
       echo "  unloaded $m"
       UNLOADED_CLIENTS+=("$m")
     else
-      echo "  unload $m failed (client fds still open — rerun with --kill-holders)"
+      echo "  unload $m failed (client fds still open — rerun without --no-kill-holders)"
     fi
   done
 }
@@ -925,6 +967,7 @@ tier2_gsp_bus_reset() {
   # wedged the writer inside nvidia's channel teardown and starved the reset
   # behind the same device lock — three abandoned writers for nothing.
   quiesce_display_manager
+  quiesce_nv_hostengine
   quiesce_docker_containers
   unload_client_modules
   # Prefer the SECONDARY BUS reset: the live proof reset a board whose FLR
@@ -1107,8 +1150,9 @@ finish_wedged() { # $1 = tier label for the ledger
       echo "  every reset, and the reset is what would let the ioctls finish."
       echo "  NO HOST-SIDE SOFTWARE SEQUENCE CAN BREAK THIS CYCLE."
     else
-      echo "  Kill the fd holders (--kill-holders) and rerun — once the holders exit, even Tier 1"
-      echo "  (-r) alone may finish the recovery; if writers persist with no holders, reboot."
+      echo "  Kill the fd holders (killing is the default; --no-kill-holders disables it) and"
+      echo "  rerun — once the holders exit, even Tier 1 (-r) alone may finish the recovery;"
+      echo "  if writers persist with no holders, reboot."
     fi
   elif diag_has "GPU_RC_WATCHDOG_LOCK" && diag_has "PCI_DEVICE_USAGE_PINNED"; then
     echo "  $gpu_pci is wedged below the driver (RC watchdog hard lock + non-zero usage count"
@@ -2108,8 +2152,8 @@ finish_fail() {
     echo "  HOST REBOOT / IPMI POWER CYCLE REQUIRED."
     ledger_append "circular-deadlock" "ladder-exhausted"
   elif [[ -n "$(gpu_node_holders)" ]]; then
-    echo "RECOVERY: BLOCKED BY FD HOLDERS — rerun with --kill-holders; once the holders exit,"
-    echo "  even Tier 1 (-r) alone may finish the recovery."
+    echo "RECOVERY: BLOCKED BY FD HOLDERS — rerun without --no-kill-holders (killing is the"
+    echo "  default); once the holders exit, even Tier 1 (-r) alone may finish the recovery."
     ledger_append "blocked-by-holders" "ladder-exhausted"
   else
     echo "RECOVERY: FAILED — remaining option is a host reboot."
@@ -2228,13 +2272,14 @@ if (( ! SINGLE )); then
   # brings exactly this snapshot back, once, after the global purge.
   systemctl is-active --quiet nvidia-persistenced 2>/dev/null && SVC_PERSISTENCED_AT_START=1
   systemctl is-active --quiet display-manager 2>/dev/null && SVC_DM_AT_START=1
+  systemctl is-active --quiet nv-hostengine 2>/dev/null && SVC_HOSTENGINE_AT_START=1
   find_docker_gpu_containers
   if (( ${#DOCKER_GPU_CONTAINERS[@]} )); then
     DOCKER_AT_START=("${DOCKER_GPU_CONTAINERS[@]}")
   fi
   echo "=== NVOC GPU recovery — multi-card mode: ${#targets[@]} target(s): ${targets[*]} ==="
   child_args=(--single)
-  (( KILL_HOLDERS )) && child_args+=(--kill-holders)
+  (( ! KILL_HOLDERS )) && child_args+=(--no-kill-holders)
   (( FORCE )) && child_args+=(--force)
   # Children NEVER purge. The module-stack rebuild is GLOBAL — one reload
   # rebinds every card — so a per-child purge multiplies stack rebuilds and,
@@ -2290,6 +2335,7 @@ if (( ! SINGLE )); then
       # skip the ONE global rebuild. restore_services (after the module
       # restore, at the very end) brings back the run-start snapshot.
       quiesce_display_manager
+      quiesce_nv_hostengine
       find_docker_gpu_containers
       quiesce_docker_containers
       quiesce_persistenced
@@ -2417,6 +2463,15 @@ fi
 
 report_holders
 find_docker_gpu_containers
+quiesce_nv_hostengine
+if [[ -n "$(gpu_node_holders)" ]] && ! holder_dstate; then
+  # The killable window is BEFORE the first reset: a reset that lands under a
+  # live client's ioctl wedges that client in D-state, and SIGKILL stops
+  # working (live 2026-12-09: the killable pre-reset holders of run 1 were
+  # unkillable-D by run 2).
+  echo "holders are killable NOW — killing them before the first reset; afterwards they"
+  echo "  D-state under the reset and SIGKILL can no longer reap them (circular deadlock)"
+fi
 if (( KILL_HOLDERS )) && ls /dev/nvidia* >/dev/null 2>&1; then
   minor="$(gpu_minor_for_bdf)"
   if [[ -n "$minor" && -e "/dev/nvidia$minor" ]]; then
@@ -2429,8 +2484,13 @@ if (( KILL_HOLDERS )) && ls /dev/nvidia* >/dev/null 2>&1; then
   sleep 3
   if [[ -n "$(gpu_node_holders)" ]]; then
     echo "  !! holders survived -KILL (D-state clients cannot be reaped — circular deadlock; see verdict)"
+    echo "     if a service keeps respawning them (e.g. nv-hostengine), stop the SERVICE, not the PIDs"
     HOLD_KILL_FAILED=1
   fi
+fi
+if (( ! KILL_HOLDERS )) && [[ -n "$(gpu_node_holders)" ]]; then
+  echo "holders left alive (--no-kill-holders): a reset under these holders is likely to wedge"
+  echo "  them in D-state permanently — killing them now is the only software way out"
 fi
 quiesce_persistenced
 if [[ -d "$DRV_DIR" ]]; then
