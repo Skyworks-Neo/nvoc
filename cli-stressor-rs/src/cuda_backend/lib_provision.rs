@@ -704,8 +704,12 @@ fn collect_binaries_from_wheel(
             if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
                 return None;
             }
-            let name = entry.name();
-            let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+            let name = entry.name().ok()?;
+            let base = name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
             is_wanted_binary(&base, windows).then_some(i)
         })
         .collect();
@@ -727,12 +731,12 @@ fn collect_binaries_from_wheel(
             let mut zentry = ar
                 .by_index(i)
                 .map_err(|err| BackendError::Other(format!("zip entry {i}: {err}")))?;
+            // zip 9's name() is fallible (entry-name decode); a decode error
+            // surfaces at File::create with the empty name.
             let name = zentry
                 .name()
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_string();
+                .map(|n| n.rsplit('/').next().unwrap_or_default().to_string())
+                .unwrap_or_default();
             let target = out_dir.join(&name);
             let mut out = std::fs::File::create(&target).map_err(|err| {
                 BackendError::Other(format!("create {}: {err}", target.display()))
