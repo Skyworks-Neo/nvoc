@@ -118,7 +118,7 @@ chmod +x "$BIN"/*
 # ---------------------------------------------------------------------------
 # Source the recovery functions with sysfs redirected to the fake tree.
 # ---------------------------------------------------------------------------
-awk '/^if \(\( ! SINGLE \)\); then$/{exit} {print}' "$SRC" \
+awk '/^if \(\( ! SINGLE \)\); then/{exit} {print}' "$SRC" \
   | grep -v '^\[\[ "\$(id -u)" == "0" \]\]' >"$TMP/lib.raw"
 sed -e "s#/sys/bus/pci/devices#$SYS/bus/pci/devices#g" \
     -e "s#/sys/bus/pci/drivers#$SYS/bus/pci/drivers#g" \
@@ -310,15 +310,23 @@ check_eq "all retries failing returns 1" 1 "$?"
 # ---------------------------------------------------------------------------
 # 6. --raw-drain: parse and wait-skip (before section 7 stubs the drain helper).
 # ---------------------------------------------------------------------------
-# Flag parsing happens in the sourced argument loop; drive it through a probe
-# script in a subshell so the main shell's lib instance is unaffected. stderr
-# is CAPTURED, not discarded, and the whole probe is bounded by timeout(1):
-# a sourcing hang or env quirk must surface as a diagnosable rc/output, not a
-# silent 30s stall (the CI failure mode this replaced).
+# Flag parsing happens in the sourced argument loop. The probe sources a
+# TRUNCATED lib: everything up to the root-check line (env defaults, globals,
+# usage, argument loop) and NOTHING after it. Cutting at the parent-block gate
+# instead pulled the single-card target validation into the probe, which hung
+# the runner (rc=124, zero output) because that code expects a positional BDF.
+# The cut pattern avoids line-end anchors: the repo checks the file out with
+# CRLF on Windows and LF on Linux, and a `$`-anchored match silently fails on
+# one of the two.
+awk '/"Run with sudo"/{exit} {print}' "$SRC" >"$TMP/parse_lib.raw"
+sed -e "s#/sys/bus/pci/devices#$SYS/bus/pci/devices#g" \
+    -e "s#/sys/bus/pci/drivers#$SYS/bus/pci/drivers#g" \
+    "$TMP/parse_lib.raw" >"$TMP/parse_lib.sh"
+
 cat >"$TMP/parse_probe.sh" <<EOF
 #!/usr/bin/env bash
 SINGLE=1; TIMEOUT_SYSFS=1
-. "$TMP/lib.sh" </dev/null
+. "$TMP/parse_lib.sh" </dev/null
 printf 'TIMEOUT_RAW_DRAIN=%s RAW_DRAIN_SET=%s\n' "\$TIMEOUT_RAW_DRAIN" "\$RAW_DRAIN_SET"
 EOF
 chmod +x "$TMP/parse_probe.sh"
