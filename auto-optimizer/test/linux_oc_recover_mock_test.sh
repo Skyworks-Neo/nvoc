@@ -118,7 +118,7 @@ chmod +x "$BIN"/*
 # ---------------------------------------------------------------------------
 # Source the recovery functions with sysfs redirected to the fake tree.
 # ---------------------------------------------------------------------------
-awk '/^if \(\( ! SINGLE \)\); then$/{exit} {print}' "$SRC" \
+awk '/^if \(\( ! SINGLE \)\); then/{exit} {print}' "$SRC" \
   | grep -v '^\[\[ "\$(id -u)" == "0" \]\]' >"$TMP/lib.raw"
 sed -e "s#/sys/bus/pci/devices#$SYS/bus/pci/devices#g" \
     -e "s#/sys/bus/pci/drivers#$SYS/bus/pci/drivers#g" \
@@ -308,7 +308,74 @@ raw_rescue_drain_reload "" FLR >"$TMP/out" 2>&1
 check_eq "all retries failing returns 1" 1 "$?"
 
 # ---------------------------------------------------------------------------
-# 6. Sibling residue: SBR succeeds for the GPU core, rebind failure is visible.
+# 6. --raw-drain: parse and wait-skip (before section 7 stubs the drain helper).
+# ---------------------------------------------------------------------------
+# Flag parsing happens in the sourced argument loop. The probe sources a
+# TRUNCATED lib: everything up to the root-check line (env defaults, globals,
+# usage, argument loop) and NOTHING after it. Cutting at the parent-block gate
+# instead pulled the single-card target validation into the probe, which hung
+# the runner (rc=124, zero output) because that code expects a positional BDF.
+# The cut pattern avoids line-end anchors: the repo checks the file out with
+# CRLF on Windows and LF on Linux, and a `$`-anchored match silently fails on
+# one of the two.
+awk '/"Run with sudo"/{exit} {print}' "$SRC" >"$TMP/parse_lib.raw"
+sed -e "s#/sys/bus/pci/devices#$SYS/bus/pci/devices#g" \
+    -e "s#/sys/bus/pci/drivers#$SYS/bus/pci/drivers#g" \
+    "$TMP/parse_lib.raw" >"$TMP/parse_lib.sh"
+
+cat >"$TMP/parse_probe.sh" <<EOF
+#!/usr/bin/env bash
+SINGLE=1; TIMEOUT_SYSFS=1
+. "$TMP/parse_lib.sh" </dev/null
+printf 'TIMEOUT_RAW_DRAIN=%s RAW_DRAIN_SET=%s\n' "\$TIMEOUT_RAW_DRAIN" "\$RAW_DRAIN_SET"
+EOF
+chmod +x "$TMP/parse_probe.sh"
+
+parse_out="$(timeout 20 bash "$TMP/parse_probe.sh" --raw-drain 7 --ledger /dev/null </dev/null 2>&1; echo "rc=$?")"
+if grep -Fq "TIMEOUT_RAW_DRAIN=7 RAW_DRAIN_SET=1" <<<"$parse_out" \
+    && grep -q '^rc=0$' <<<"$parse_out"; then
+  echo "PASS: --raw-drain sets the drain timeout"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: --raw-drain parse probe (want TIMEOUT_RAW_DRAIN=7 RAW_DRAIN_SET=1, rc=0; got):"
+  echo "$parse_out" | sed 's/^/    /'
+  FAIL=$((FAIL + 1))
+fi
+parse_bad="$(timeout 20 bash "$TMP/parse_probe.sh" --raw-drain nope </dev/null 2>&1; echo "rc=$?")"
+if grep -Fq -- "requires a non-negative integer" <<<"$parse_bad" && grep -q '^rc=127$' <<<"$parse_bad"; then
+  echo "PASS: --raw-drain rejects non-numeric values"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: --raw-drain accepts non-numeric values (want usage error + rc=127; got):"
+  echo "$parse_bad" | sed 's/^/    /'
+  FAIL=$((FAIL + 1))
+fi
+
+# With the wait disabled, a live holder must not cause any sleeping: the
+# rescue proceeds straight to the per-device retry tiers (fail fast).
+make_topology
+reset_globals
+sleep 30 & HOLDER_PID=$!
+tier3_flr_rebind() { return 0; }
+tier4_remove_rescan() { return 1; }
+tier5_module_reload() { return 1; }
+TIMEOUT_RAW_DRAIN=0
+start=$SECONDS
+raw_rescue_drain_reload "$HOLDER_PID" FLR >"$TMP/out" 2>&1
+rc=$?
+elapsed=$((SECONDS - start))
+kill "$HOLDER_PID" 2>/dev/null || true
+wait "$HOLDER_PID" 2>/dev/null || true
+HOLDER_PID=""
+TIMEOUT_RAW_DRAIN=5
+check_eq "--raw-drain 0 retries the tiers immediately" 0 "$rc"
+check_eq "  tier3 second pass ran" tier3-rawflr "$RAW_TIER"
+(( elapsed < 3 )) && { echo "PASS: skip-wait returns fast (${elapsed}s)"; PASS=$((PASS + 1)); } \
+  || { echo "FAIL: skip-wait took ${elapsed}s"; FAIL=$((FAIL + 1)); }
+check_contains "  disabled-wait message" "client drain wait disabled" "$TMP/out"
+
+# ---------------------------------------------------------------------------
+# 7. Sibling residue: SBR succeeds for the GPU core, rebind failure is visible.
 # ---------------------------------------------------------------------------
 make_topology
 reset_globals
@@ -327,6 +394,28 @@ check_eq "  sibling rebind failure is recorded" 1 "$SBR_SIBLING_REBIND_FAILED"
 raw_rescue_drain_reload() { return 0; }
 raw_sbr_rescue >"$TMP/out" 2>&1
 check_contains "  sibling residue warning" "SIBLING RESIDUE" "$TMP/out"
+
+# ---------------------------------------------------------------------------
+# 8. Multi-card forwarding tripwires: the parent builds child_args from these
+# operator flags; dropping them silently re-enabled the default policy in
+# children (live 2026-12-09: --raw-sbr-siblings given to the parent, the child
+# still refused with "pass --raw-sbr-siblings to allow").
+# ---------------------------------------------------------------------------
+for line in \
+  '(( ! RAW_FLR )) && child_args+=(--no-raw-flr)' \
+  '(( ! RAW_SBR )) && child_args+=(--no-raw-sbr)' \
+  '(( RAW_SBR_SIBLINGS )) && child_args+=(--raw-sbr-siblings)' \
+  '(( RAW_DRAIN_SET )) && child_args+=(--raw-drain "$TIMEOUT_RAW_DRAIN")'; do
+  flag="${line##*child_args+=}"
+  flag="${flag//[()]/}"
+  if grep -Fq -- "$line" "$SRC"; then
+    echo "PASS: parent forwards $flag"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: parent forwarding missing: $flag"
+    FAIL=$((FAIL + 1))
+  fi
+done
 
 echo
 echo "linux_oc_recover mock tests: $PASS passed, $FAIL failed"
