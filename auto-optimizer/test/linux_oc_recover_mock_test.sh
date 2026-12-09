@@ -310,26 +310,36 @@ check_eq "all retries failing returns 1" 1 "$?"
 # ---------------------------------------------------------------------------
 # 6. --raw-drain: parse and wait-skip (before section 7 stubs the drain helper).
 # ---------------------------------------------------------------------------
-# Flag parsing happens in the sourced argument loop; drive it via positionals
-# in a subshell so the main shell's lib instance is unaffected.
-parse_out="$(bash -c '
-  set -- --raw-drain 7 --ledger /dev/null
-  SINGLE=1; TIMEOUT_SYSFS=1
-  . "'"$TMP"'/lib.sh"
-  echo "$TIMEOUT_RAW_DRAIN $RAW_DRAIN_SET"
-' 2>/dev/null)"
-check_eq "--raw-drain sets the drain timeout" "7 1" "$parse_out"
-parse_bad="$(bash -c '
-  set -- --raw-drain nope
-  SINGLE=1; TIMEOUT_SYSFS=1
-  . "'"$TMP"'/lib.sh"
-  echo "rc=$?"
-' 2>&1)"
-if grep -Fq -- "requires a non-negative integer" <<<"$parse_bad"; then
+# Flag parsing happens in the sourced argument loop; drive it through a probe
+# script in a subshell so the main shell's lib instance is unaffected. stderr
+# is CAPTURED, not discarded, and the whole probe is bounded by timeout(1):
+# a sourcing hang or env quirk must surface as a diagnosable rc/output, not a
+# silent 30s stall (the CI failure mode this replaced).
+cat >"$TMP/parse_probe.sh" <<EOF
+#!/usr/bin/env bash
+SINGLE=1; TIMEOUT_SYSFS=1
+. "$TMP/lib.sh" </dev/null
+printf 'TIMEOUT_RAW_DRAIN=%s RAW_DRAIN_SET=%s\n' "\$TIMEOUT_RAW_DRAIN" "\$RAW_DRAIN_SET"
+EOF
+chmod +x "$TMP/parse_probe.sh"
+
+parse_out="$(timeout 20 bash "$TMP/parse_probe.sh" --raw-drain 7 --ledger /dev/null </dev/null 2>&1; echo "rc=$?")"
+if grep -Fq "TIMEOUT_RAW_DRAIN=7 RAW_DRAIN_SET=1" <<<"$parse_out" \
+    && grep -q '^rc=0$' <<<"$parse_out"; then
+  echo "PASS: --raw-drain sets the drain timeout"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: --raw-drain parse probe (want TIMEOUT_RAW_DRAIN=7 RAW_DRAIN_SET=1, rc=0; got):"
+  echo "$parse_out" | sed 's/^/    /'
+  FAIL=$((FAIL + 1))
+fi
+parse_bad="$(timeout 20 bash "$TMP/parse_probe.sh" --raw-drain nope </dev/null 2>&1; echo "rc=$?")"
+if grep -Fq -- "requires a non-negative integer" <<<"$parse_bad" && grep -q '^rc=127$' <<<"$parse_bad"; then
   echo "PASS: --raw-drain rejects non-numeric values"
   PASS=$((PASS + 1))
 else
-  echo "FAIL: --raw-drain accepts non-numeric values (got: $parse_bad)"
+  echo "FAIL: --raw-drain accepts non-numeric values (want usage error + rc=127; got):"
+  echo "$parse_bad" | sed 's/^/    /'
   FAIL=$((FAIL + 1))
 fi
 
