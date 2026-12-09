@@ -113,6 +113,28 @@ m="$1"
 [[ -f "$FAKE_MOD_STATE" ]] || : >"$FAKE_MOD_STATE"
 grep -qx "$m" "$FAKE_MOD_STATE" || echo "$m" >>"$FAKE_MOD_STATE"
 EOS
+
+# Fake systemctl: unit state files under FAKE_SVC_STATE/<unit>.active;
+# stop/start log to FAKE_SVC_LOG. `systemctl stop` can optionally block
+# (FAKE_STOP_BLOCK=unit) to exercise the deadline path.
+cat >"$BIN/systemctl" <<'EOS'
+#!/usr/bin/env bash
+S="${FAKE_SVC_STATE:?}"; LOG="${FAKE_SVC_LOG:?}"
+case "$1" in
+  is-active)
+    shift
+    while [[ "${1:-}" == -* ]]; do shift; done
+    [[ -f "$S/${1:-}.active" ]]; exit $? ;;
+  stop)
+    if [[ "$2" == "${FAKE_STOP_BLOCK:-}" ]]; then
+      sleep 30
+    fi
+    rm -f "$S/$2.active"; echo "stop $2" >>"$LOG"; exit 0 ;;
+  start)
+    touch "$S/$2.active"; echo "start $2" >>"$LOG"; exit 0 ;;
+esac
+exit 0
+EOS
 chmod +x "$BIN"/*
 
 # ---------------------------------------------------------------------------
@@ -127,6 +149,10 @@ sed -e "s#/sys/bus/pci/devices#$SYS/bus/pci/devices#g" \
 export PATH="$BIN:$PATH"
 export FAKE_PCI_STATE="$STATE"
 export FAKE_MOD_STATE="$MOD_STATE"
+export FAKE_SVC_STATE="$STATE/svc"
+export FAKE_SVC_LOG="$STATE/svc.log"
+mkdir -p "$FAKE_SVC_STATE"
+: >"$FAKE_SVC_LOG"
 set --
 SINGLE=1
 TIMEOUT_SYSFS=1
@@ -198,6 +224,8 @@ reset_globals() {
   RAW_FLR_STAGE=""
   TIER5_REBUILT=0
   HOLDER_PID=""
+  HOSTENGINE_STOPPED=0
+  SVC_HOSTENGINE_AT_START=0
 }
 
 ctl() { cat "$STATE/BRIDGE_CTL"; }
@@ -327,7 +355,7 @@ cat >"$TMP/parse_probe.sh" <<EOF
 #!/usr/bin/env bash
 SINGLE=1; TIMEOUT_SYSFS=1
 . "$TMP/parse_lib.sh" </dev/null
-printf 'TIMEOUT_RAW_DRAIN=%s RAW_DRAIN_SET=%s\n' "\$TIMEOUT_RAW_DRAIN" "\$RAW_DRAIN_SET"
+printf 'TIMEOUT_RAW_DRAIN=%s RAW_DRAIN_SET=%s KILL_HOLDERS=%s\n' "\$TIMEOUT_RAW_DRAIN" "\$RAW_DRAIN_SET" "\$KILL_HOLDERS"
 EOF
 chmod +x "$TMP/parse_probe.sh"
 
@@ -405,7 +433,8 @@ for line in \
   '(( ! RAW_FLR )) && child_args+=(--no-raw-flr)' \
   '(( ! RAW_SBR )) && child_args+=(--no-raw-sbr)' \
   '(( RAW_SBR_SIBLINGS )) && child_args+=(--raw-sbr-siblings)' \
-  '(( RAW_DRAIN_SET )) && child_args+=(--raw-drain "$TIMEOUT_RAW_DRAIN")'; do
+  '(( RAW_DRAIN_SET )) && child_args+=(--raw-drain "$TIMEOUT_RAW_DRAIN")' \
+  '(( ! KILL_HOLDERS )) && child_args+=(--no-kill-holders)'; do
   flag="${line##*child_args+=}"
   flag="${flag//[()]/}"
   if grep -Fq -- "$line" "$SRC"; then
@@ -416,6 +445,77 @@ for line in \
     FAIL=$((FAIL + 1))
   fi
 done
+
+# ---------------------------------------------------------------------------
+# 9. Holder-kill policy: killing is the default, --no-kill-holders opts out.
+# ---------------------------------------------------------------------------
+check_eq "killing holders is the default" 1 "$KILL_HOLDERS"
+parse_kill="$(timeout 20 bash "$TMP/parse_probe.sh" --no-kill-holders </dev/null 2>&1; echo "rc=$?")"
+if grep -Fq "KILL_HOLDERS=0" <<<"$parse_kill" && grep -q '^rc=0$' <<<"$parse_kill"; then
+  echo "PASS: --no-kill-holders disables killing"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: --no-kill-holders parse (want KILL_HOLDERS=0, rc=0; got):"
+  echo "$parse_kill" | sed 's/^/    /'
+  FAIL=$((FAIL + 1))
+fi
+if grep -Fq "holders are killable NOW" "$SRC" \
+    && grep -Fq "holders left alive (--no-kill-holders)" "$SRC"; then
+  echo "PASS: D-lock timing warnings present in the entry flow"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: D-lock timing warnings missing from the entry flow"
+  FAIL=$((FAIL + 1))
+fi
+
+# ---------------------------------------------------------------------------
+# 10. nv-hostengine quiesce: stopped like persistenced, restored by snapshot.
+# ---------------------------------------------------------------------------
+reset_globals
+touch "$FAKE_SVC_STATE/nv-hostengine.active"
+quiesce_nv_hostengine >"$TMP/out" 2>&1
+check_eq "quiesce stops an active nv-hostengine" 1 "$HOSTENGINE_STOPPED"
+if [[ ! -f "$FAKE_SVC_STATE/nv-hostengine.active" ]]; then
+  echo "PASS: fake unit state cleared on stop"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: fake unit state still active after stop"
+  FAIL=$((FAIL + 1))
+fi
+SVC_HOSTENGINE_AT_START=1
+restore_services >"$TMP/out" 2>&1
+if [[ -f "$FAKE_SVC_STATE/nv-hostengine.active" ]]; then
+  echo "PASS: restore_services restarts the snapshot service"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: restore_services did not restart nv-hostengine"
+  FAIL=$((FAIL + 1))
+fi
+check_contains "  restart logged once" "start nv-hostengine" "$FAKE_SVC_LOG"
+restore_services >"$TMP/out" 2>&1
+check_eq "idempotent second restore (no new start lines)" 1 \
+  "$(grep -c 'start nv-hostengine' "$FAKE_SVC_LOG")"
+reset_globals
+clear_service_bookkeeping
+quiesce_nv_hostengine >/dev/null 2>&1
+clear_service_bookkeeping
+SVC_HOSTENGINE_AT_START=0
+restore_services >"$TMP/out" 2>&1
+check_eq "cleared bookkeeping does not restore (multi-card child)" 0 "$HOSTENGINE_STOPPED"
+
+# A stop that blocks past the deadline must not falsely claim success.
+reset_globals
+touch "$FAKE_SVC_STATE/nv-hostengine.active"
+: >"$FAKE_SVC_LOG"
+export FAKE_STOP_BLOCK=nv-hostengine
+quiesce_nv_hostengine >"$TMP/out" 2>&1
+unset FAKE_STOP_BLOCK
+check_eq "blocked stop leaves HOSTENGINE_STOPPED unset (deadline)" 0 "$HOSTENGINE_STOPPED"
+check_contains "  timeout warning printed" "stop timed out" "$TMP/out"
+# The abandoned fake systemctl completes 30s later; do not let it outlive us.
+if [[ -f "$FAKE_SVC_STATE/nv-hostengine.active" ]]; then
+  rm -f "$FAKE_SVC_STATE/nv-hostengine.active"
+fi
 
 echo
 echo "linux_oc_recover mock tests: $PASS passed, $FAIL failed"
