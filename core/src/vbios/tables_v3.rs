@@ -2101,7 +2101,13 @@ pub fn gpc_curve(data: &[u8], ctx: &TableContext) -> Result<GpcCurveSlot3x, Erro
     }
     let vfe_at = ctx.read(data, b'P', 0x20, 16)?;
     let esize = usize::from(data[vfe_at + 4]);
-    let width = usize::from(esize == 25);
+    // 链接字节宽（非"是否为 25"）：24B/Ampere 为 u8（哨兵 0xFF），
+    // 25B/Ada 为 u16（哨兵 0xFFFF）。
+    let width = match esize {
+        24 => 1,
+        25 => 2,
+        _ => return Err(Error::from("vbios: unreviewed VFE equation size")),
+    };
     let vcount = u16::from(data[vfe_at + 5])
         | if width == 2 {
             u16::from(data[vfe_at + 10]) << 8
@@ -2167,18 +2173,18 @@ pub fn gpc_curve(data: &[u8], ctx: &TableContext) -> Result<GpcCurveSlot3x, Erro
         let slot = (0..vcount).find(|&i| data[base + esize * usize::from(i)] == 0);
         (slot, 0)
     } else {
-        let s = base + esize * usize::from(nxt);
+        let next = usize::from(nxt);
+        if next >= refs.len() {
+            return Err(Error::from("vbios: GPC root links outside the VFE table"));
+        }
+        let s = base + esize * next;
         let value = f32::from_le_bytes(
             data.get(s + 11..s + 15)
                 .ok_or("vbios: oob")?
                 .try_into()
                 .unwrap(),
         );
-        if refs[usize::from(nxt)] != 1
-            || !value.is_finite()
-            || value != value.trunc()
-            || value.abs() > 500.0
-        {
+        if refs[next] != 1 || !value.is_finite() || value != value.trunc() || value.abs() > 500.0 {
             return Err(Error::from(
                 "vbios: GPC root links non-offset-shape equation",
             ));
@@ -2647,6 +2653,48 @@ mod tests {
         assert_eq!(ranges[0].domain, "GPC");
         assert_eq!(ranges[0].minimum_mhz, 2100);
         assert_eq!(ranges[2].domain, "DRAM");
+    }
+
+    /// Ampere 24B 方程的链接是 u8，`0xFF` 是 none 哨兵而非表内索引。
+    /// GA102 语料的 GPC 根 next 恰为 `0xFF`：旧实现按 `usize::from(esize
+    /// == 25)` 得到 width=0、哨兵 0，随后 `refs[255]` 越界 panic。
+    #[test]
+    fn gpc_curve_ampere_u8_sentinel() {
+        let (mut buf, ctx) = ampere_tables_rom();
+        // GPC 时钟行 first=last=2（C 编程表 count=3），rail 子条目拷贝锚同步。
+        let clocks_at = ctx.read(&buf, b'C', 8, 16).unwrap();
+        let row = clocks_at + usize::from(buf[clocks_at + 1]);
+        buf[row + 1] = 2;
+        buf[row + 2] = 2;
+        buf[row + 0x0E] = 2;
+        buf[row + 0x0F] = 2;
+        // C+0x0C 编程表：3×13B，entry 2 指向 VFE 方程 4。
+        let prog_at = 0xBC0usize;
+        let mut prog = vec![0u8; 8 + 3 * 13];
+        prog[0] = 0x40;
+        prog[1] = 8;
+        prog[2] = 13;
+        prog[3] = 3;
+        prog[8 + 2 * 13 + 3] = 4;
+        buf[prog_at..prog_at + prog.len()].copy_from_slice(&prog);
+        buf[0xD00 + 0x0C..0xD00 + 0x10].copy_from_slice(&(prog_at as u32).to_le_bytes());
+        // VFE 追加 kind-3 根方程：next 与子链接均为 0xFF，单位 = µV。
+        let vfe_at = 0x580usize;
+        buf[vfe_at + 5] = 5;
+        let base = vfe_at + 9 + 25 * 50;
+        let root_at = base + 4 * 24;
+        let mut root = vec![0u8; 24];
+        root[0] = 3;
+        root[2] = 0xFF;
+        root[15] = 0xFF;
+        root[16] = 0xFF;
+        root[23] = 1;
+        buf[root_at..root_at + 24].copy_from_slice(&root);
+
+        let gpc = gpc_curve(&buf, &ctx).unwrap();
+        assert_eq!((gpc.root, gpc.root_offset), (4, root_at));
+        assert_eq!(gpc.slot, None); // 5 条方程均非空槽
+        assert_eq!(gpc.current_mhz, 0);
     }
 
     #[test]
