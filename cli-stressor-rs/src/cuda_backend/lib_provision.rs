@@ -35,15 +35,17 @@ pub struct CudaLibProvision {
     /// version ("12.8.4.1"). The major must match the build's CUDA feature.
     pub version: Option<String>,
     /// `--cuda-lib-mirror tuna|aliyun|<index-base>`: PyPI simple-index mirror
-    /// (mainland-China friendly). Default: pypi.org with automatic file
-    /// fallback to TUNA/Aliyun.
+    /// (mainland-China friendly). Default: pypi.org, falling back to
+    /// TUNA/Aliyun for both the index and the file downloads when it is
+    /// unreachable (mainland networks blackhole pypi.org with curl exit 28).
     pub mirror: Option<String>,
     /// `--cuda-lib-dir <DIR>`: skip download, preload DLLs from this directory.
     pub dir: Option<PathBuf>,
 }
 
-/// Builtin simple-index bases for the fallback chain (the file-download
-/// fallback rewrites `files.pythonhosted.org/packages/<suffix>` onto these).
+/// Builtin simple-index bases for the fallback chain: an unreachable pypi.org
+/// index steps through these, and the file-download fallback rewrites
+/// `files.pythonhosted.org/packages/<suffix>` onto them.
 const MIRRORS: &[(&str, &str)] = &[
     ("tuna", "https://pypi.tuna.tsinghua.edu.cn"),
     ("aliyun", "https://mirrors.aliyun.com/pypi"),
@@ -224,7 +226,10 @@ pub(crate) fn wanted_binary_prefixes(windows: bool) -> &'static [&'static str] {
 
 fn curl_to_string(url: &str) -> Result<String, BackendError> {
     let output = std::process::Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "15", "--retry", "2", url])
+        // Short connect budget on purpose: the index page is tiny and the
+        // auto-fallback chain moves to the next mirror instead of letting a
+        // blackholed host eat multiple full connect timeouts.
+        .args(["-fsSL", "--connect-timeout", "10", "--retry", "1", url])
         .output()
         .map_err(|err| BackendError::Other(format!("curl launch failed: {err}")))?;
     if !output.status.success() {
@@ -237,18 +242,54 @@ fn curl_to_string(url: &str) -> Result<String, BackendError> {
         .map_err(|err| BackendError::Other(format!("index is not utf-8: {err}")))
 }
 
-fn sha256_hex_file(path: &Path) -> Result<String, BackendError> {
-    use sha2::{Digest, Sha256};
-    let data = std::fs::read(path)
-        .map_err(|err| BackendError::Other(format!("cannot read {}: {err}", path.display())))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    // sha2 0.11's GenericArray no longer impls LowerHex; hex-encode manually.
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+/// Hex-encode a SHA-256 digest (sha2 0.11's GenericArray no longer impls
+/// LowerHex).
+fn sha256_hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Feed the bytes appended to `path` since the last call into `hasher`.
+/// curl writes the download append-only, so the whole-file SHA-256 is
+/// accumulated incrementally DURING the transfer instead of a single-core
+/// full re-read afterwards; a `curl --retry` restart truncates the file,
+/// which resets the chain. Short reads (writer mid-flush) resume on the
+/// next call — a truncated digest can only fail verification, never pass.
+fn hash_appended(
+    path: &Path,
+    hashed: &mut u64,
+    hasher: &mut sha2::Sha256,
+) -> Result<(), BackendError> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size < *hashed {
+        // curl --retry restarted the transfer from byte 0.
+        *hasher = sha2::Sha256::new();
+        *hashed = 0;
+    }
+    if size == *hashed {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| BackendError::Other(format!("hash read {}: {err}", path.display())))?;
+    file.seek(SeekFrom::Start(*hashed))
+        .map_err(|err| BackendError::Other(format!("hash seek {}: {err}", path.display())))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut remaining = size - *hashed;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|err| BackendError::Other(format!("hash read {}: {err}", path.display())))?;
+        if n == 0 {
+            // The writer has not flushed this range yet; resume next poll.
+            return Ok(());
+        }
+        hasher.update(&buf[..n]);
+        *hashed += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(())
 }
 
 /// Rewrite a files.pythonhosted.org file URL onto a mirror's packages root
@@ -293,7 +334,10 @@ fn fmt_mib(bytes: u64) -> String {
 /// file size every 1.5 s, printing discrete lines at 5% steps. Discrete
 /// lines (instead of curl's carriage-return meter) stay legible under the multi-GPU
 /// fan-out's line-prefixing and inside captured logs.
-fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), BackendError> {
+/// Returns the SHA-256 hex digest of the downloaded file (accumulated
+/// incrementally during the transfer — see `hash_appended`).
+fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<String, BackendError> {
+    use sha2::{Digest, Sha256};
     use std::process::Stdio;
     let total = curl_head_size(url);
     match total {
@@ -319,9 +363,12 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
         .spawn()
         .map_err(|err| BackendError::Other(format!("curl launch failed: {err}")))?;
     let mut last_step = 0u64;
+    let mut hasher = Sha256::new();
+    let mut hashed = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+        hash_appended(out, &mut hashed, &mut hasher)?;
         match total {
             Some(total) if total > 0 => {
                 let pct = size.min(total) * 100 / total;
@@ -359,21 +406,42 @@ fn curl_download_progress(url: &str, out: &Path, label: &str) -> Result<(), Back
             Err(err) => return Err(BackendError::Other(format!("curl wait failed: {err}"))),
         }
     }
+    // Catch up the tail written after the last poll, then finalize.
+    hash_appended(out, &mut hashed, &mut hasher)?;
+    let digest = sha256_hex(hasher.finalize().as_slice());
     if let Some(total) = total {
         println!(
             "[CUDA] lib provision:   {label}: {} downloaded (complete)",
             fmt_mib(total)
         );
     }
-    Ok(())
+    Ok(digest)
 }
 
+/// Host component of an absolute http(s) URL ("https://a/b" -> "a").
+fn host_of(url: &str) -> &str {
+    url.split('/').nth(2).unwrap_or(url)
+}
+
+/// Preferred index first (a base that already served this run), then the
+/// remaining bases in their declared order. A preferred base that is not
+/// part of the chain is ignored (degrades to the declared order).
+fn order_index_bases<'a>(bases: &'a [String], preferred: Option<&str>) -> Vec<&'a str> {
+    let Some(p) = preferred.and_then(|p| bases.iter().map(String::as_str).find(|b| *b == p)) else {
+        return bases.iter().map(String::as_str).collect();
+    };
+    std::iter::once(p)
+        .chain(bases.iter().map(String::as_str).filter(|b| *b != p))
+        .collect()
+}
+
+/// Returns (source host, SHA-256 hex digest of the downloaded file).
 fn download_with_fallback(
     url: &str,
     out: &Path,
     label: &str,
     mirror: Option<&str>,
-) -> Result<String, BackendError> {
+) -> Result<(String, String), BackendError> {
     // Attempt order: the resolved URL first, then the builtin CN mirrors for
     // files.pythonhosted.org content (mainland-China fallback).
     let mut sources: Vec<String> = vec![url.to_string()];
@@ -384,24 +452,51 @@ fn download_with_fallback(
     }
     let mut last_err = None;
     for src in &sources {
-        let host = src.split('/').nth(2).unwrap_or(src).to_string();
+        let host = host_of(src).to_string();
         println!("[CUDA] lib provision: source {host}");
         match curl_download_progress(src, out, label) {
-            Ok(()) => return Ok(host),
+            Ok(digest) => return Ok((host, digest)),
             Err(err) => last_err = Some(err),
         }
     }
     Err(last_err.unwrap_or_else(|| BackendError::Other("no download source".to_string())))
 }
 
+/// `python -m zipfile -e` interpreter candidates with per-OS command names:
+/// Windows installs `python` (plus the `py` launcher), never `python3` —
+/// asking for python3 there only reaches the Microsoft Store alias stub,
+/// which prints an ad and exits nonzero. Unix is the reverse.
+fn python_zipfile_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+    if cfg!(windows) {
+        &[("python", &[]), ("py", &["-3"])]
+    } else {
+        &[("python3", &[]), ("python", &[])]
+    }
+}
+
+/// Pure-Rust zip extraction (wheels are ZIP per PEP 427): the one extractor
+/// guaranteed present on a python-less, dev-tool-less machine is our own
+/// binary. `ZipArchive::extract` also sanitizes entry paths (absolute
+/// targets, `..` traversal) that an external-tool call would not.
+fn extract_zip_rust(wheel: &Path, into: &Path) -> Result<(), BackendError> {
+    let file = std::fs::File::open(wheel)
+        .map_err(|err| BackendError::Other(format!("open {}: {err}", wheel.display())))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| BackendError::Other(format!("zip read {}: {err}", wheel.display())))?;
+    archive
+        .extract(into)
+        .map_err(|err| BackendError::Other(format!("zip extract {}: {err}", wheel.display())))
+}
+
 fn extract_wheel(wheel: &Path, into: &Path) -> Result<(), BackendError> {
-    // Route by magic: wheels are ZIP (PEP 427, "PK"), so unzip is
-    // the primary extractor; GNU tar cannot read zip and would only spew
-    // errors before the fallback fires. tar remains for non-zip payloads.
+    // Route by magic: wheels are ZIP (PEP 427, "PK\x03\x04"). The pure-Rust
+    // extractor below is the primary path; GNU tar cannot read zip and
+    // would only spew errors. tar remains for non-zip payloads.
     let mut magic = [0u8; 4];
     let is_zip = std::fs::File::open(wheel)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
-        .is_ok_and(|()| magic == *b"PK");
+        .is_ok_and(|()| magic == *b"PK\x03\x04");
+    let mut failures: Vec<String> = Vec::new();
     if !is_zip {
         let status = std::process::Command::new("tar")
             .args([
@@ -415,32 +510,51 @@ fn extract_wheel(wheel: &Path, into: &Path) -> Result<(), BackendError> {
             return Ok(());
         }
     }
-    let unzip = std::process::Command::new("unzip")
+    // Pure-Rust zip extraction first: it is the only extractor guaranteed to
+    // exist — stock Windows ships neither unzip nor python, GNU tar cannot
+    // read zip, and Windows' own bsdtar is deliberately not tried for zip
+    // payloads (the magic routing keeps Linux GNU tar quiet). A machine
+    // without a dev environment must not need any external tool.
+    if is_zip {
+        match extract_zip_rust(wheel, into) {
+            Ok(()) => return Ok(()),
+            Err(err) => failures.push(format!("rust-zip: {err}")),
+        }
+    }
+    match std::process::Command::new("unzip")
         .args([
             "-o",
             wheel.to_string_lossy().as_ref(),
             "-d",
             into.to_string_lossy().as_ref(),
         ])
-        .status();
-    if unzip.is_ok_and(|s| s.success()) {
-        return Ok(());
+        .status()
+    {
+        Ok(s) if s.success() => return Ok(()),
+        Ok(s) => failures.push(format!("unzip exited {s}")),
+        Err(err) => failures.push(format!("unzip: {err}")),
     }
-    let py = std::process::Command::new("python3")
-        .args([
-            "-m",
-            "zipfile",
-            "-e",
-            wheel.to_string_lossy().as_ref(),
-            into.to_string_lossy().as_ref(),
-        ])
-        .status();
-    if py.is_ok_and(|s| s.success()) {
-        return Ok(());
+    for (cmd, pre) in python_zipfile_candidates() {
+        match std::process::Command::new(cmd)
+            .args(*pre)
+            .args([
+                "-m",
+                "zipfile",
+                "-e",
+                wheel.to_string_lossy().as_ref(),
+                into.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) if s.success() => return Ok(()),
+            Ok(s) => failures.push(format!("{cmd} exited {s}")),
+            Err(err) => failures.push(format!("{cmd}: {err}")),
+        }
     }
-    Err(BackendError::Other(
-        "wheel extraction failed (tar/unzip/python3 all unavailable or failed)".to_string(),
-    ))
+    Err(BackendError::Other(format!(
+        "wheel extraction failed ({})",
+        failures.join("; ")
+    )))
 }
 
 /// Unix: for every collected versioned soname `lib<name>.so.<N>`, add an
@@ -495,8 +609,27 @@ fn add_soname_symlinks(_out_dir: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Wanted-binary predicate over an already-lowercased file name, shared by
+/// the direct-from-wheel collector and the extracted-tree walker.
+fn is_wanted_binary(name_lower: &str, windows: bool) -> bool {
+    // The nvrtc ".alt" alternate build is dead weight when the primary
+    // nvrtc loads (verified by NVRTC compile + stress on the minimal set)
+    // — 82 MB of cache per version for nothing.
+    if name_lower.contains(".alt.") {
+        return false;
+    }
+    let ext_ok = if windows {
+        name_lower.ends_with(".dll")
+    } else {
+        name_lower.contains(".so")
+    };
+    ext_ok
+        && wanted_binary_prefixes(windows)
+            .iter()
+            .any(|p| name_lower.starts_with(p))
+}
+
 fn collect_binaries(root: &Path, windows: bool, out_dir: &Path) -> Result<usize, BackendError> {
-    let wanted = wanted_binary_prefixes(windows);
     let mut copied = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -520,17 +653,7 @@ fn collect_binaries(root: &Path, windows: bool, out_dir: &Path) -> Result<usize,
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let name_lower = name.to_ascii_lowercase();
-            // The nvrtc ".alt" alternate build is dead weight when the
-            // primary nvrtc loads (verified by NVRTC compile + stress on the
-            // minimal set) — 82 MB of cache per version for nothing.
-            let is_alt = name_lower.contains(".alt.");
-            let is_wanted = !is_alt
-                && if windows {
-                    name_lower.ends_with(".dll") && wanted.iter().any(|p| name_lower.starts_with(p))
-                } else {
-                    name_lower.contains(".so") && wanted.iter().any(|p| name_lower.starts_with(p))
-                };
-            if !is_wanted {
+            if !is_wanted_binary(&name_lower, windows) {
                 continue;
             }
             // fs::copy follows symlinks so real .so files land in the cache.
@@ -551,6 +674,79 @@ fn collect_binaries(root: &Path, windows: bool, out_dir: &Path) -> Result<usize,
         add_soname_symlinks(out_dir)?;
     }
     Ok(copied)
+}
+
+/// Inflate only the wanted binaries straight from the wheel into the cache
+/// dir: no whole-wheel tmp extraction, no second copy pass (the old route
+/// wrote the ~1.4 GB cublas payload twice), and the wanted entries inflate
+/// on rayon threads in parallel — cublas + cublasLt are two giant entries,
+/// so the wall time roughly halves versus the single-threaded extractor.
+fn collect_binaries_from_wheel(
+    wheel: &Path,
+    windows: bool,
+    out_dir: &Path,
+) -> Result<usize, BackendError> {
+    use rayon::prelude::*;
+    let file = std::fs::File::open(wheel)
+        .map_err(|err| BackendError::Other(format!("open {}: {err}", wheel.display())))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| BackendError::Other(format!("zip read {}: {err}", wheel.display())))?;
+    // First pass (no inflation — entry headers only): pick wanted indices by
+    // basename; the .alt/prefix rules are the extracted-tree walker's.
+    // Symlink entries are skipped: zip stores the link TARGET as the entry
+    // content, so inflating one would drop a text-garbage file into the
+    // cache where the loader expects a real ELF/DLL (the old fs::copy path
+    // followed symlinks instead; the Linux soname pass recreates the
+    // unversioned links itself).
+    let wanted: Vec<usize> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok()?;
+            if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+                return None;
+            }
+            let name = entry.name();
+            let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+            is_wanted_binary(&base, windows).then_some(i)
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let wheel_name = wheel.display().to_string();
+    wanted
+        .par_iter()
+        .map(|&i| -> Result<(), BackendError> {
+            // ZipArchive is a stateful &mut reader, so each worker opens its
+            // own handle (central-directory re-parse is microseconds next to
+            // a multi-100 MiB inflate).
+            let mut ar = zip::ZipArchive::new(
+                std::fs::File::open(wheel)
+                    .map_err(|err| BackendError::Other(format!("open {wheel_name}: {err}")))?,
+            )
+            .map_err(|err| BackendError::Other(format!("zip read {wheel_name}: {err}")))?;
+            let mut zentry = ar
+                .by_index(i)
+                .map_err(|err| BackendError::Other(format!("zip entry {i}: {err}")))?;
+            let name = zentry
+                .name()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let target = out_dir.join(&name);
+            let mut out = std::fs::File::create(&target).map_err(|err| {
+                BackendError::Other(format!("create {}: {err}", target.display()))
+            })?;
+            std::io::copy(&mut zentry, &mut out)
+                .map_err(|err| BackendError::Other(format!("inflate {name}: {err}")))?;
+            Ok(())
+        })
+        .collect::<Result<(), BackendError>>()?;
+    // Same post-pass as the extracted-tree walker (Linux dlopen candidates).
+    if !windows {
+        add_soname_symlinks(out_dir)?;
+    }
+    Ok(wanted.len())
 }
 
 fn cache_root(requested: &str) -> Result<PathBuf, BackendError> {
@@ -645,43 +841,92 @@ fn ensure_downloaded(requested: &str, mirror: Option<&str>) -> Result<PathBuf, B
         return Ok(dir);
     }
     let windows = cfg!(windows);
-    let index_base = match mirror {
-        Some("tuna") => "https://pypi.tuna.tsinghua.edu.cn/simple".to_string(),
-        Some("aliyun") => "https://mirrors.aliyun.com/pypi/simple".to_string(),
-        Some(custom) if custom.starts_with("http") => format!("{custom}/simple"),
+    // Index bases in preference order. An explicit --cuda-lib-mirror pins a
+    // single base; the default chains pypi.org -> TUNA -> Aliyun so a
+    // mainland network (pypi.org blackholed, curl exit 28) provisions with
+    // no flags at all. The first base serving a matching wheel is
+    // remembered for the remaining packages of this run.
+    let index_bases: Vec<String> = match mirror {
+        Some("tuna") => vec![format!("{}/simple", MIRRORS[0].1)],
+        Some("aliyun") => vec![format!("{}/simple", MIRRORS[1].1)],
+        Some(custom) if custom.starts_with("http") => vec![format!("{custom}/simple")],
         Some(other) => {
             return Err(BackendError::Other(format!(
                 "--cuda-lib-mirror: unknown mirror {other} (use tuna, aliyun, or an index base URL)"
             )));
         }
-        None => PYPI_INDEX.to_string(),
+        None => vec![
+            PYPI_INDEX.to_string(),
+            format!("{}/simple", MIRRORS[0].1),
+            format!("{}/simple", MIRRORS[1].1),
+        ],
     };
+    let mut preferred_index: Option<String> = None;
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(|err| BackendError::Other(format!("tmp dir: {err}")))?;
     let mut resolved: Vec<String> = Vec::new();
     for pkg in packages_for_major(major, windows) {
+        // Try the remembered index first, then the rest of the chain; a
+        // fetch failure OR a missing wheel on one base moves to the next.
+        let ordered = order_index_bases(&index_bases, preferred_index.as_deref());
+        let mut picked: Option<(&str, String, String, String)> = None;
+        let mut last_err: Option<BackendError> = None;
+        for index_base in ordered {
+            let index_url = format!("{index_base}/{pkg}/");
+            println!("[CUDA] lib provision: resolving {pkg} from {index_url}");
+            let found = curl_to_string(&index_url).and_then(|html| {
+                pick_wheel(&html, requested, windows).ok_or_else(|| {
+                    BackendError::Other(format!(
+                        "no {pkg} wheel matching version {requested} for this platform on {index_url}"
+                    ))
+                })
+            });
+            match found {
+                Ok((filename, url, sha)) => {
+                    if preferred_index.as_deref() != Some(index_base) {
+                        preferred_index = Some(index_base.to_string());
+                        if index_base != PYPI_INDEX {
+                            println!(
+                                "[CUDA] lib provision: pypi.org unusable, continuing on {} for this run",
+                                host_of(index_base)
+                            );
+                        }
+                    }
+                    picked = Some((index_base, filename, url, sha));
+                    break;
+                }
+                Err(err) => {
+                    println!("[CUDA] lib provision:   index failed: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+        let Some((index_base, filename, url, sha)) = picked else {
+            return Err(last_err.unwrap_or_else(|| {
+                BackendError::Other(format!("no usable PyPI index for {pkg}"))
+            }));
+        };
         let index_url = format!("{index_base}/{pkg}/");
-        println!("[CUDA] lib provision: resolving {pkg} from {index_url}");
-        let index_html = curl_to_string(&index_url)?;
-        let (filename, url, sha) =
-            pick_wheel(&index_html, requested, windows).ok_or_else(|| {
-                BackendError::Other(format!(
-                    "no {pkg} wheel matching version {requested} for this platform on {index_url}"
-                ))
-            })?;
         let url = resolve_href(&index_url, &url);
         println!("[CUDA] lib provision: {pkg} -> {filename}");
         let wheel_path = tmp.join(&filename);
-        let source = download_with_fallback(&url, &wheel_path, &filename, mirror)?;
-        let got = sha256_hex_file(&wheel_path)?;
+        // Digest arrives already computed (hashing overlapped the download).
+        let (source, got) = download_with_fallback(&url, &wheel_path, &filename, mirror)?;
         if !got.eq_ignore_ascii_case(&sha) {
             return Err(BackendError::Other(format!(
                 "sha256 mismatch for {filename}: expected {sha}, got {got}"
             )));
         }
         println!("[CUDA] lib provision: {filename} sha256 OK (from {source})");
-        let copied =
-            extract_wheel(&wheel_path, &tmp).and_then(|_| collect_binaries(&tmp, windows, &dir))?;
+        // Fast path: inflate only the wanted binaries straight into the
+        // cache (parallel, single write). External extractors stay as the
+        // fallback for anything the native zip reader rejects.
+        let copied = collect_binaries_from_wheel(&wheel_path, windows, &dir).or_else(|err| {
+            println!(
+                "[CUDA] lib provision: native wheel reader failed ({err}); falling back to external extractors"
+            );
+            extract_wheel(&wheel_path, &tmp).and_then(|_| collect_binaries(&tmp, windows, &dir))
+        })?;
         if copied == 0 {
             return Err(BackendError::Other(format!(
                 "no wanted binaries found inside {filename}"
@@ -842,5 +1087,211 @@ mod tests {
         let rewritten = mirror_file_url(url, "https://pypi.tuna.tsinghua.edu.cn/packages");
         assert!(rewritten.starts_with("https://pypi.tuna.tsinghua.edu.cn/packages/"));
         assert!(rewritten.ends_with("nvidia_cublas_cu12-12.8.4.1-py3-none-win_amd64.whl"));
+    }
+
+    #[test]
+    fn extract_wheel_unzips_without_external_tools() {
+        // Real zip bytes written with the same crate the extractor uses:
+        // nested dirs + two files, round-tripped through extract_wheel's
+        // pure-Rust path (no unzip/python/tar involved — the python-less
+        // Windows machine that motivated this path has none of them).
+        use std::io::Write as _;
+        let tmp = std::env::temp_dir().join(format!("nvoc-extract-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wheel = tmp.join("fake-1.0-py3-none-win_amd64.whl");
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&wheel).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("nvidia/cublas/bin/x.txt", opts).unwrap();
+        zw.write_all(b"hello wheel").unwrap();
+        zw.start_file("top.txt", opts).unwrap();
+        zw.write_all(b"top").unwrap();
+        zw.finish().unwrap();
+        let into = tmp.join("out");
+        std::fs::create_dir_all(&into).unwrap();
+        extract_wheel(&wheel, &into).expect("pure-Rust extraction must succeed");
+        assert_eq!(
+            std::fs::read(into.join("nvidia/cublas/bin/x.txt")).unwrap(),
+            b"hello wheel"
+        );
+        assert_eq!(std::fs::read(into.join("top.txt")).unwrap(), b"top");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn python_candidates_use_the_os_command_name() {
+        // Regression: Windows has no python3 (that name only reaches the
+        // Microsoft Store alias stub, which prints an ad and exits
+        // nonzero); it installs `python` and the `py` launcher. Unix is
+        // the reverse (python3 first).
+        let cands = python_zipfile_candidates();
+        if cfg!(windows) {
+            assert_eq!(cands[0].0, "python");
+            assert_eq!(cands[1].0, "py");
+            assert!(!cands.iter().any(|(c, _)| *c == "python3"));
+        } else {
+            assert_eq!(cands[0].0, "python3");
+            assert_eq!(cands[1].0, "python");
+        }
+    }
+
+    #[test]
+    fn index_chain_puts_the_preferred_base_first() {
+        let bases: Vec<String> = ["pypi", "tuna", "aliyun"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            order_index_bases(&bases, None),
+            vec!["pypi", "tuna", "aliyun"]
+        );
+        assert_eq!(
+            order_index_bases(&bases, Some("tuna")),
+            vec!["tuna", "pypi", "aliyun"]
+        );
+        assert_eq!(
+            order_index_bases(&bases, Some("aliyun")),
+            vec!["aliyun", "pypi", "tuna"]
+        );
+        // A preferred base absent from the chain must not panic or
+        // duplicate entries — it just degrades to the declared order.
+        assert_eq!(
+            order_index_bases(&bases, Some("elsewhere")),
+            vec!["pypi", "tuna", "aliyun"]
+        );
+    }
+
+    #[test]
+    fn hash_appended_matches_whole_file_digest() {
+        use sha2::Digest;
+        use std::io::Write as _;
+        let tmp = std::env::temp_dir().join(format!("nvoc-hash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("blob.bin");
+        let chunks: Vec<Vec<u8>> = vec![
+            b"hello ".to_vec(),
+            b"incremental ".to_vec(),
+            vec![0xABu8; 3 * 1048576 + 5], // exercises the 1 MiB buffer loop
+            b"tail".to_vec(),
+        ];
+        let mut hasher = sha2::Sha256::new();
+        let mut hashed = 0u64;
+        for chunk in &chunks {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .unwrap()
+                .write_all(chunk)
+                .unwrap();
+            hash_appended(&path, &mut hashed, &mut hasher).unwrap();
+        }
+        let incremental = sha256_hex(hasher.finalize().as_slice());
+        let whole = sha256_hex(sha2::Sha256::digest(std::fs::read(&path).unwrap()).as_slice());
+        assert_eq!(incremental, whole);
+        assert_eq!(hashed, std::fs::metadata(&path).unwrap().len());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_binaries_from_wheel_extracts_wanted_only() {
+        use std::io::Write as _;
+        let tmp = std::env::temp_dir().join(format!("nvoc-collect-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wheel = tmp.join("fake.whl");
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&wheel).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let (wanted_entry, wanted_name) = if cfg!(windows) {
+            ("nvidia/cublas/bin/cublas64_13.dll", "cublas64_13.dll")
+        } else {
+            ("nvidia/cublas/lib/libcublas.so.13", "libcublas.so.13")
+        };
+        zw.start_file(wanted_entry, opts).unwrap();
+        zw.write_all(b"dll-bytes").unwrap();
+        // A second wanted entry exercises the parallel arm.
+        let second = if cfg!(windows) {
+            "nvidia/cublas/bin/cublasLt64_13.dll"
+        } else {
+            "nvidia/cublas/lib/libcublasLt.so.13"
+        };
+        zw.start_file(second, opts).unwrap();
+        zw.write_all(b"lt-bytes").unwrap();
+        // Both platforms' entries live in one wheel; the per-platform
+        // predicate picks the right subset for each collector call below.
+        zw.start_file("nvidia/cublas/lib/libcublas.so.13", opts)
+            .unwrap();
+        zw.write_all(b"dll-bytes").unwrap();
+        zw.start_file("nvidia/cublas/lib/libcublasLt.so.13", opts)
+            .unwrap();
+        zw.write_all(b"lt-bytes").unwrap();
+        zw.start_file("nvidia/cublas/bin/nvrtc64_134_0.alt.dll", opts)
+            .unwrap();
+        zw.write_all(b"alt-junk").unwrap();
+        zw.start_file("license.txt", opts).unwrap();
+        zw.write_all(b"junk").unwrap();
+        // A symlink entry (zip stores the link target as content): inflating
+        // it must NOT produce a text file that shadows the real .so via the
+        // unversioned dlopen candidate.
+        zw.add_symlink("nvidia/cublas/lib/libcublas.so", "libcublas.so.13", opts)
+            .unwrap();
+        zw.finish().unwrap();
+        let out = tmp.join("cache");
+        std::fs::create_dir_all(&out).unwrap();
+        let n = collect_binaries_from_wheel(&wheel, cfg!(windows), &out).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read(out.join(wanted_name)).unwrap(), b"dll-bytes");
+        let second_name = second.rsplit('/').next().unwrap();
+        assert_eq!(std::fs::read(out.join(second_name)).unwrap(), b"lt-bytes");
+        assert!(!out.join("nvrtc64_134_0.alt.dll").exists());
+        assert!(!out.join("license.txt").exists());
+        assert!(!out.join("libcublas.so").exists());
+        // The Linux collector pass on the same wheel: collects exactly the
+        // real versioned .so files, skips the symlink, the .alt build and
+        // the non-.so junk.
+        let out_linux = tmp.join("cache-linux");
+        std::fs::create_dir_all(&out_linux).unwrap();
+        let n_linux = collect_binaries_from_wheel(&wheel, false, &out_linux).unwrap();
+        assert_eq!(n_linux, 2);
+        assert_eq!(
+            std::fs::read(out_linux.join("libcublas.so.13")).unwrap(),
+            b"dll-bytes"
+        );
+        assert_eq!(
+            std::fs::read(out_linux.join("libcublasLt.so.13")).unwrap(),
+            b"lt-bytes"
+        );
+        // The wheel's symlink entry must not have been inflated as garbage;
+        // the soname pass owns the unversioned link instead (unix hosts get
+        // the real symlink, non-unix hosts get nothing).
+        #[cfg(unix)]
+        {
+            let meta = std::fs::symlink_metadata(out_linux.join("libcublas.so")).unwrap();
+            assert!(meta.is_symlink());
+            assert_eq!(
+                std::fs::read_link(out_linux.join("libcublas.so")).unwrap(),
+                std::path::Path::new("libcublas.so.13")
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(!out_linux.join("libcublas.so").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wanted_entry_predicate_matches_walker_rules() {
+        // .alt builds are skipped; the platform extension gate applies;
+        // names arrive pre-lowercased (the walker lowercases first).
+        assert!(is_wanted_binary("cublas64_13.dll", true));
+        assert!(is_wanted_binary("cublaslt64_12.dll", true));
+        assert!(!is_wanted_binary("nvrtc64_134_0.alt.dll", true));
+        assert!(!is_wanted_binary("license.txt", true));
+        assert!(!is_wanted_binary("libcublas.so.13", true));
+        assert!(is_wanted_binary("libcublas.so.13", false));
+        assert!(is_wanted_binary("libcublaslt.so.12", false));
+        assert!(!is_wanted_binary("cublas64_13.dll", false));
     }
 }
