@@ -64,7 +64,7 @@ half = { version = "2.7.1", optional = true }
 ash = { version = "0.38", optional = true }
 # wgsl-in is required upstream: naga 30.0.1's glsl-in frontend calls
 # apply_default_interpolation, which is only compiled with spv-in/wgsl-in.
-naga = { version = "30", optional = true, features = ["glsl-in", "wgsl-in", "spv-out"] }
+naga = { version = "31", optional = true, features = ["glsl-in", "wgsl-in", "spv-out"] }
 windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
