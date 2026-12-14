@@ -921,7 +921,9 @@ pub fn dev_nvidia_users(root: &Path) -> Vec<(u32, String)> {
     let Ok(procs) = std::fs::read_dir(root.join("proc")) else {
         return out;
     };
-    let dev_prefix = root.join("dev/nvidia");
+    // `/dev/nvidia0` 的 `Path::starts_with("/dev/nvidia")` 是 false
+    // （按组件比较，`nvidia0` != `nvidia`）；必须比较父目录 + 文件名前缀。
+    let dev_dir = root.join("dev");
     for p in procs.flatten() {
         let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else {
             continue;
@@ -931,7 +933,11 @@ pub fn dev_nvidia_users(root: &Path) -> Vec<(u32, String)> {
         };
         for fd in fds.flatten() {
             if let Ok(target) = std::fs::read_link(fd.path())
-                && target.starts_with(&dev_prefix)
+                && target.parent() == Some(dev_dir.as_path())
+                && target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("nvidia"))
             {
                 let cmdline = std::fs::read_to_string(p.path().join("cmdline"))
                     .map(|c| c.split('\0').next().unwrap_or("").to_string())
