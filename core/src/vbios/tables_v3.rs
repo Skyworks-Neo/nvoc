@@ -413,7 +413,9 @@ pub struct PowerPolicyRow {
     pub minimum_raw: u32,
     pub default_raw: u32,
     pub maximum_raw: u32,
-    /// maximum 字段绝对偏移（写回参考；本 parser 只读）。
+    /// min/default/max 字段绝对偏移（写回参考）。
+    pub minimum_offset: usize,
+    pub default_offset: usize,
     pub maximum_offset: usize,
     /// true = mA（flags bit4），false = mW。
     pub unit_ma: bool,
@@ -473,6 +475,8 @@ pub fn power_policy(data: &[u8], ctx: &TableContext) -> Result<PowerPolicy, Erro
             minimum_raw: u32_at(data, row + 2)?,
             default_raw: u32_at(data, row + 6)?,
             maximum_raw: u32_at(data, row + 10)?,
+            minimum_offset: row + 2,
+            default_offset: row + 6,
             maximum_offset: row + 10,
             unit_ma: flags & 0x10 != 0,
         });
@@ -513,6 +517,101 @@ pub fn power_policy(data: &[u8], ctx: &TableContext) -> Result<PowerPolicy, Erro
         notebook,
         rows,
     })
+}
+
+/// 一条 Policies 行字段写回（`get-pwr-cur-info` 的 index）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPolicyFieldWrite {
+    pub row: usize,
+    /// `"min"` / `"default"` / `"max"`。
+    pub field: &'static str,
+    /// 字段绝对偏移。
+    pub offset: usize,
+    pub old_raw: u32,
+    pub new_raw: u32,
+}
+
+/// 定位任意 Policies 行的 min/default/max 写点（只读）。行号 = VBIOS
+/// `power_policy.rows[].row` = `get-pwr-cur-info` 的 index；值单位随行：
+/// 功率行 mW、电流行 mA（调用方把 W/A 换算成 milli）。
+///
+/// 写后三值必须满足 `min <= default <= max`（驱动一致性），否则 fail
+/// closed；只给一个字段时用其余字段的 stock 值补全再校验。
+pub fn locate_power_policy_override(
+    data: &[u8],
+    ctx: &TableContext,
+    row_index: usize,
+    minimum_milli: Option<u32>,
+    default_milli: Option<u32>,
+    maximum_milli: Option<u32>,
+) -> Result<Vec<PowerPolicyFieldWrite>, Error> {
+    let policy = power_policy(data, ctx)?;
+    let row = policy.rows.get(row_index).ok_or_else(|| {
+        Error::from(format!(
+            "vbios: power policy row {row_index} not present (0..{})",
+            policy.rows.len()
+        ))
+    })?;
+    let final_minimum = minimum_milli.unwrap_or(row.minimum_raw);
+    let final_default = default_milli.unwrap_or(row.default_raw);
+    let final_maximum = maximum_milli.unwrap_or(row.maximum_raw);
+    if final_minimum > final_default || final_default > final_maximum {
+        return Err(Error::from(format!(
+            "vbios: power policy row {row_index} would become min/default/max = \
+             {final_minimum}/{final_default}/{final_maximum} ({}); driver requires min<=default<=max",
+            if row.unit_ma { "mA" } else { "mW" }
+        )));
+    }
+    let mut writes = Vec::new();
+    for (field, offset, old, new) in [
+        ("min", row.minimum_offset, row.minimum_raw, minimum_milli),
+        (
+            "default",
+            row.default_offset,
+            row.default_raw,
+            default_milli,
+        ),
+        ("max", row.maximum_offset, row.maximum_raw, maximum_milli),
+    ] {
+        if let Some(new) = new
+            && new != old
+        {
+            writes.push(PowerPolicyFieldWrite {
+                row: row_index,
+                field,
+                offset,
+                old_raw: old,
+                new_raw: new,
+            });
+        }
+    }
+    Ok(writes)
+}
+
+/// 写一条 Policies 行的 min/default/max（原始表单位）并修复镜像校验。
+pub fn patch_power_policy_override(
+    img: &mut [u8],
+    ctx: &TableContext,
+    row_index: usize,
+    minimum_milli: Option<u32>,
+    default_milli: Option<u32>,
+    maximum_milli: Option<u32>,
+) -> Result<Vec<PowerPolicyFieldWrite>, Error> {
+    let writes = locate_power_policy_override(
+        img,
+        ctx,
+        row_index,
+        minimum_milli,
+        default_milli,
+        maximum_milli,
+    )?;
+    for write in &writes {
+        img[write.offset..write.offset + 4].copy_from_slice(&write.new_raw.to_le_bytes());
+    }
+    if !writes.is_empty() {
+        repair_legacy_image_checksum(img)?;
+    }
+    Ok(writes)
 }
 
 // ── rail 表 ─────────────────────────────────────────────────────────────
@@ -1118,6 +1217,90 @@ pub fn clock_ranges(data: &[u8], ctx: &TableContext) -> Result<Vec<ClockRange>, 
     Ok(out)
 }
 
+/// 一条 CLK_DOMAIN（GV HAL row）频率偏移范围的写点。
+///
+/// 这是 **V/F offset 的全局门**，不是 VPState P0 profile：row 0 (GPC) 的
+/// `freqDeltaMin/Max` 是 i16 MHz，原厂常见 `[0,0]`；驱动只允许运行时
+/// NVAPI/Afterburner 写落在该区间内的 offset。GV100 Tuner Studio 的
+/// `vbios_patcher.py` 同款字段（`BIT_C[2]` entry[0] GPCCLK MASTER，
+/// entry+3/+5），默认改成 ±500 MHz 后才开放运行时 V/F 偏移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockRangeDeltaPatch {
+    pub row: usize,
+    pub domain: &'static str,
+    pub minimum_offset: usize,
+    pub maximum_offset: usize,
+    pub old_min_mhz: i16,
+    pub old_max_mhz: i16,
+    pub new_min_mhz: i16,
+    pub new_max_mhz: i16,
+}
+
+/// 定位 CLK_DOMAIN delta range（不写字节；`new_*` 先填旧值）。
+pub fn locate_clock_range_delta(
+    data: &[u8],
+    ctx: &TableContext,
+    domain_index: usize,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let ranges = clock_ranges(data, ctx)?;
+    let r = ranges.get(domain_index).ok_or_else(|| {
+        Error::from(format!(
+            "vbios: clock domain {domain_index} out of range (0..{})",
+            ranges.len()
+        ))
+    })?;
+    if !r.range_stored {
+        return Err(Error::from(format!(
+            "vbios: clock domain {domain_index} ({}) does not store a delta range on this image",
+            r.domain
+        )));
+    }
+    Ok(ClockRangeDeltaPatch {
+        row: r.row,
+        domain: r.domain,
+        minimum_offset: r.minimum_offset,
+        maximum_offset: r.maximum_offset,
+        old_min_mhz: r.minimum_mhz,
+        old_max_mhz: r.maximum_mhz,
+        new_min_mhz: r.minimum_mhz,
+        new_max_mhz: r.maximum_mhz,
+    })
+}
+
+/// 计划一次 CLK_DOMAIN delta range 写入（不落字节）。
+pub fn plan_clock_range_delta(
+    data: &[u8],
+    ctx: &TableContext,
+    domain_index: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let mut p = locate_clock_range_delta(data, ctx, domain_index)?;
+    if min_mhz > max_mhz {
+        return Err(Error::from(format!(
+            "vbios: vf offset range min {min_mhz} > max {max_mhz} (encoded as i16 MHz)"
+        )));
+    }
+    p.new_min_mhz = min_mhz;
+    p.new_max_mhz = max_mhz;
+    Ok(p)
+}
+
+/// 写入 CLK_DOMAIN delta range（两个 i16 MHz）+ 修复链上每个镜像的校验。
+pub fn patch_clock_range_delta(
+    img: &mut [u8],
+    ctx: &TableContext,
+    domain_index: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let p = plan_clock_range_delta(img, ctx, domain_index, min_mhz, max_mhz)?;
+    img[p.minimum_offset..p.minimum_offset + 2].copy_from_slice(&min_mhz.to_le_bytes());
+    img[p.maximum_offset..p.maximum_offset + 2].copy_from_slice(&max_mhz.to_le_bytes());
+    crate::vbios::image_chain::repair_image_checksums(img)?;
+    Ok(p)
+}
+
 // ── 风扇表 ──────────────────────────────────────────────────────────────
 
 /// 风扇策略条目曲线（entry +14 起）。
@@ -1413,6 +1596,1021 @@ pub fn detect_family(data: &[u8]) -> Option<(Family, bool)> {
     inferred.map(|f| (f, true))
 }
 
+// ── 电压墙（3x：REL/ALT/OV/VMIN 全 role × VFE 方程）─────────────────────
+//
+// 与 GB20x（gb20x::voltage_walls）同语义：rail 行 u8 选择器 → VFE 方程
+// （Ada 25B u16 链 / Ampere·Turing 24B u8 链）；kind@+0、min 钳@+3、
+// max 钳@+7、常数@+11、单位码@+23&0xF（2=µV）。
+
+/// 一面 3x 电压墙（与 gb20x::Gb20xVoltageWall 同形；独立定义避免模块环）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoltageWall3x {
+    pub rail_name: &'static str,
+    pub rail_index: usize,
+    /// rel/alt/ov/vmin/vmin-info。
+    pub role_name: &'static str,
+    pub selector_offset: usize,
+    pub selector_raw: u16,
+    pub absent: bool,
+    pub equation_offset: Option<usize>,
+    pub equation_kind_raw: Option<u8>,
+    pub clamp_uv: Option<(f32, f32)>,
+    pub constant_uv: Option<f32>,
+    pub tree_state: Option<&'static str>,
+    pub pinned_uv: Option<f32>,
+    pub minimum_offset: Option<usize>,
+    pub maximum_offset: Option<usize>,
+    pub constant_offset: Option<usize>,
+    pub editable_ceiling: bool,
+}
+
+fn wall_role_name(role: RailRole) -> &'static str {
+    match role {
+        RailRole::Rel => "rel",
+        RailRole::Alt => "alt",
+        RailRole::Ov => "ov",
+        RailRole::VminEvaluated => "vmin",
+        RailRole::VminInfo => "vmin-info",
+        RailRole::Boot => "boot",
+    }
+}
+
+/// 全 rail × 全 role 电压墙（3x 族）。
+pub fn voltage_walls(data: &[u8], ctx: &TableContext) -> Result<Vec<VoltageWall3x>, Error> {
+    let table = rails(data, ctx)?;
+    let vfe_table = vfe(data, ctx)?;
+    let mut out = Vec::new();
+    for row in &table.rows {
+        for (role, offset, raw) in &row.selectors {
+            let absent = *raw == 0xFFFF;
+            let mut w = VoltageWall3x {
+                rail_name: row.name,
+                rail_index: row.index,
+                role_name: wall_role_name(*role),
+                selector_offset: *offset,
+                selector_raw: *raw,
+                absent,
+                equation_offset: None,
+                equation_kind_raw: None,
+                clamp_uv: None,
+                constant_uv: None,
+                tree_state: None,
+                pinned_uv: None,
+                minimum_offset: None,
+                maximum_offset: None,
+                constant_offset: None,
+                editable_ceiling: false,
+            };
+            if !absent {
+                let at = vfe_table.equations_base + usize::from(*raw) * vfe_table.equation_size;
+                if let Some(equation) = vfe_table.equation(*raw) {
+                    w.equation_offset = Some(at);
+                    w.equation_kind_raw = Some(equation.kind_raw);
+                    // 非电压输出（单位码 != 2）：不视为墙（如 Turing 的 boot/
+                    // margin 方程族），保留 kind/偏移供诊断。
+                    if equation.output_unit != 2 {
+                        out.push(w);
+                        continue;
+                    }
+                    // 电压合理域门：非电压量纲却带电压单位码的奇异方程
+                    // （Turing boot 1.79e-20 mV 实测）不当作墙。
+                    if let Some((_, hi)) = equation.clamp
+                        && !(50_000.0..=3_000_000.0).contains(&hi)
+                    {
+                        out.push(w);
+                        continue;
+                    }
+                    w.clamp_uv = equation.clamp;
+                    w.minimum_offset = Some(at + 3);
+                    w.maximum_offset = Some(at + 7);
+                    w.constant_offset = Some(at + 11);
+                    w.constant_uv = crate::vbios::vfe::constant_equation_uv(equation);
+                    if matches!(equation.kind_raw, 2 | 3)
+                        && equation.next.is_none()
+                        && let Some((lo, hi)) = equation.clamp
+                        && lo.is_finite()
+                        && hi.is_finite()
+                    {
+                        if lo == hi && (f64::from(lo) - f64::from(lo).round()).abs() < 1.0 {
+                            w.tree_state = Some("pinned");
+                            w.pinned_uv = Some(lo);
+                        } else {
+                            w.tree_state = Some("stock");
+                        }
+                    }
+                    let allowed = match role {
+                        RailRole::Rel => matches!(equation.kind_raw, 1 | 7),
+                        RailRole::Alt | RailRole::Ov | RailRole::VminEvaluated => {
+                            equation.kind_raw == 1
+                        }
+                        _ => false,
+                    };
+                    w.editable_ceiling =
+                        allowed && equation.output_unit == 2 && w.clamp_uv.is_some();
+                }
+            }
+            out.push(w);
+        }
+    }
+    Ok(out)
+}
+
+/// 一面被改写的 3x 电压墙（回显）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoltageWallPatch3x {
+    pub rail_name: &'static str,
+    pub role_name: &'static str,
+    pub writes: Vec<(usize, f32)>,
+    pub old_clamp_uv: Option<(f32, f32)>,
+    pub old_constant_uv: Option<f32>,
+}
+
+/// 定位 3x 电压墙写入点（只读；常数墙三点 / 曲线墙 max 钳）。
+pub fn locate_voltage_wall_writes(
+    data: &[u8],
+    ctx: &TableContext,
+    role: RailRole,
+    millivolts: f64,
+) -> Result<Vec<VoltageWallPatch3x>, Error> {
+    let table = rails(data, ctx)?;
+    let vfe_table = vfe(data, ctx)?;
+    let value_uv = (millivolts * 1000.0) as f32;
+    if !value_uv.is_finite() || value_uv <= 0.0 {
+        return Err(Error::from("vbios: voltage must be a positive number"));
+    }
+    let mut out = Vec::new();
+    for row in &table.rows {
+        let Some((_, _, sel_raw)) = row
+            .selectors
+            .iter()
+            .find(|(r, _, _)| *r == role)
+            .map(|(r, o, v)| (*r, *o, *v))
+        else {
+            continue;
+        };
+        if sel_raw == 0xFFFF {
+            continue;
+        }
+        let at = vfe_table.equations_base + usize::from(sel_raw) * vfe_table.equation_size;
+        if at + vfe_table.equation_size > data.len() {
+            return Err(Error::from("vbios: rail equation outside image"));
+        }
+        let equation = vfe_table
+            .equation(sel_raw)
+            .ok_or_else(|| Error::from("vbios: selector outside equation table"))?;
+        if equation.output_unit != 2 {
+            return Err(Error::from("vbios: wall equation output is not voltage µV"));
+        }
+        let Some((lo, hi)) = equation.clamp else {
+            return Err(Error::from("vbios: wall equation has no clamp"));
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(Error::from("vbios: wall equation clamp is not finite"));
+        }
+        let is_constant = crate::vbios::vfe::constant_equation_uv(equation).is_some();
+        let mut writes = Vec::new();
+        if is_constant {
+            for off in [at + 3, at + 7, at + 11] {
+                writes.push((off, value_uv));
+            }
+        } else {
+            // 无 clamp（用户裁定）：min<=value 的值序约束撤除，写用户要的值。
+            writes.push((at + 7, value_uv));
+        }
+        out.push(VoltageWallPatch3x {
+            rail_name: row.name,
+            role_name: wall_role_name(role),
+            writes,
+            old_clamp_uv: Some((lo, hi)),
+            old_constant_uv: crate::vbios::vfe::constant_equation_uv(equation),
+        });
+    }
+    if out.is_empty() {
+        return Err(Error::from(format!(
+            "vbios: no rail carries a {} wall on this image",
+            wall_role_name(role)
+        )));
+    }
+    Ok(out)
+}
+
+/// 就地应用（整镜像车道）：写字节 + 所在镜像加性校验归零。
+pub fn patch_voltage_wall_millivolts(
+    img: &mut [u8],
+    ctx: &TableContext,
+    role: RailRole,
+    millivolts: f64,
+) -> Result<Vec<VoltageWallPatch3x>, Error> {
+    let patches = locate_voltage_wall_writes(img, ctx, role, millivolts)?;
+    for p in &patches {
+        for (off, uv) in &p.writes {
+            img[*off..*off + 4].copy_from_slice(&uv.to_le_bytes());
+        }
+    }
+    repair_legacy_image_checksum(img)?;
+    Ok(patches)
+}
+
+// ── 3x surfaces（vix tables.py 剩余面：热策略/出厂时钟/PERF_CF/LPWR/
+//    DRAM 点/GPC 曲线/运行时功率槽/override profiles）────────────────────
+//
+// 与 GB20x（gb20x_surfaces）同形；差异全在 vix 常量：
+//   thermal：turing/ampere 头 0x0A、ada 0x0B，条目 0x28，≤16 条
+//   factory：Turing 头 6B（10 06 05 02 05 02）、Ampere/Ada 7B（尾 00/01）
+//   perf_cf：控制器 v0x10 头 6B、条目 24|28|32|49B（byte0..22 同位）
+//   lpwr：gr_pg(0x80,10,5,u32) ms(0x84,7,15,u32) gr_rg(0xD4,9,1,u8)
+//         difr(0xE8,11,17,u32)，≤5 条
+//   dram/gpc：Ada/Ampere v0x40（Turing v0x35 未审）
+//   profiles：P+0xF4 头 (10 0a 05 04 07 08 01 10 09 08)，Ada-only 非空
+
+/// 一条 3x 热策略条目。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalPolicyEntry3x {
+    pub index: usize,
+    pub offset: usize,
+    pub policy_class: u8,
+    pub byte1: u8,
+    pub temperatures_raw: [i16; 3],
+}
+
+/// 3x 热策略表（P+0x50 v0x10；无引用 → None）。
+pub fn thermal_policies(
+    data: &[u8],
+    ctx: &TableContext,
+) -> Result<Option<Vec<ThermalPolicyEntry3x>>, Error> {
+    let Ok(at) = ctx.read(data, b'P', 0x50, 16) else {
+        return Ok(None);
+    };
+    let (ver, hs, es, count) = (
+        data[at],
+        usize::from(data[at + 1]),
+        usize::from(data[at + 2]),
+        usize::from(data[at + 3]),
+    );
+    let hs_want = match ctx.family {
+        Family::Ada => 0x0B,
+        _ => 0x0A,
+    };
+    if ver != 0x10 || hs != hs_want || es != 0x28 || count == 0 || count > 16 {
+        return Err(Error::from("vbios: unsupported thermal policy table"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let e = at + hs + es * i;
+        out.push(ThermalPolicyEntry3x {
+            index: i,
+            offset: e,
+            policy_class: data[e],
+            byte1: data[e + 1],
+            temperatures_raw: [
+                i16::from_le_bytes([data[e + 2], data[e + 3]]),
+                i16::from_le_bytes([data[e + 4], data[e + 5]]),
+                i16::from_le_bytes([data[e + 6], data[e + 7]]),
+            ],
+        });
+    }
+    Ok(Some(out))
+}
+
+/// 一条出厂时钟条目。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoryClockEntry3x {
+    pub index: usize,
+    pub offset: usize,
+    pub flag: u8,
+    pub khz: i64,
+}
+
+/// 3x 出厂时钟记录（P+0x98；头不合 → None=未审）。
+#[allow(clippy::type_complexity)]
+pub fn factory_clocks(
+    data: &[u8],
+    ctx: &TableContext,
+) -> Result<Option<(Vec<FactoryClockEntry3x>, Vec<FactoryClockEntry3x>)>, Error> {
+    let Ok(at) = ctx.read(data, b'P', 0x98, 16) else {
+        return Ok(None);
+    };
+    let hs = usize::from(data[at + 1]);
+    let turing = ctx.family == Family::Turing;
+    let ok = if turing {
+        hs == 6 && data[at..at + 6] == [0x10, 6, 5, 2, 5, 2]
+    } else {
+        hs == 7 && data[at..at + 6] == [0x10, 7, 5, 2, 5, 2] && matches!(data[at + 6], 0 | 1)
+    };
+    if !ok {
+        return Ok(None); // 未审头：不解读条目
+    }
+    let mut offsets = Vec::new();
+    let mut clocks = Vec::new();
+    for i in 0..2 {
+        offsets.push(FactoryClockEntry3x {
+            index: i,
+            offset: at + hs + 5 * i,
+            flag: data[at + hs + 5 * i],
+            khz: i64::from(u32_at(data, at + hs + 5 * i + 1)? as i32),
+        });
+        clocks.push(FactoryClockEntry3x {
+            index: i,
+            offset: at + hs + 10 + 5 * i,
+            flag: data[at + hs + 10 + 5 * i],
+            khz: i64::from(u32_at(data, at + hs + 10 + 5 * i + 1)?),
+        });
+    }
+    Ok(Some((offsets, clocks)))
+}
+
+// ── 温度墙 / 出厂时钟 patch（3x 写面：热墙与 P0 频率的 vBIOS 源头）──
+
+/// 一条热策略温度墙写点。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalTempPatch {
+    pub entry_index: usize,
+    /// (镜像内偏移, 旧值, 新值) ×3。
+    pub writes: Vec<(usize, i16, i16)>,
+}
+
+/// 修复链上每个 PCIR/NPDS 镜像的加性校验（patch 车道共用收尾）。
+fn repair_legacy_image_checksum(img: &mut [u8]) -> Result<(), Error> {
+    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
+}
+
+/// 3x 热策略温度墙写：条目 `entry_index` 的三温度（1/32 ℃ i16 LE，位于
+/// entry+2/+4/+6）全部改写。定位复用 [`thermal_policies`]；写后修复镜像
+/// 加性校验。**驱动节流墙源头**——TU106 样本 #0 class1 [89/89/89] = 主
+/// 温度墙，#2 class1 [81/65/88] = 三阈值策略（慢降/睡眠/关断族）。
+pub fn patch_thermal_policy_temps_3x(
+    img: &mut [u8],
+    ctx: &TableContext,
+    entry_index: usize,
+    temps_raw: [i16; 3],
+) -> Result<ThermalTempPatch, Error> {
+    let entries = thermal_policies(img, ctx)?
+        .ok_or_else(|| Error::from("vbios: thermal policy table not present"))?;
+    let e = entries
+        .iter()
+        .find(|e| e.index == entry_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: thermal policy entry {entry_index} not found (populated: {})",
+                entries
+                    .iter()
+                    .map(|x| x.index.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        })?;
+    let mut writes = Vec::with_capacity(3);
+    for (i, raw) in temps_raw.iter().enumerate() {
+        let off = e.offset + 2 + 2 * i;
+        let old = i16::from_le_bytes([img[off], img[off + 1]]);
+        writes.push((off, old, *raw));
+        img[off..off + 2].copy_from_slice(&raw.to_le_bytes());
+    }
+    repair_legacy_image_checksum(img)?;
+    Ok(ThermalTempPatch {
+        entry_index,
+        writes,
+    })
+}
+
+/// 一条出厂时钟写点。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoryClockPatch {
+    /// false = offsets 表（i32 出厂偏移），true = clocks 表（u32 频率）。
+    pub is_clock: bool,
+    pub entry_index: usize,
+    /// kHz 值域的镜像内偏移（旗标字节后）。
+    pub offset: usize,
+    pub old_khz: i64,
+    pub new_khz: i64,
+}
+
+/// 3x 出厂时钟写：`clocks`（is_clock=true）/`offsets`（false）表条目
+/// `entry_index`（0..2）的 kHz 改写（旗标字节保留，值域 = 旗标后 u32/i32
+/// LE）。**卡面标称 boost 的源头**——TU106 样本 clocks[1] = 1650000 kHz =
+/// 1650 MHz boost；服务器卡 P0 频率上限的第一序 patch 面。定位复用
+/// [`factory_clocks`]（头不合 = None = 未审，拒绝盲写）。
+pub fn patch_factory_clock_3x(
+    img: &mut [u8],
+    ctx: &TableContext,
+    is_clock: bool,
+    entry_index: usize,
+    khz: i64,
+) -> Result<FactoryClockPatch, Error> {
+    let (offsets, clocks) = factory_clocks(img, ctx)?.ok_or_else(|| {
+        Error::from("vbios: factory clock record not present or header unaudited")
+    })?;
+    let entries = if is_clock { &clocks } else { &offsets };
+    let e = entries
+        .iter()
+        .find(|e| e.index == entry_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: factory clock entry {entry_index} not found (0..{})",
+                entries.len()
+            ))
+        })?;
+    let off = e.offset + 1;
+    img[off..off + 4].copy_from_slice(&(khz as u32).to_le_bytes());
+    repair_legacy_image_checksum(img)?;
+    Ok(FactoryClockPatch {
+        is_clock,
+        entry_index,
+        offset: off,
+        old_khz: e.khz,
+        new_khz: khz,
+    })
+}
+
+/// PERF_CF 控制器行（3x；字节 0..22 各条目尺寸同位）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerfCfController3x {
+    pub index: usize,
+    pub offset: usize,
+    pub kind: u8,
+    pub target_raw: u32,
+    pub jump_raw: u32,
+    pub domain: u8,
+    pub hysteresis_up: u8,
+    pub hysteresis_down: u8,
+}
+
+/// PERF_CF 策略行（与 GB20x 同形）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerfCfPolicy3x {
+    pub index: usize,
+    pub offset: usize,
+    pub flags: u8,
+    pub kind: u8,
+    pub active: bool,
+    pub conflicts: u32,
+    pub controllers: u32,
+}
+
+/// 3x PERF_CF 控制器（P+0xa8）+ 策略（P+0xac）。
+#[allow(clippy::type_complexity)]
+pub fn perf_cf(
+    data: &[u8],
+    ctx: &TableContext,
+) -> Result<Option<(Vec<PerfCfController3x>, Vec<PerfCfPolicy3x>)>, Error> {
+    let (Ok(ca), Ok(pa)) = (ctx.read(data, b'P', 0xA8, 8), ctx.read(data, b'P', 0xAC, 8)) else {
+        return Ok(None);
+    };
+    let (ver, hs, es, count) = (
+        data[ca],
+        usize::from(data[ca + 1]),
+        usize::from(data[ca + 2]),
+        usize::from(data[ca + 3]),
+    );
+    if ver != 0x10 || hs != 6 || !matches!(es, 24 | 28 | 32 | 49) || count < 3 {
+        return Err(Error::from("vbios: unsupported PERF_CF controller table"));
+    }
+    let mut controllers = Vec::new();
+    for i in 0..count {
+        let e = ca + hs + es * i;
+        controllers.push(PerfCfController3x {
+            index: i,
+            offset: e,
+            kind: data[e] & 0x0F,
+            target_raw: u32_at(data, e + 3)?,
+            jump_raw: u32_at(data, e + 7)?,
+            domain: data[e + 19],
+            hysteresis_up: data[e + 20],
+            hysteresis_down: data[e + 21],
+        });
+    }
+    let (pver, phs, pes, pcount) = (
+        data[pa],
+        usize::from(data[pa + 1]),
+        usize::from(data[pa + 2]),
+        usize::from(data[pa + 3]),
+    );
+    if (pver, phs, pes) != (0x10, 5, 10) || pcount == 0 || data[pa + 4] != 0 {
+        return Err(Error::from("vbios: unsupported PERF_CF policy table"));
+    }
+    let mut policies = Vec::new();
+    for i in 0..pcount {
+        let e = pa + phs + pes * i;
+        policies.push(PerfCfPolicy3x {
+            index: i,
+            offset: e,
+            flags: data[e],
+            kind: data[e] & 0x0F,
+            active: data[e] & 0x80 != 0,
+            conflicts: u32_at(data, e + 2)?,
+            controllers: u32_at(data, e + 6)?,
+        });
+    }
+    Ok(Some((controllers, policies)))
+}
+
+/// 一张 3x LPWR 特性表。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpwrTable3x {
+    pub name: &'static str,
+    pub offset: usize,
+    pub entries: Vec<u64>,
+}
+
+const LPWR_TABLES_3X: [(&str, usize, usize, usize, usize); 4] = [
+    ("gr_pg", 0x80, 10, 5, 4),
+    ("ms", 0x84, 7, 15, 4),
+    ("gr_rg", 0xD4, 9, 1, 1),
+    ("difr", 0xE8, 11, 17, 4),
+];
+
+/// 3x LPWR 表族（未引用 → 不在返回里；Turing 自然只出 gr_pg/ms）。
+pub fn lpwr_tables(data: &[u8], ctx: &TableContext) -> Result<Vec<LpwrTable3x>, Error> {
+    let mut out = Vec::new();
+    for (name, bit_off, hs, es, word) in LPWR_TABLES_3X {
+        let Ok(at) = ctx.read(data, b'P', bit_off, 8) else {
+            continue;
+        };
+        if u32_at(data, at)? == 0 {
+            continue;
+        }
+        let count = usize::from(data[at + 3]);
+        if data[at] != 0x10
+            || usize::from(data[at + 1]) != hs
+            || usize::from(data[at + 2]) != es
+            || count == 0
+            || count > 5
+        {
+            return Err(Error::from(format!("vbios: unsupported LPWR {name} table")));
+        }
+        let mut entries = Vec::new();
+        for i in 0..count {
+            let e = at + hs + es * i;
+            entries.push(match word {
+                1 => u64::from(*data.get(e).ok_or("vbios: oob")?),
+                _ => u64::from(u32_at(data, e)?),
+            });
+        }
+        out.push(LpwrTable3x {
+            name,
+            offset: at,
+            entries,
+        });
+    }
+    Ok(out)
+}
+
+/// 3x DRAM 点（Ada/Ampere 时钟编程 v0x40；Turing v0x35 未审）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DramPoint3x {
+    pub index: usize,
+    pub offset: usize,
+    pub flags: u8,
+    pub mhz: u16,
+}
+
+pub fn dram_points(data: &[u8], ctx: &TableContext) -> Result<Vec<DramPoint3x>, Error> {
+    if ctx.family == Family::Turing {
+        return Err(Error::from(
+            "vbios: DRAM points are Ada/Ampere-only (v0x35 unreviewed)",
+        ));
+    }
+    let ranges = clock_ranges(data, ctx)?;
+    let dram = ranges
+        .iter()
+        .find(|r| r.domain == "DRAM")
+        .ok_or("vbios: no DRAM clock row")?;
+    let row = dram.minimum_offset - 3;
+    let (first, last) = (usize::from(data[row + 1]), usize::from(data[row + 2]));
+    let at = ctx.read(data, b'C', 0x0C, 8)?;
+    if data[at] != 0x40 {
+        return Err(Error::from("vbios: unsupported clock programming version"));
+    }
+    let (hs, size, count, c1, s1, c2, s2) = (
+        usize::from(data[at + 1]),
+        usize::from(data[at + 2]),
+        usize::from(data[at + 3]),
+        usize::from(data[at + 4]),
+        usize::from(data[at + 5]),
+        usize::from(data[at + 6]),
+        usize::from(data[at + 7]),
+    );
+    let stride = size + c1 * s1 + c2 * s2;
+    if !(first <= last && last < count && last - first >= 2) {
+        return Err(Error::from("vbios: unsupported DRAM programming entries"));
+    }
+    let mut out = Vec::new();
+    let mut prev: Option<u16> = None;
+    for i in first..=last {
+        let e = at + hs + stride * i;
+        let flags = data[e];
+        let mhz = u16_at(data, e + 1)?;
+        if !matches!(flags, 0x03 | 0x13) {
+            return Err(Error::from("vbios: DRAM point flag outside reviewed shape"));
+        }
+        if prev.is_some_and(|p| mhz <= p) {
+            return Err(Error::from("vbios: DRAM points not strictly rising"));
+        }
+        prev = Some(mhz);
+        out.push(DramPoint3x {
+            index: i,
+            offset: e,
+            flags,
+            mhz,
+        });
+    }
+    Ok(out)
+}
+
+/// GPC 曲线偏移槽（3x；Ada 条目 15B root@+3|+13<<8、Ampere 13B root@+3）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpcCurveSlot3x {
+    pub root: u16,
+    pub root_offset: usize,
+    pub slot: Option<u16>,
+    pub slot_offset: Option<usize>,
+    pub current_mhz: i32,
+}
+
+pub fn gpc_curve(data: &[u8], ctx: &TableContext) -> Result<GpcCurveSlot3x, Error> {
+    if ctx.family == Family::Turing {
+        return Err(Error::from("vbios: GPC curve offset is Ada/Ampere-only"));
+    }
+    let ranges = clock_ranges(data, ctx)?;
+    let gpc = ranges
+        .iter()
+        .find(|r| r.domain == "GPC")
+        .ok_or("vbios: no GPC clock row")?;
+    let row = gpc.minimum_offset - 3;
+    let (first, last) = (usize::from(data[row + 1]), usize::from(data[row + 2]));
+    let at = ctx.read(data, b'C', 0x0C, 8)?;
+    let (hs, size, count, c1, s1, c2, s2) = (
+        usize::from(data[at + 1]),
+        usize::from(data[at + 2]),
+        usize::from(data[at + 3]),
+        usize::from(data[at + 4]),
+        usize::from(data[at + 5]),
+        usize::from(data[at + 6]),
+        usize::from(data[at + 7]),
+    );
+    let stride = size + c1 * s1 + c2 * s2;
+    if data[at] != 0x40 || hs != 8 || !matches!(size, 13 | 15) || first != last || first >= count {
+        return Err(Error::from("vbios: unreviewed GPC clock programming entry"));
+    }
+    let root_of = |i: usize| -> Result<u16, Error> {
+        let e = at + hs + stride * i;
+        Ok(u16::from(data[e + 3])
+            | if size == 15 {
+                u16::from(data[e + 13]) << 8
+            } else {
+                0
+            })
+    };
+    let root = root_of(first)?;
+    for i in 0..count {
+        if i != first && data[at + hs + stride * i] & 0x0F == 1 && root_of(i)? == root {
+            return Err(Error::from(
+                "vbios: another programming entry names the GPC root",
+            ));
+        }
+    }
+    let vfe_at = ctx.read(data, b'P', 0x20, 16)?;
+    let esize = usize::from(data[vfe_at + 4]);
+    // 链接字节宽（非"是否为 25"）：24B/Ampere 为 u8（哨兵 0xFF），
+    // 25B/Ada 为 u16（哨兵 0xFFFF）。
+    let width = match esize {
+        24 => 1,
+        25 => 2,
+        _ => return Err(Error::from("vbios: unreviewed VFE equation size")),
+    };
+    let vcount = u16::from(data[vfe_at + 5])
+        | if width == 2 {
+            u16::from(data[vfe_at + 10]) << 8
+        } else {
+            0
+        };
+    let base = vfe_at
+        + usize::from(data[vfe_at + 1])
+        + usize::from(data[vfe_at + 2]) * usize::from(data[vfe_at + 3]);
+    let none = ((1u32 << (8 * width)) - 1) as u16;
+    let mut refs = vec![0usize; usize::from(vcount)];
+    for i in 0..vcount {
+        let e = data
+            .get(base + esize * usize::from(i)..base + esize * usize::from(i) + esize)
+            .ok_or("vbios: oob")?;
+        if !matches!(e[0], 0 | 1 | 2 | 3 | 4 | 7) {
+            return Err(Error::from("vbios: unreviewed VFE equation kind"));
+        }
+        if e[0] == 0 {
+            continue;
+        }
+        let high = |k: usize| -> u16 {
+            if width == 2 {
+                u16::from(e[k + 4]) << 8
+            } else {
+                0
+            }
+        };
+        let mut links = vec![(u16::from(e[2]) | high(2))];
+        match e[0] {
+            2 => links.extend([u16::from(e[11]) | high(11), u16::from(e[12]) | high(12)]),
+            3 => {
+                links.extend([u16::from(e[15]) | high(15), u16::from(e[16]) | high(16)]);
+                if e[23] & 0x10 != 0 {
+                    links.push(u16::from(e[11]) | u16::from(e[12]) << 8);
+                }
+            }
+            _ => {}
+        }
+        for x in links {
+            if x != none
+                && let Some(slot) = refs.get_mut(usize::from(x))
+            {
+                *slot += 1;
+            }
+        }
+    }
+    if usize::from(root) >= usize::from(vcount) {
+        return Err(Error::from("vbios: GPC root outside the VFE table"));
+    }
+    let rat = base + esize * usize::from(root);
+    let e = &data[rat..rat + esize];
+    if e[0] != 3 || e[23] & 0x0F != 1 || refs[usize::from(root)] != 0 {
+        return Err(Error::from("vbios: unreviewed GPC root equation"));
+    }
+    let nxt = u16::from(e[2])
+        | if width == 2 {
+            u16::from(e[esize - 1]) << 8
+        } else {
+            0
+        };
+    let (slot, current) = if nxt == none {
+        let slot = (0..vcount).find(|&i| data[base + esize * usize::from(i)] == 0);
+        (slot, 0)
+    } else {
+        let next = usize::from(nxt);
+        if next >= refs.len() {
+            return Err(Error::from("vbios: GPC root links outside the VFE table"));
+        }
+        let s = base + esize * next;
+        let value = f32::from_le_bytes(
+            data.get(s + 11..s + 15)
+                .ok_or("vbios: oob")?
+                .try_into()
+                .unwrap(),
+        );
+        if refs[next] != 1 || !value.is_finite() || value != value.trunc() || value.abs() > 500.0 {
+            return Err(Error::from(
+                "vbios: GPC root links non-offset-shape equation",
+            ));
+        }
+        (Some(nxt), value as i32)
+    };
+    Ok(GpcCurveSlot3x {
+        root,
+        root_offset: rat,
+        slot,
+        slot_offset: slot.map(|x| base + esize * usize::from(x)),
+        current_mhz: current,
+    })
+}
+
+/// 3x 运行时功率限开关槽（turing/ampere 笔记本；P 头 +10）。
+pub fn runtime_limit_slot(
+    data: &[u8],
+    ctx: &TableContext,
+) -> Result<Option<(usize, usize, u8)>, Error> {
+    if ctx.family == Family::Ada {
+        return Ok(None);
+    }
+    let policy = power_policy(data, ctx)?;
+    if !policy.notebook {
+        return Ok(None);
+    }
+    // TGP 行必须是首个 class-1 行（R525 语义）。
+    let rows = &policy.rows;
+    if policy.tgp_index >= rows.len() || rows[policy.tgp_index].kind != 1 {
+        return Ok(None);
+    }
+    if rows.iter().take(policy.tgp_index).any(|r| r.kind == 1) {
+        return Ok(None);
+    }
+    let at = ctx.read(data, b'P', 0x2C, 16)? + 10;
+    Ok(Some((at, policy.tgp_index, u8::from(data[at] != 0xFF))))
+}
+
+/// 一条 3x override profile 条目。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerProfileEntry3x {
+    pub policy: usize,
+    /// "maximum" | "default"。
+    pub field: &'static str,
+    pub value_raw: u32,
+    pub value_offset: usize,
+}
+
+/// 3x override profile（P+0xF4；非空仅 Ada 已审，其余族非空报错）。
+pub fn power_profiles(
+    data: &[u8],
+    ctx: &TableContext,
+) -> Result<Vec<Vec<PowerProfileEntry3x>>, Error> {
+    let entry = ctx.bit.token(b'P').ok_or("vbios: no BIT P token")?;
+    if usize::from(entry.size) < 0xF8 {
+        return Ok(Vec::new());
+    }
+    let at = ctx.read(data, b'P', 0xF4, 16)?;
+    if data[at..at + 10] != [0x10, 0x0a, 0x05, 0x04, 0x07, 0x08, 0x01, 0x10, 0x09, 0x08] {
+        return Err(Error::from("vbios: unvalidated power profile header"));
+    }
+    if !data[at + 0xFE..at + 0xFE + 16 * 0x49]
+        .iter()
+        .any(|&b| b != 0)
+        && ctx.family != Family::Ada
+    {
+        return Ok(Vec::new());
+    }
+    let count = power_policy(data, ctx)?.rows.len();
+    let mut out = Vec::new();
+    for i in 0..16usize {
+        let row = at + 0xFE + i * 0x49;
+        if !data[row..row + 0x49].iter().any(|&b| b != 0) {
+            continue;
+        }
+        if data[row] != 1 {
+            return Err(Error::from("vbios: unsupported override profile flag"));
+        }
+        let mut entries = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ended = false;
+        for j in 0..8usize {
+            let e = row + 1 + j * 9;
+            if !data[e..e + 9].iter().any(|&b| b != 0) {
+                ended = true;
+                continue;
+            }
+            let selector = u32_at(data, e + 1)?;
+            let value = u32_at(data, e + 5)?;
+            let (policy, field) = ((selector & 0xFF) as usize, (selector >> 8) as usize);
+            let field_name = match field {
+                0 => "maximum",
+                1 => "default",
+                _ => {
+                    return Err(Error::from("vbios: unsupported override profile field"));
+                }
+            };
+            if ended || data[e] != 1 || policy >= count || !seen.insert((policy, field)) {
+                return Err(Error::from("vbios: unsupported override profile entry"));
+            }
+            entries.push(PowerProfileEntry3x {
+                policy,
+                field: field_name,
+                value_raw: value,
+                value_offset: e + 5,
+            });
+        }
+        if entries.is_empty() {
+            return Err(Error::from("vbios: override profile without entries"));
+        }
+        out.push(entries);
+    }
+    Ok(out)
+}
+
+/// 风扇强制曲线写点（3x；与 GB20x 同形，曲线基址含 Turing shift）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanForcePatch {
+    pub channel: usize,
+    pub writes: Vec<(usize, u16, u16)>,
+}
+
+/// 3x 风扇强制最大散热写（语义同 gb20x_surfaces::patch_fan_force；定位
+/// 复用 [`fan_tables`]，曲线基址 = FanChannelRow.policy_offset）。零转速
+/// 随首点 RPM>0 自动消失。
+pub fn patch_fan_force(
+    img: &mut [u8],
+    ctx: &TableContext,
+    channel: usize,
+    level: Option<u8>,
+    rpm: Option<u16>,
+) -> Result<FanForcePatch, Error> {
+    let report = fan_tables(img, ctx)?
+        .ok_or_else(|| Error::from("vbios: fan tables not present (no GPU-driven fan)"))?;
+    let r = report
+        .rows
+        .iter()
+        .find(|r| r.index == channel)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: fan channel {channel} not found (channels: {})",
+                report
+                    .rows
+                    .iter()
+                    .map(|x| x.index.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        })?;
+    let level = level.unwrap_or(r.level_maximum);
+    let rpm = rpm.unwrap_or(r.rpm_maximum);
+    let mut writes = Vec::new();
+    for i in 0..3 {
+        let off = r.policy_offset + 14 + i;
+        let old = u16::from(img[off]);
+        writes.push((off, old, u16::from(level)));
+        img[off] = level;
+    }
+    for i in 0..3 {
+        let off = r.policy_offset + 20 + 4 * i;
+        let old = u16_at(img, off)?;
+        writes.push((off, old, rpm));
+        img[off..off + 2].copy_from_slice(&rpm.to_le_bytes());
+    }
+    if r.rpm_maximum < rpm {
+        let off = r.cooler_offset + 16;
+        writes.push((off, r.rpm_maximum, rpm));
+        img[off..off + 2].copy_from_slice(&rpm.to_le_bytes());
+    }
+    repair_legacy_image_checksum(img)?;
+    Ok(FanForcePatch { channel, writes })
+}
+
+/// PERF_CF 控制器 target 写点（3x；raw 值域随 kind）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerfCfTargetPatch {
+    pub controller_index: usize,
+    pub offset: usize,
+    pub old_raw: u32,
+    pub new_raw: u32,
+}
+
+/// 3x PERF_CF 控制器 target_raw 写（u32 LE @entry+3）。定位复用
+/// [`perf_cf`]。
+pub fn patch_perf_cf_target_3x(
+    img: &mut [u8],
+    ctx: &TableContext,
+    controller_index: usize,
+    target_raw: u32,
+) -> Result<PerfCfTargetPatch, Error> {
+    let (controllers, _) = perf_cf(img, ctx)?
+        .ok_or_else(|| Error::from("vbios: PERF_CF tables not present or header unaudited"))?;
+    let c = controllers
+        .iter()
+        .find(|c| c.index == controller_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: PERF_CF controller {controller_index} not found (0..{})",
+                controllers.len()
+            ))
+        })?;
+    let off = c.offset + 3;
+    img[off..off + 4].copy_from_slice(&target_raw.to_le_bytes());
+    repair_legacy_image_checksum(img)?;
+    Ok(PerfCfTargetPatch {
+        controller_index,
+        offset: off,
+        old_raw: c.target_raw,
+        new_raw: target_raw,
+    })
+}
+
+/// PERF_CF 策略激活位写点（3x；flags bit 0x80）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerfCfPolicyPatch {
+    pub policy_index: usize,
+    pub offset: usize,
+    pub old_flags: u8,
+    pub new_flags: u8,
+}
+
+/// 3x PERF_CF 策略激活位写（flags 其余位保留）。
+pub fn patch_perf_cf_policy_3x(
+    img: &mut [u8],
+    ctx: &TableContext,
+    policy_index: usize,
+    active: bool,
+) -> Result<PerfCfPolicyPatch, Error> {
+    let (_, policies) = perf_cf(img, ctx)?
+        .ok_or_else(|| Error::from("vbios: PERF_CF tables not present or header unaudited"))?;
+    let pol = policies
+        .iter()
+        .find(|p| p.index == policy_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: PERF_CF policy {policy_index} not found (0..{})",
+                policies.len()
+            ))
+        })?;
+    let off = pol.offset;
+    let new_flags = if active {
+        pol.flags | 0x80
+    } else {
+        pol.flags & !0x80
+    };
+    img[off] = new_flags;
+    repair_legacy_image_checksum(img)?;
+    Ok(PerfCfPolicyPatch {
+        policy_index,
+        offset: off,
+        old_flags: pol.flags,
+        new_flags,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::vbios::image_chain::{f32_at, testutil::*};
@@ -1609,6 +2807,206 @@ mod tests {
         assert_eq!(ranges[2].domain, "DRAM");
     }
 
+    /// T10 真 ROM：GPC CLK_DOMAIN delta range 原厂 `[0,0]`，改宽到
+    /// `[-300,300]` 只动 row+3/+5 两个 i16 + 所在镜像 checksum。
+    #[test]
+    fn t10_clock_range_delta_gate_patch_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let (family, _) = detect_family(&d).expect("T10 family");
+        let ctx = TableContext::new(&d, family).expect("T10 ctx");
+        let before = clock_ranges(&d, &ctx).expect("clock ranges");
+        let gpc = &before[0];
+        assert_eq!(gpc.domain, "GPC");
+        assert!(gpc.range_stored);
+        assert_eq!((gpc.minimum_mhz, gpc.maximum_mhz), (0, 0));
+        let p = plan_clock_range_delta(&d, &ctx, 0, -300, 300).expect("plan");
+        assert_eq!(p.old_min_mhz, 0);
+        assert_eq!(p.old_max_mhz, 0);
+        assert_eq!(p.new_min_mhz, -300);
+        assert_eq!(p.new_max_mhz, 300);
+        assert_eq!(p.minimum_offset + 2, p.maximum_offset);
+
+        let mut img = d.clone();
+        let p = patch_clock_range_delta(&mut img, &ctx, 0, -300, 300).expect("patch");
+        assert_eq!(
+            i16::from_le_bytes(
+                img[p.minimum_offset..p.minimum_offset + 2]
+                    .try_into()
+                    .unwrap()
+            ),
+            -300
+        );
+        assert_eq!(
+            i16::from_le_bytes(
+                img[p.maximum_offset..p.maximum_offset + 2]
+                    .try_into()
+                    .unwrap()
+            ),
+            300
+        );
+        // 链上每个 PCIR/NPDS 镜像校验归零。
+        let (_, _, issues) = scan_images(&img);
+        assert!(issues.is_empty(), "image chain issues: {issues:?}");
+        let chain = crate::vbios::image_chain::checksum_images(&img);
+        for im in &chain {
+            let sum = img[im.start..im.end]
+                .iter()
+                .fold(0u8, |a, &x| a.wrapping_add(x));
+            assert_eq!(sum, 0, "image {:#x}..{:#x} checksum", im.start, im.end);
+        }
+        // 重新解析：GPC range = [-300,300]。
+        let ctx2 = TableContext::new(&img, family).expect("ctx2");
+        let after = clock_ranges(&img, &ctx2).expect("ranges2");
+        assert_eq!((after[0].minimum_mhz, after[0].maximum_mhz), (-300, 300));
+        // 只改 4 个值字节 + 所在镜像的 1 个校验字节；其余字节与 stock 相同。
+        let image = chain
+            .iter()
+            .find(|im| im.start <= p.minimum_offset && p.maximum_offset + 1 < im.end)
+            .expect("delta gate image");
+        let checksum_off = image.end - 1;
+        let changed: Vec<usize> = d
+            .iter()
+            .zip(img.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        let mut allowed = vec![
+            p.minimum_offset,
+            p.minimum_offset + 1,
+            p.maximum_offset,
+            p.maximum_offset + 1,
+            checksum_off,
+        ];
+        allowed.sort_unstable();
+        assert!(
+            changed.iter().all(|off| allowed.contains(off)),
+            "unexpected changed bytes: {changed:x?} allowed {allowed:x?}"
+        );
+        assert_eq!(changed.len(), 5, "expected 4 value bytes + checksum");
+        assert_eq!(changed[4], checksum_off);
+    }
+
+    /// T10 真 ROM：任意 Policies 行（TGP row2）min/default/max 三值覆写；
+    /// 只动 3 个 u32 + 所在镜像校验，行号/偏移与 `get-pwr-cur-info` 一致。
+    #[test]
+    fn t10_power_policy_override_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let (family, _) = detect_family(&d).expect("T10 family");
+        let ctx = TableContext::new(&d, family).expect("T10 ctx");
+        let before = power_policy(&d, &ctx).expect("power policy");
+        assert_eq!(before.tgp_index, 2);
+        let row = &before.rows[before.tgp_index];
+        assert_eq!(row.kind, 1);
+        assert!(!row.unit_ma);
+        assert_eq!(
+            (row.minimum_raw, row.default_raw, row.maximum_raw),
+            (100_000, 150_000, 150_000)
+        );
+        assert_eq!(row.offset, 0x32C1B);
+        assert_eq!(row.minimum_offset, 0x32C1D);
+        assert_eq!(row.default_offset, 0x32C21);
+        assert_eq!(row.maximum_offset, 0x32C25);
+
+        let mut img = d.clone();
+        let writes = patch_power_policy_override(
+            &mut img,
+            &ctx,
+            before.tgp_index,
+            Some(120_000),
+            Some(200_000),
+            Some(350_000),
+        )
+        .expect("power policy patch");
+        assert_eq!(writes.len(), 3);
+        let after = power_policy(&img, &TableContext::new(&img, family).expect("ctx2"))
+            .expect("reparse power policy");
+        let row = &after.rows[after.tgp_index];
+        assert_eq!(
+            (row.minimum_raw, row.default_raw, row.maximum_raw),
+            (120_000, 200_000, 350_000)
+        );
+
+        // 只改 3 个 u32 中实际变化的 8 个值字节 + 所在镜像校验（0x4F9FF）。
+        let changed: Vec<usize> = d
+            .iter()
+            .zip(img.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(changed.len(), 9, "8 value bytes + 1 checksum");
+        assert_eq!(changed[8], 0x4F9FF);
+        assert!(
+            changed[..8]
+                .iter()
+                .all(|off| (0x32C1D..0x32C29).contains(off)),
+            "unexpected changed bytes: {changed:x?}"
+        );
+        // 驱动一致性：min>default 必须拒绝。
+        assert!(
+            locate_power_policy_override(
+                &d,
+                &ctx,
+                before.tgp_index,
+                Some(200_000),
+                Some(100_000),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    /// Ampere 24B 方程的链接是 u8，`0xFF` 是 none 哨兵而非表内索引。
+    /// GA102 语料的 GPC 根 next 恰为 `0xFF`：旧实现按 `usize::from(esize
+    /// == 25)` 得到 width=0、哨兵 0，随后 `refs[255]` 越界 panic。
+    #[test]
+    fn gpc_curve_ampere_u8_sentinel() {
+        let (mut buf, ctx) = ampere_tables_rom();
+        // GPC 时钟行 first=last=2（C 编程表 count=3），rail 子条目拷贝锚同步。
+        let clocks_at = ctx.read(&buf, b'C', 8, 16).unwrap();
+        let row = clocks_at + usize::from(buf[clocks_at + 1]);
+        buf[row + 1] = 2;
+        buf[row + 2] = 2;
+        buf[row + 0x0E] = 2;
+        buf[row + 0x0F] = 2;
+        // C+0x0C 编程表：3×13B，entry 2 指向 VFE 方程 4。
+        let prog_at = 0xBC0usize;
+        let mut prog = vec![0u8; 8 + 3 * 13];
+        prog[0] = 0x40;
+        prog[1] = 8;
+        prog[2] = 13;
+        prog[3] = 3;
+        prog[8 + 2 * 13 + 3] = 4;
+        buf[prog_at..prog_at + prog.len()].copy_from_slice(&prog);
+        buf[0xD00 + 0x0C..0xD00 + 0x10].copy_from_slice(&(prog_at as u32).to_le_bytes());
+        // VFE 追加 kind-3 根方程：next 与子链接均为 0xFF，单位 = µV。
+        let vfe_at = 0x580usize;
+        buf[vfe_at + 5] = 5;
+        let base = vfe_at + 9 + 25 * 50;
+        let root_at = base + 4 * 24;
+        let mut root = vec![0u8; 24];
+        root[0] = 3;
+        root[2] = 0xFF;
+        root[15] = 0xFF;
+        root[16] = 0xFF;
+        root[23] = 1;
+        buf[root_at..root_at + 24].copy_from_slice(&root);
+
+        let gpc = gpc_curve(&buf, &ctx).unwrap();
+        assert_eq!((gpc.root, gpc.root_offset), (4, root_at));
+        assert_eq!(gpc.slot, None); // 5 条方程均非空槽
+        assert_eq!(gpc.current_mhz, 0);
+    }
+
     #[test]
     fn fan_tables_none_when_absent_pointer() {
         let (buf, ctx) = ampere_tables_rom();
@@ -1620,6 +3018,87 @@ mod tests {
         let (buf, _legacy, _efi) = ampere_rom();
         // BIT 缺失即失败（fail closed，不猜）。
         assert!(TableContext::new(&buf, Family::Ampere).is_err());
+    }
+
+    #[test]
+    fn thermal_and_factory_patch_roundtrip() {
+        // 真镜像（TU106 Turing）端到端：定位→改写→重解析→邻字节/校验和。
+        let Ok(d0) = std::fs::read("../1.rom") else {
+            eprintln!("skip: 1.rom not present");
+            return;
+        };
+        let Some((family, _)) = detect_family(&d0) else {
+            panic!("1.rom: family undetected");
+        };
+        let ctx = TableContext::new(&d0, family).expect("ctx");
+        let entries = thermal_policies(&d0, &ctx).expect("ok").expect("present");
+        let e0 = entries
+            .iter()
+            .find(|e| e.index == 0)
+            .expect("thermal entry 0");
+        if e0.temperatures_raw == [0, 0, 0] {
+            eprintln!("skip: entry 0 has no populated temps on this image");
+            return;
+        }
+
+        // 温度墙：entry 0 三点 → 95 ℃（1/32 ℃ = 3040）。
+        let mut img = d0.clone();
+        let patch = patch_thermal_policy_temps_3x(&mut img, &ctx, 0, [95 * 32; 3]).expect("patch");
+        assert_eq!(patch.writes.len(), 3);
+        let after_ctx = TableContext::new(&img, family).expect("ctx after");
+        let after = thermal_policies(&img, &after_ctx)
+            .expect("ok")
+            .expect("present");
+        let a0 = after
+            .iter()
+            .find(|e| e.index == 0)
+            .expect("thermal entry 0 after");
+        assert_eq!(a0.temperatures_raw, [95 * 32; 3]);
+        // 其余条目逐值不动。
+        for (b, a) in entries.iter().zip(after.iter()) {
+            if b.index != 0 {
+                assert_eq!(b.temperatures_raw, a.temperatures_raw);
+            }
+        }
+
+        // 出厂时钟：clocks[1] → 2100 MHz；clocks[0]/offsets 不动。
+        let (offs_before, cls_before) = factory_clocks(&img, &after_ctx)
+            .expect("ok")
+            .expect("present");
+        let target_idx = cls_before
+            .iter()
+            .position(|e| e.khz > 0)
+            .expect("a populated clock entry");
+        let old_khz = cls_before[target_idx].khz;
+        let fpatch = patch_factory_clock_3x(
+            &mut img,
+            &after_ctx,
+            true,
+            cls_before[target_idx].index,
+            2_100_000,
+        )
+        .expect("factory patch");
+        assert_eq!(fpatch.old_khz, old_khz);
+        let (offs_after, cls_after) = factory_clocks(&img, &after_ctx)
+            .expect("ok")
+            .expect("present");
+        assert_eq!(cls_after[target_idx].khz, 2_100_000);
+        for (b, a) in cls_before.iter().zip(cls_after.iter()) {
+            if b.index != cls_before[target_idx].index {
+                assert_eq!(b.khz, a.khz);
+            }
+        }
+        for (b, a) in offs_before.iter().zip(offs_after.iter()) {
+            assert_eq!(b.khz, a.khz);
+        }
+
+        // 镜像加性校验归零。
+        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
+        let size =
+            (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
+        let end = (base + size).min(img.len());
+        let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        assert_eq!(sum, 0, "image checksum must stay zero after patch");
     }
 
     #[test]

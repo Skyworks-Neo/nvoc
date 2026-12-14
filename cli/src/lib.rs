@@ -9,30 +9,34 @@ use nvoc_core::profile::{
     restore_backup, write_package,
 };
 use nvoc_core::{
-    BackendSet, ClearEdid, ClkVfDomainHint, ClockDomain, ConvertEnum, CoolerPolicy, CoolerTarget,
-    DisableNvapiThermalSim, FanCurvePointReadout, GetFanCurves, GetPowerMode, GpuSelector,
-    GpuTarget, Kilohertz, KilohertzDelta, MicrovoltsDelta, NvapiI2cTransaction, NvapiPerfFreqCap,
+    BackendSet, ClearEdid, ClearVbiosOverride, ClkVfDomainHint, ClockDomain, ConvertEnum,
+    CoolerPolicy, CoolerTarget, DisableNvapiThermalSim, FanCurvePointReadout, GetFanCurves,
+    GetPowerMode, GpuSelector, GpuTarget, Kilohertz, KilohertzDelta, MicrovoltsDelta,
+    NvapiI2cTransaction, NvapiPerfFreqCap, NvapiThermalChannelSnapshot, NvapiThermalInputState,
     OemOcScanner, OemOcScannerAction, PState, Percentage, PmgrArbiterProbe, QueryApiRestriction,
     QueryAutoBoost, QueryClockOffset, QueryDisplays, QueryDomainVfpPoints, QueryEdid, QueryFanInfo,
     QueryGpuInfo, QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
     QueryNvapiBarInfo, QueryNvapiBoostLocks, QueryNvapiClkDomainFreqDetail,
     QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum, QueryNvapiClkDomains,
-    QueryNvapiClkVfControl, QueryNvapiClkVfPoints, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
-    QueryNvapiCoreVoltageControl, QueryNvapiDNotifier, QueryNvapiFanPolicyInfo,
-    QueryNvapiFramerateLimit, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
-    QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
-    QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
-    QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
-    QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange,
-    QueryNvapiThermalChannels, QueryNvapiThermalSettings, QueryNvapiThermalSim,
-    QueryNvapiTopRelsRatio, QueryNvapiVoltDevices, QueryNvapiVoltRails, QueryPowerLimits,
-    QueryPstateBaseVoltage, QueryPstates, QuerySupportedApplicationsClocks, QueryTdpTempLimits,
-    QueryTemperatureThresholds, QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage,
+    QueryNvapiClkVfControl, QueryNvapiClkVfPoints, QueryNvapiCompactThermalPolicies,
+    QueryNvapiComputeCaps, QueryNvapiCoolerInfo, QueryNvapiCoreVoltageControl, QueryNvapiDNotifier,
+    QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit, QueryNvapiI2cRead,
+    QueryNvapiOcScannerIncomplete, QueryNvapiPStateLevels, QueryNvapiPStateLockStatus,
+    QueryNvapiPmgrVoltageArbiter, QueryNvapiPowerCeiling, QueryNvapiPowerChannels,
+    QueryNvapiPowerCommand, QueryNvapiPstates20Private, QueryNvapiRatedTdp,
+    QueryNvapiRegisterThermals, QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies,
+    QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange, QueryNvapiThermalChannels,
+    QueryNvapiThermalInputs, QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings,
+    QueryNvapiThermalSim, QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices,
+    QueryNvapiVoltRails, QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
+    QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
+    QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosOverrideStatus,
     QueryVbiosSecurityInfo, QueryVbiosStatusString, QueryVbiosVersion, QueryViolationStatus,
     QueryVoltageBoost, ResetAutoboostStatus, ResetCoolerLevels, ResetFanCurve, ResetFanSpeed,
     ResetForcePstate, ResetFreqLock, ResetLegacyApplicationFreqLock,
     ResetLegacyGpcRailOvervoltLimit, ResetNvapiFanControl, ResetNvapiPowerLimits,
-    ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
+    ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiThermalInputs,
+    ResetNvapiThermalPolicyCurve, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
     ResetPstateGlobalFreqOffset, ResetPublicVftableGpcLock, ResetPublicVftableOffset,
     ResetSubdomainFreqRatio, ResetVfpFrequencyLock, RestartDisplayDriver, SetApplicationsClocks,
     SetAutoboostStatus, SetAutoboostSupport, SetBb2Active, SetClockOffset, SetCoolerLevels,
@@ -43,17 +47,18 @@ use nvoc_core::{
     SetNvapiPStateNative, SetNvapiPerfFreqCap, SetNvapiPerfLevelLock, SetNvapiPmgrVoltageArbiter,
     SetNvapiPowerChannelValue, SetNvapiPowerCommand, SetNvapiPowerLimits, SetNvapiPstateLock,
     SetNvapiPstates20PrivateDelta, SetNvapiSensorLimits, SetNvapiTargetTemp, SetNvapiTgpWatt,
-    SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfpPointPrivate,
+    SetNvapiThermalInput, SetNvapiThermalPolicyCurve, SetNvapiThermalPolicyRemoveTdp,
+    SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfeVarEntry, SetNvapiVfpPointPrivate,
     SetNvapiVfpRangePerPointPrivate, SetNvapiVfpRangePrivate, SetNvapiVoltRailOffset,
     SetNvapiVoltRailSlot, SetNvapiVoltRailTarget, SetNvmlAcousticTemp, SetNvmlPstateLock,
-    SetPowerLimit as SetNvmlPowerLimit, SetPowerMode, SetPstateBaseVoltage, SetPstateClockOffset,
-    SetPublicVftablePointOffset, SetPublicVftableRangeOffset, SetSubdomainFreqRatio,
-    SetTemperatureLimit, SetVfpFrequencyLock, SetVfpLockEntries, SetVoltageBoost, SetWm2Active,
-    SetWm2Mode, VfPointType, VfpResetDomain, Wm2AcousticMode, discover_targets, fetch_gpu_type,
-    nvapi_status_name, nvml_pstate_to_str, parse_nvapi_locked_voltage_target,
-    parse_nvml_fan_control_policy, parse_nvml_pstate, query_domain_vf_points_indexed,
-    query_domain_vfp_indices, run, select_targets, set_nvapi_domain_vfp_deltas,
-    sync_memory_pstate_as_p0,
+    SetPowerControlRow, SetPowerLimit as SetNvmlPowerLimit, SetPowerMode, SetPstateBaseVoltage,
+    SetPstateClockOffset, SetPublicVftablePointOffset, SetPublicVftableRangeOffset,
+    SetSubdomainFreqRatio, SetTemperatureLimit, SetVbiosDirectPatch, SetVbiosOverride,
+    SetVfpFrequencyLock, SetVfpLockEntries, SetVoltageBoost, SetWm2Active, SetWm2Mode, VfPointType,
+    VfpResetDomain, Wm2AcousticMode, discover_targets, fetch_gpu_type, nvapi_status_name,
+    nvml_pstate_to_str, parse_nvapi_locked_voltage_target, parse_nvml_fan_control_policy,
+    parse_nvml_pstate, query_domain_vf_points_indexed, query_domain_vfp_indices, run,
+    select_targets, set_nvapi_domain_vfp_deltas, sync_memory_pstate_as_p0,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -64,6 +69,7 @@ mod vbios;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::path::Path;
 
 #[derive(Debug)]
 pub enum CliError {
@@ -183,7 +189,7 @@ pub enum Command {
     SetFanCurve,
     ResetFanCurveCmd,
     SetFanstopStatus,
-    GetTemperatureThresholds,
+    GetTempLimit,
     GetLegacyTempSensor,
     GetPowerMode,
     SetPowerMode,
@@ -212,11 +218,17 @@ pub enum Command {
     GetPowerCommand,
     GetBoostLocks,
     GetThermalChannels,
+    ResetThermalInputs,
+    SetThermalInput,
     SetPwrCurLimit,
     SetPowerCommand,
+    GetPowerControl,
+    SetPowerControl,
     GetTopRelsRatio,
     SetTopRelsRatio,
+    GetVfeTables,
     GetVoltRailInfo,
+    SetVfeVarEntry,
     SetVoltRailLimit,
     ResetVoltRailLimit,
     GetCoreVoltageControl,
@@ -234,12 +246,24 @@ pub enum Command {
     SetPrivateVftableRangeOffset,
     GetPrivateVftable,
     GetVbios,
+    /// 离线整镜像差分（debug）：逐字节 run + 每个 PCIR/NPDS 镜像校验。
+    DiffVbios,
+    GetVbiosOverride,
     SetPrivatePermanentPstateLockUser,
     GetTempSim,
     SetTempSim,
     ResetTempSim,
     SetPrivateTargetTempLimit,
     SetTempLimit,
+    SetVbiosOverride,
+    /// Linux B′ 车道（GSP override payload）：补丁 + 全镜像 payload + conf。
+    SetVbiosPayload,
+    /// Linux B′：删 conf + payload，回落 stock。
+    ResetVbiosPayload,
+    /// Linux B′：只读对账（模块补丁判据/conf/payload/kernel log）。
+    GetVbiosPayloadStatus,
+    /// Linux B′：open-gpu-kernel-modules 补丁 + 编译 + 安装 + 重载。
+    BuildVbiosModule,
     SetFanSpeed,
     SetFreqLock,
     SetGpcVoltLock,
@@ -282,6 +306,7 @@ pub enum Command {
     ResetPrivateFreqDomainGlobalOffset,
     ResetPublicTgpPercent,
     ResetTempLimit,
+    ResetVbiosOverride,
     ResetLegacyGpcRailOvervoltLimit,
     ResetPstateGlobalFreqOffset,
     ResetPublicGpcRailVoltBoost,
@@ -318,10 +343,10 @@ impl Command {
 
     /// Backend an `auto` run should prefer when the command advertises both
     /// (`BOTH_BACKENDS`). Defaults to Nvapi; overridden per-command where the
-    /// classic backend is the more useful default. `GetTemperatureThresholds`
+    /// classic backend is the more useful default. `GetTempLimit`
     /// prefers NVML because the Shutdown/Slowdown/... table is the established
-    /// output — its NVAPI branch (target-temp policy indices) is an opt-in via
-    /// `--nvapi` while the index↔channel mapping is still being worked out.
+    /// primary view — the dispatch merges the NVAPI sections into the same
+    /// readout on auto; `--nvml`/`--nvapi` filter to the legacy flat arrays.
     fn auto_preferred_backend(self) -> BackendAdapter {
         self.spec().preferred
     }
@@ -544,6 +569,13 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
     SPECS.get_or_init(|| {
         vec![
             (
+                Command::BuildVbiosModule,
+                CommandSpec {
+                    options: Box::leak(Box::new(["source", "jobs", "install", "reload", "dry-run"])),
+                    ..CommandSpec::new("build-vbios-module", Group::Power, "Linux B′ lane: patch an open-gpu-kernel-modules source tree with the GSP vBIOS override glue (anchor-inserted, fail-closed on unsupported driver versions — the ~100 lines stock 615+/620 lack: gpuReadVbiosOverrideRegkeys is an NV_ERR_NOT_SUPPORTED stub), run `make modules`, verify `modinfo -F vbios_override_per_gpu nvidia.ko` == 1, and optionally install every .ko into /usr/lib/modules/$(uname -r)/updates/vbios-override/ + depmod -a, then reload. --source <tree> required; --jobs N (default 8); --install/--reload. Requires kernel headers + gcc on the target machine; the patched module must match the installed userspace version exactly")
+                },
+            ),
+            (
                 Command::ClearEdid,
                 CommandSpec {
                     arity: (1, 1),
@@ -553,6 +585,27 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     "NVAPI display ID as hex, for example 0x00010001",
                 )])),
                     ..CommandSpec::new("clear-edid", Group::Info, "Clear display EDID through NVAPI")
+                },
+            ),
+            (
+                Command::DiffVbios,
+                CommandSpec {
+                    arity: (2, 2),
+                    positionals: Box::leak(Box::new([
+                        PositionalArg::free(
+                            "arg_left",
+                            "LEFT",
+                            "Left/first image: a raw .rom dump, `get-vbios --out` live image, or a dumped registry `vbios.bin`",
+                        ),
+                        PositionalArg::free(
+                            "arg_right",
+                            "RIGHT",
+                            "Right/second image (same acceptance as LEFT)",
+                        ),
+                    ])),
+                    options: Box::leak(Box::new(["max-runs"])),
+                    formatter: Some(output::format_vbios_diff),
+                    ..CommandSpec::new("diff-vbios", Group::Info, "Offline byte-level VBIOS image diff (no GPU/NvAPI): reports size/SHA256, the common prefix/suffix, every contiguous differing byte run (offset/len/hex, u32-friendly), and the PCIR/NPDS image chain of both sides with each image's additive checksum status (ok/BAD). The debug companion of set-vbios-override --mode file: `--dry-run --out expected.rom`, then diff `expected.rom` against `get-vbios --out live.rom` and against `get-vbios-override --dump-dir DIR` -> `vbios.bin`. `--max-runs N` caps recorded runs (default 2048; 0 = unlimited) and runs_total always reports the true count")
                 },
             ),
             (
@@ -696,6 +749,10 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 },
             ),
             (
+                Command::GetPowerControl,
+                CommandSpec::new("get-power-control", Group::Power, "Read the mVolt engine-2 CONTROL big-packet rows (NDA 0x8B3E7343 GET, desc-driven class1/class2 geometry — the pre-Ampere-safe lane where the compact stamp faults; docs/reverse-engineering/nvapi/mvolt-ocp-control-lane.md). Full-channel sweep: each populated row carries its identity (0 = board-power request, live unit mW; 23 = NVVDD OCP request, live unit mA; 3/4/6/11… = driver mirror rows the SET refuses with -1), the current request value, and the writable flag (identity in {0,23}). Live 2070 verdict: identity-0 ch2 write 175000 → power wall 175 W (retention-verified)")
+            ),
+            (
                 Command::GetPowerMode,
                 CommandSpec {
                     formatter: Some(output::format_power_mode),
@@ -819,21 +876,21 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new("get-supported-legacy-application-freq", Group::Clock, "Read NVML supported application clocks")
                 },
             ),
-            (Command::GetTempSim, CommandSpec::new("get-temp-sim", Group::Thermal, "Read the temperature-simulation state (GetThermalSimulationMode; Secured-Overrides 'Temp faking allowed' gated)")),
             (
-                Command::GetTemperatureThresholds,
+                Command::GetTempLimit,
                 CommandSpec {
                     adapters: &BOTH_BACKENDS,
                     preferred: BackendAdapter::Nvml,
                     formatter: Some(output::format_temperature_thresholds_output),
-                    ..CommandSpec::new("get-temp-thresholds", Group::Thermal, "Read temperature thresholds (NVML by default; --nvapi exposes target-temp policy)")
+                    ..CommandSpec::new("get-temp-limit", Group::Thermal, "Read temperature thresholds — default emits BOTH backends: NVML's classic Shutdown/Slowdown table + the NVAPI views (private target-temp policy slots — on Turing only 0 and 2 exist and slot 0 is the READ-ONLY PROJECTION of slot 2, the writable target-temp wall: writing set-temp-limit --nvapi --slot 2 mirrors into slot 0's throttle quad; on RTX50 slots 0=GPU/1=Hotspot/4=Memory, 0/1/4 = the set-temp-limit --nvapi --slot read-back; documented ClientThermalPoliciesGetStatus with per-policy bRemoveTdpLimit + PFF curve, the read-back of set-temp-limit --nvapi; RM-lane compact STATUS (mVolt thermal-limits readout)); --nvml/--nvapi filter to the legacy single-backend flat arrays")
                 },
             ),
+            (Command::GetTempSim, CommandSpec::new("get-temp-sim", Group::Thermal, "Read the temperature-simulation state (GetThermalSimulationMode; Secured-Overrides 'Temp faking allowed' gated)")),
             (
                 Command::GetThermalChannels,
                 CommandSpec {
                     formatter: Some(output::format_thermal_channels),
-                    ..CommandSpec::new("get-thermal-channels", Group::Thermal, "Read the FULL ThermChannel map (the research-detail view; get-status only surfaces the classified primaries): populated channel metadata (type/offset_sw/offset_hw/scaling/range) + the primary channel per thermal type (GPU_AVG/hotspot/board/VRAM/PWR_SUPPLY) joined with live temperatures (0x0BC8163D + 0x65FE3AAD, 8.8 fixed point; hotspot=idx1, VRAM=idx2 on RTX50 / 7 on RTX40 / 9 on older)")
+                    ..CommandSpec::new("get-thermal-channels", Group::Thermal, "Read the FULL ThermChannel map (the research-detail view; get-status only surfaces the classified primaries): populated channel metadata (type/offset_sw/offset_hw/scaling/range) + the primary channel per thermal type (GPU_AVG/hotspot/board/VRAM/PWR_SUPPLY) joined with live temperatures (0x0BC8163D + 0x65FE3AAD, 8.8 fixed point; hotspot=idx1, VRAM=idx2 on RTX50 / 7 on RTX40 / 9 on older), plus the temperature-sim input state in the `inputs` section (ThermChannel CONTROL 0xa933ce98 v3, the writable half of the mVolt+ 'Thermal inputs' lane: per settable channel 0..5 the applied flag + simulated reading; write with set-thermal-channel-override, restore with reset-thermal-channel-override)")
                 },
             ),
             (
@@ -850,7 +907,27 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     options: Box::leak(Box::new(["out", "dump", "verbose", "input"])),
                     formatter: Some(output::format_maxwell_vftable_output),
-                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F, Windows-only). Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
+                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F) on Windows, or the pci-sysfs ROM (root) on Linux. Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
+                },
+            ),
+            (
+                Command::GetVbiosOverride,
+                CommandSpec {
+                    options: Box::leak(Box::new(["all", "dump-dir"])),
+                    ..CommandSpec::new("get-vbios-override", Group::Info, "Read the vix-loader lane: the `vbios` REG_BINARY override value AND the `romOverride00..` fragment chain in each display adapter's driver key (Class\\{4d36e968-...}\\NNNN, SetupDi enumeration — read-only, no admin needed). Reports vbios presence/size/prefix plus every decoded fragment (offset/len/data + live-image diff) per adapter; these are the registry surfaces the driver consumes at init (616.56+) instead of the on-flash image. --dump-dir DIR additionally writes the raw bytes per adapter (`vbios.bin`, `session-vbios.bin`, `romOverride-NN.bin`, `manifest.json` with SHA256 + PCIR/NPDS image checksums) for byte-level diffing with diff-vbios. Companion of set/reset-vbios-override")
+                },
+            ),
+            (
+                Command::GetVbiosPayloadStatus,
+                CommandSpec {
+                    ..CommandSpec::new("get-vbios-payload-status", Group::Power, "Linux B′ lane: read-only reconciliation of the GSP vBIOS override state — driver version + kernel, whether the loaded nvidia module carries the vbios_override_per_gpu marker (the patch judge), per-GPU /proc+/sys identity, the nvoc modprobe conf entries (mode=2/size/image), the installed payload files with SHA256, the kernel log's vbios_override lines (staged/rejected) and an nvidia-smi power-limit summary. Companion of set/reset-vbios-payload and build-vbios-module")
+                },
+            ),
+            (
+                Command::GetVfeTables,
+                CommandSpec {
+                    arity: (0, 0),
+                    ..CommandSpec::new("get-vfe-tables", Group::Voltage, "Read the full PerfVFE surface (the mVolt+ 'BIOS override' lane): variable directory (0xB9DA41D6) + variable control (0x5D387298) + equation directory (0x8D49471C) + equation control (0x4C75C9FE). Var entries are the policy variables the driver consumes (voltage walls REL/OP/OV/VMIN, power/current limits, offset ranges, Speedo calibrations); the writable surface maps 1:1 onto set-vfe-var indexes")
                 },
             ),
             (
@@ -1113,9 +1190,35 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new("reset-subdomain-freq-ratio", Group::Clock, "Restore the addressed TopRels relation ratio to the DRIVER-REPORTED default (GetInfo payload — 0xE660 = 0.90 on Blackwell GPC:XBAR). --src/--dst (default GPC=0 -> XBAR=1) or --index address the relation; an un-enabled ratio arm (live control record = 0) is refused unless --force")
                 },
             ),
-            (Command::ResetTempLimit, CommandSpec::new("reset-temp-limit", Group::Thermal, "Reset NVAPI sensor limits")),
+            (
+                Command::ResetTempLimit,
+                CommandSpec {
+                    options: Box::leak(Box::new(["slot"])),
+                    ..CommandSpec::new("reset-temp-limit", Group::Thermal, "Reset thermal limits — --slot N restores that thermal-policy slot's throttle curve to stock (re-derives [c+1,c,c-1,c-3] from the live temp-limit readback; companion of set-temp-limit --nvapi --slot); without --slot resets the documented NVAPI sensor limits")
+                },
+            ),
             (Command::ResetTempSim, CommandSpec::new("reset-temp-sim", Group::Thermal, "Disable temperature simulation and restore the real sensor reading")),
-(
+            (
+                Command::ResetThermalInputs,
+                CommandSpec {
+                    options: Box::leak(Box::new(["channel"])),
+                    ..CommandSpec::new("reset-thermal-channel-override", Group::Thermal, "Restore temperature-sim inputs to 'follow the real sensor' (applied=0 + value=0): default clears all six settable channels (0..5); --channel N clears one. Companion of set-thermal-channel-override")
+                },
+            ),
+            (
+                Command::ResetVbiosOverride,
+                CommandSpec {
+                    ..CommandSpec::new("reset-vbios-override", Group::Power, "Delete the `vbios` registry override AND the entire `romOverride00..` fragment chain (vix-loader / mVolt lanes) from every NVIDIA display adapter's driver key — the driver falls back to the on-flash VBIOS at the next init (restart Windows / re-enable the GPU). Admin required for the delete (a failed delete now errors instead of reporting 'cleared: no'). Reports, per adapter, whether a `vbios` value and how many romOverride fragments were present and how many were cleared (a chain-only override counts as present). GPU-INDEPENDENT (pure SetupDi + registry, never touches NVAPI): works when the GPU is dead with code 43 from a rejected override — this is the recovery entry point. Idempotent: no override present is a success")
+                },
+            ),
+            (
+                Command::ResetVbiosPayload,
+                CommandSpec {
+                    options: Box::leak(Box::new(["device", "mode", "dry-run"])),
+                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF) or only removes files (--mode none; takes effect at the next driver load). The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
+                },
+            ),
+            (
                 Command::ResetVoltRailLimit,
                 CommandSpec {
                     arity: (1, 1),
@@ -1426,6 +1529,25 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 },
             ),
             (
+                Command::SetPowerControl,
+                CommandSpec {
+                    arity: (2, 2),
+                    positionals: Box::leak(Box::new([
+                        PositionalArg::free(
+                            "arg_channel",
+                            "CHANNEL",
+                            "CONTROL row channel index from get-power-control (the sweep's `channel` key)",
+                        ),
+                        PositionalArg::hyphen(
+                            "arg_value",
+                            "VALUE",
+                            "Raw driver-unit request: mW on identity-0 rows (175000 = 175 W, 2070 wall-proven), mA on identity-23 rows (NVVDD OCP); no implicit multiplication",
+                        ),
+                    ])),
+                    ..CommandSpec::new("set-power-control", Group::Power, "Write one CONTROL big-packet row request (NDA 0xAFFC2279 SET; the V3 lane — works on pre-Ampere where the compact stamp faults, 2070 wall-proven 175000 → 175 W). Full mVolt recipe: identity {0,23} guard (mirror rows refused), SET, then 12×100ms poll for 2 consecutive matching readbacks with auto-restore on non-retention (the printed `previous_mw`/`previous_raw` is the restore anchor). set-pwr-cur-limit uses this lane first and falls back to the compact lane on 30-series+; this command pins the V3 lane for explicit writes")
+                },
+            ),
+            (
                 Command::SetPowerMode,
                 CommandSpec {
                     arity: (1, 1),
@@ -1630,7 +1752,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     "PERCENT",
                     "Voltage boost percentage",
                 )])),
-                    ..CommandSpec::new("set-public-gpc-rail-volt-boost", Group::Voltage, "Set NVAPI voltage boost percent")
+                    ..CommandSpec::new("set-public-gpc-rail-volt-boost", Group::Voltage, "Set NVAPI voltage boost percent — maps the rail target wall along ceiling = StandardMax + (BoostMax−StandardMax)·% (5060 Ti/621.01 live: 100% pins the target wall at the VBIOS wall, 1020 mV; the CONSUMED voltage lane on Blackwell/621 where set-volt-rail-limit payload writes are accepted-but-dropped)")
                 },
             ),
             (
@@ -1691,7 +1813,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                             "Limit value: watts on tgp/board (one decimal allowed), amperes on OCP current channels; `ma`/`mw` suffix (case-insensitive) = raw driver integer in the row's own unit (e.g. 240 or 240000ma)",
                         ),
                     ])),
-                    ..CommandSpec::new("set-pwr-cur-limit", Group::Power, "Set a power/current limit. Unified writer for the PowerChannels control table (0xAFFC2279; HIGH RISK — raising an OCP ceiling disables a safety net, no confirmation gate): tgp/board writes the TGP/board-power row (NVAPI compact core with --policy-index, or --nvml for the nvidia-smi -pl path), nvvdd/msvdd/INDEX writes any populated channel printed by get-pwr-cur-info. nvapi-rs resolves the identity, clamps to the driver [min,max] window (plus the 1..5001 A envelope on OCP current channels), and runs the full RMW + readback + rollback recipe against the xOCD compact control geometry (stamp v1|2636, info-mask-seeded GET); the buffer geometry is feature-detected at runtime (xocd audit E3/§18). Pre-Ampere (pre-RTX-30) GPUs are refused on the NVAPI paths by default — there the SET faults the driver (nvlddmkm 14/153) and the control table reverts to defaults; --force attempts the write anyway for debugging. --nvml (nvidia-smi -pl) is unaffected")
+                    ..CommandSpec::new("set-pwr-cur-limit", Group::Power, "Set a power/current limit. Unified writer with the V3-first lane cascade (2026-11-16): tgp/board and nvvdd/core targets try the CONTROL big-packet lane first (NDA 0xAFFC2279, identity-0 board mW / identity-23 nvvdd-ocp mA; pre-Ampere-safe — 2070 wall-proven 175000 → 175 W) and fall back to the compact lane (v1|2636; works 30-series+, faults pre-Ampere drivers nvlddmkm 14/153) on V3 absence/failure; msvdd/numeric-index targets go straight to compact. HIGH RISK — raising an OCP ceiling disables a safety net, no confirmation gate. nvvdd/msvdd/INDEX writes any populated channel printed by get-pwr-cur-info; the compact core resolves the identity, clamps to the driver [min,max] window (plus the 1..5001 A envelope on OCP current channels), and runs the full RMW + readback + rollback recipe; the CONTROL lane runs the mVolt retention recipe (12×100ms poll, auto-restore). --policy-index/--nvml apply to the tgp/board target only (--nvml = nvidia-smi -pl, unaffected by lanes); --force feeds the compact pre-Ampere poison gate only")
                 },
             ),
             (
@@ -1713,13 +1835,18 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     adapters: &BOTH_BACKENDS,
                     arity: (1, 1),
-                    options: Box::leak(Box::new(["domain"])),
+                    options: Box::leak(Box::new([
+                        "domain",
+                        "pff-curve",
+                        "remove-tdp-limit",
+                        "slot",
+                    ])),
                     positionals: Box::leak(Box::new([PositionalArg::hyphen(
                     "arg_celsius",
                     "CELSIUS",
-                    "Temperature limit in Celsius, for example 83 or 83C; on the NVML path --domain acoustic targets the acoustic temp instead",
+                    "Temperature limit in Celsius, for example 83 or 83C. Lane decides semantics: --slot N (TARGET RMW) writes that slot's throttle-curve center (quad [c+1,c,c-1,c-3]); without --slot (documented SetStatus) it is the sensor limit; NVML path: GPU max-temp threshold, or the acoustic temp with --domain acoustic",
                 )])),
-                    ..CommandSpec::new("set-temp-limit", Group::Thermal, "Set thermal limit in Celsius: NVAPI path writes the sensor limit; NVML path writes the GPU max-temp threshold, or the acoustic target temp with --domain acoustic (Linux channel; Windows rejects the NVML threshold setter -- use set-private-target-temp-limit there)")
+                    ..CommandSpec::new("set-temp-limit", Group::Thermal, "Set thermal limit in Celsius — NVAPI path, two lanes: --slot N writes that thermal-policy slot's THROTTLE CURVE (TARGET RMW v2|984 quad [c+1,c,c-1,c-3], retain-verified — the only working policy write on RTX 50 desktop, live-verified 5060 Ti/621.24 AND 2070/621.01 slot 2 where it bypasses the Allowed soft wall; RTX50 slots 0=GPU/1=Hotspot/4=Memory, Turing 2=target-temp wall; 610.x mobile REFUSES this recipe (SET=-1 and the slot quad zeroed as a side effect — quads 0/0/0/0 = neutral, GPU unaffected; use the documented lane there); HIGH RISK: raising a wall delays protective throttling — restore with reset-temp-limit --slot N); without --slot the documented SetStatus family writes the sensor limit (+ --pff-curve \"temp:freq_mhz,...\" 1-3 points fan-curve style and --remove-tdp-limit — 10/40-series lane, RTX 50 desktop refuses it); NVML path writes the GPU max-temp threshold, or the acoustic target temp with --domain acoustic (Linux channel; Windows rejects the NVML threshold setter -- use set-private-target-temp-limit there)")
                 },
             ),
             (
@@ -1732,6 +1859,112 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     "Fake temperature in Celsius the driver will see (DANGEROUS research tool)",
                 )])),
                     ..CommandSpec::new("set-temp-sim", Group::Thermal, "Fake the driver-visible GPU temperature in Celsius (DANGEROUS research tool; Extended->basic fallback; Secured-Overrides gated)")
+                },
+            ),
+            (
+                Command::SetThermalInput,
+                CommandSpec {
+                    arity: (1, 1),
+                    options: Box::leak(Box::new(["channel"])),
+                    positionals: Box::leak(Box::new([PositionalArg::free(
+                    "arg_sim_c",
+                    "SIM_C",
+                    "Simulated reading in Celsius, for example 30 or -20; 0 is rejected (ambiguous with disabled in the sim lane) — clear with reset-thermal-channel-override instead",
+                )])),
+                    ..CommandSpec::new("set-thermal-channel-override", Group::Thermal, "Arm one temperature-sim input (0x8df19fa2, mVolt+ 0.50.13 exact recipe — live-verified standalone on RTX 5060 Ti / 621.24, probe T6d: Status pinned exactly + retain verified): --channel N (0..5, default 1=GPU_AVG; 0=GPU_MAX/hotspot, 2=VRAM on RTX50) + positional celsius (negative allowed, mVolt uses -20 on an aux input). Sim temps alter DVFS/boost behavior (LN2-preset semantics: a cold-reported GPU boosts harder) — restore with reset-thermal-channel-override")
+                },
+            ),
+            (
+                Command::SetVbiosOverride,
+                CommandSpec {
+                    options: Box::leak(Box::new([
+                        "mode",
+                        "power-max-w",
+                        "power-min-w",
+                        "power-default",
+                        "power-policy",
+                        "ocp-amps",
+                        "nvvdd-ocp-amps-default",
+                        "volt-rel-mv",
+                        "volt-alt-mv",
+                        "volt-ov-mv",
+                        "volt-vmin-mv",
+                        "patch",
+                        "image",
+                        "append",
+                        "overwrite",
+                        "thermal-temps",
+                        "factory-clock",
+                        "factory-offset",
+                        "factory-flag",
+                        "auto-apply",
+                        "failsafe",
+                        "dry-run",
+                        "out",
+                        "dump-dir",
+                        "pascal-p0",
+                        "pascal-profile",
+                        "vp-p0",
+                        "vp-profile",
+                        "fan-max",
+                        "perf-cf-target",
+                        "perf-cf-policy",
+                        "pascal-ladder",
+                        "vp-ladder-max",
+                        "vf-offset-range",
+                        "vf-domain",
+                    ])),
+                    ..CommandSpec::new("set-vbios-override", Group::Power, "Write a VBIOS override into the selected GPU's display-class driver key (admin). --mode file (default, vix lane): patch the LIVE image's BIT 'P'+0x2C power-budget cap entry only (cap_entry slot / tag 0x21 — nvidia-smi Max Power Limit source; a blind full-table rewrite bricks driver init with code 43, the 2026-11-16 Turing lesson), repair the checksum, and write the `vbios` REG_BINARY whole image; --image <file.rom> writes an externally patched image as-is (GPU-independent) — the live GetVbiosImage read previously truncated Blackwell ROMs (~1.9 MB flash vs our old 1 MiB buffer) into a core-segment illusion; fixed by the 4 MiB buffer (Turing live == nvflash byte-verified; re-verify Blackwell on hardware once). --mode patch (mVolt direct lane): write wildcard romOverride00 fragments for the same cap byte — the driver applies fragments in-place to the in-memory VBIOS shadow at init, no checksum/signature validation afterwards; applies on GPU disable/enable (RTX 50 needs no GSP toggle). Fragment offsets (--mode patch --patch / all locate-based patches) are LIVE-IMAGE-relative — the driver's rebased extraction starts at the legacy image (GA10x+/GB20x flash prefixes like 0x9200/0x35400 are NOT included); never reuse offsets measured on full-flash dumps (subtract the prefix offset first). Full-surface patches (both modes): --thermal-temps INDEX:C1,C2,C3 (thermal-policy wall, 1/32C cells — TU106 #0 class1 [89/89/89] is the primary wall), --factory-clock INDEX:MHZ (P+0x98 clocks table = the rated boost / P0 ceiling source; TU106 clocks[1]=1650 MHz), --factory-offset INDEX:MHZ (signed clock offset; server-card P0 unlock = raise these), --factory-flag clocks|offsets:INDEX:VALUE (write the per-entry flag byte; T10/P100 records are all 0 = inert, TU106 clocks[1]/offsets[0] are 1), --pascal-p0 L1[,L2[,L3]] (Pascal VPState P0 limits in MHz, raw = MHz/2; P104-100/P102 mining-card unlock; single value = all three); --pascal-profile ID:L1[,L2[,L3]] (any Pascal VP profile by id; --pascal-p0 = id 0x0F), --vp-p0 L1[,L2[,L3]] (Turing+/Ampere/Ada VPState P0 limits in MHz — P0 profile limit_raw cells, raw = MHz/4 (display = raw×4); T10 P0 397→1588 matches NVML P0 Core Max 1590, P8 161→644 matches 645; a profile limiter, not the only range source — every VP table present in the image is written (the Windows live `vbios` image is one bank/one table; a full-flash dump carries two banks/two tables), and --vp-ladder-max must be raised first so the ladder/P-State view is >= the profile; single value = all three), --vp-profile ID:L1[,L2[,L3]] (any Turing+/Ampere/Ada VP profile by id; --vp-p0 = id 0x0F); --fan-max CH[:LEVEL] = force the fan curve to LEVEL duty (default = the card's own max) at all temps with RPMs at the rated max — zero-RPM disappears (high-power vBIOS cooling rescue); --perf-cf-target INDEX:RAW = PERF_CF controller target rewrite (TU106 #5 kind3 target=1200000 uV = the 1.2V VMAX); --perf-cf-policy INDEX:ON|OFF = PERF_CF policy active bit; --pascal-ladder MHZ = GP100 (P100) ladder top lift (ladder-only variant); --vp-ladder-max MHZ = Turing+/Ampere/Ada VP ladder top lift (every entry at the current max rewritten in ALL VP tables — the live image carries one table, a full-flash dump two; two 14-bit MHz copies at bits[13:0]/[27:14], bits[28:31] preserved) — the V/F curve top; it does not move get-pstate-freq-range alone, so combine it with --vp-p0. Debug: --dry-run builds the whole patched image without touching the registry; --out FILE (requires --dry-run) writes it so it can be compared byte-for-byte against `get-vbios --out` (live) or `get-vbios-override --dump-dir` (registry) with diff-vbios; --dump-dir DIR snapshots the just-written registry state BEFORE --auto-apply rolls a code-43 image back (the forensic copy of the rejected value). Safety nets: --auto-apply runs the device-manager disable/enable cycle right after the write, polls the devnode problem code (code 43 = CM_PROB 0x31) and ROLLS BACK THIS COMMAND'S registry changes only (previous vbios bytes + previous romOverride chain restored, second reinit) on failure; --failsafe [SECS] (default 15) additionally prints a press-Y confirm after a healthy reinit — a black screen means no Y arrives and the write rolls back automatically. Both modes take effect at the next driver init; rollback = reset-vbios-override (clears vbios AND the romOverride chain). Turing --mode file was EXPERIMENTAL; the 2026-12-10 T10 code 43 was traced to only repairing the last image checksum — repair_image_checksums now fixes every PCIR/NPDS image. Verify with --dry-run --out + diff-vbios before applying. HIGH RISK: a rejected image bricks GPU init until the value is deleted")
+                },
+            ),
+            (
+                Command::SetVbiosPayload,
+                CommandSpec {
+                    options: Box::leak(Box::new([
+                        "device",
+                        "image",
+                        "payload",
+                        "mode",
+                        "power-max-w",
+                        "power-min-w",
+                        "power-default",
+                        "power-policy",
+                        "volt-rel-mv",
+                        "volt-alt-mv",
+                        "volt-ov-mv",
+                        "volt-vmin-mv",
+                        "thermal-temps",
+                        "factory-clock",
+                        "factory-offset",
+                        "factory-flag",
+                        "pascal-p0",
+                        "pascal-profile",
+                        "vp-p0",
+                        "vp-profile",
+                        "fan-max",
+                        "perf-cf-target",
+                        "perf-cf-policy",
+                        "pascal-ladder",
+                        "vp-ladder-max",
+                        "vf-offset-range",
+                        "vf-domain",
+                        "auto-apply",
+                        "dry-run",
+                        "yes",
+                    ])),
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w/--power-min-w/--power-default/--power-policy / --volt-*-mv / --thermal-temps / --factory-clock/--factory-offset/--factory-flag / --pascal-p0/--pascal-profile / --vp-p0/--vp-profile / --vp-ladder-max / --vf-offset-range / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (warning only — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
+                },
+            ),
+            (
+                Command::SetVfeVarEntry,
+                CommandSpec {
+                    arity: (3, 3),
+                    positionals: Box::leak(Box::new([
+                        PositionalArg::free("arg_index", "INDEX", "VFE variable record index (see get-vfe-tables var_control)"),
+                        PositionalArg::free("arg_dword", "DWORD", "4-byte word within the 88-byte record (0..21; payload starts at 1)"),
+                        PositionalArg::free("arg_value", "VALUE", "raw u32 value (`0x` prefix = hex)"),
+                    ])),
+                    ..CommandSpec::new("set-vfe-var", Group::Voltage, "Write one dword of one PerfVFE variable record — the mVolt+ 'BIOS override' push lane (PerfVfeVarSetControl 0x79FA23A2 with snapshot->patch->SET->converge->rollback). Generic surface: voltage walls, power/current limits, offset ranges, Speedo calibrations are all var entries. Non-writable fields are refused honestly via the converge-readback (driver did not retain)")
                 },
             ),
             (
@@ -1854,6 +2087,977 @@ fn render_root_help() -> String {
 }
 
 /// `nvoc-cli list [GROUP]`: scriptable grouped command listing.
+/// VBIOS override 安全网：设备禁用/启用一轮 → 轮询 devnode 问题码 →
+/// （failsafe）15 秒按 Y 确认 → 失败/超时回退**本次指令**的注册表更改
+/// （旧 vbios 字节 + 旧 romOverride 链全量还原 + 第二轮 reinit）。
+#[cfg(windows)]
+fn vbios_safety_finish(
+    instance_id: &str,
+    old_vbios: Option<Vec<u8>>,
+    old_fragments: Vec<Vec<u8>>,
+    failsafe: bool,
+    failsafe_secs: u64,
+) -> CliResult<Value> {
+    use nvoc_core::vbios_override as vbo;
+    vbo::trigger_reinit(instance_id)
+        .map_err(|e| CliError::new(format!("--auto-apply reinit: {e}")))?;
+    let mut problem: Option<u32> = None;
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if let Ok(Some(p)) = vbo::device_problem(instance_id) {
+            problem = Some(p);
+            break;
+        }
+    }
+    let mut rolled_back = false;
+    let mut prompt: Option<String> = None;
+    let dead = problem.is_some();
+    let mut keep = !dead;
+    if !dead && failsafe {
+        let line = format!(
+            "==== KEEP the override? press Y within {failsafe_secs}s (anything else / no input = ROLL BACK) ===="
+        );
+        println!("{line}");
+        eprintln!("{line}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if std::io::stdin().read_line(&mut buf).is_ok() {
+                let _ = tx.send(buf.trim().to_lowercase());
+            }
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(failsafe_secs)) {
+            Ok(v) if v.starts_with('y') => prompt = Some("y".to_string()),
+            Ok(v) => {
+                prompt = Some(if v.is_empty() { "timeout" } else { "n" }.to_string());
+                keep = false;
+            }
+            Err(_) => {
+                prompt = Some("timeout".to_string());
+                keep = false;
+            }
+        }
+    }
+    if !keep {
+        // 回退**本次**更改：romOverride 链全量还原 + vbios 值还原
+        // （file 车道清掉的链随快照恢复），第二轮 reinit 回到基线。
+        let _ = vbo::clear_romoverride_all(instance_id);
+        match &old_vbios {
+            Some(bytes) => {
+                let _ = vbo::write_override(instance_id, bytes);
+            }
+            None => {
+                let _ = vbo::delete_vbios_value(instance_id);
+            }
+        }
+        let _ = vbo::write_romoverride_fragments(instance_id, &old_fragments);
+        let _ = vbo::trigger_reinit(instance_id);
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        rolled_back = true;
+    }
+    // 驱动运行层回执：Session\vbiosSource 00 = override 生效，07 = 回退
+    // flash（默认驱动模式只 disable/enable 不够，需整机重启）。这不是
+    // nvoc 写入的位置——是驱动 init 后自己写的运行态；reset 不动它。
+    let session = vbo::read_session_state(instance_id);
+    let session_source = session.as_ref().map(|s| s.vbios_source);
+    let override_active = session_source.map(|s| s == 0);
+    let session_note = match session_source {
+        Some(s) if s != 0 => Some(format!(
+            "Session\\vbiosSource={s:#04x} (flash): the driver did not load the override — disable/enable only reloads it in GSP firmware mode; default driver mode needs a full Windows restart"
+        )),
+        _ => None,
+    };
+    Ok(json!({
+        "reinit": true,
+        "health": match problem {
+            Some(code) => format!("problem(CM_PROB {code:#x})"),
+            None => "ok".to_string(),
+        },
+        "prompt": prompt,
+        "rolled_back": rolled_back,
+        "session_vbios_source": session_source,
+        "override_active": override_active,
+        "session_note": session_note,
+    }))
+}
+
+/// reset-vbios-override：GPU 无关纯注册表路径（run_invocation 短路进入，Windows-only）。
+/// GPU 代码 43 / 驱动拒载 override 时这是唯一的恢复入口——vix loader 的
+/// unload 同样不依赖 GPU 存活。
+#[cfg(windows)]
+fn render_reset_vbios_override_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
+    let entries = nvoc_core::vbios_override::clear_all_nvidia_overrides()
+        .map_err(|e| CliError::new(format!("reset-vbios-override: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => {
+            let list: Vec<Value> = entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "instance_id": e.instance_id,
+                        "description": e.description,
+                        "override_was_present": e.had_value,
+                        "had_vbios": e.had_vbios,
+                        "had_romoverride_fragments": e.had_romoverride,
+                        "cleared": e.cleared,
+                        "cleared_vbios": e.cleared_vbios,
+                        "cleared_romoverride_fragments": e.cleared_romoverride,
+                    })
+                })
+                .collect();
+            let rendered = serde_json::to_string(&json!({
+                "adapters": list,
+                "restart_hint": "the removed override keeps running until the next driver init — restart Windows or disable/enable the GPU to fall back to the on-flash VBIOS",
+            }))?;
+            Ok(RunOutput {
+                rendered,
+                exit_code: 0,
+            })
+        }
+        OutputFormat::Human => {
+            let mut text = vec!["reset-vbios-override (GPU-independent registry lane)".to_string()];
+            for e in &entries {
+                text.push(format!(
+                    "  {} [{}]: override was present: {} (vbios: {}, romOverride: {} fragment(s)), cleared: {} (vbios: {}, romOverride: {} fragment(s))",
+                    e.description,
+                    e.instance_id,
+                    if e.had_value { "yes" } else { "no" },
+                    if e.had_vbios { "yes" } else { "no" },
+                    e.had_romoverride,
+                    if e.cleared { "yes" } else { "no" },
+                    if e.cleared_vbios { "yes" } else { "no" },
+                    e.cleared_romoverride
+                ));
+            }
+            if entries.is_empty() {
+                text.push("  (no NVIDIA display adapters found)".to_string());
+            }
+            text.push(
+                "restart Windows (or disable/enable the GPU) to fall back to the on-flash VBIOS"
+                    .to_string(),
+            );
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+/// `get-vbios-override --dump-dir` 的 code-43 安全路径：只走 SetupDi +
+/// 注册表（`GpuTarget::without_backends`），不碰 NVAPI live 镜像。GPU 驱动
+/// 初始化失败（code 43）时这是唯一还能取证的读面。
+#[cfg(windows)]
+fn render_vbios_override_dump_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
+    let dir = invocation
+        .options
+        .get("dump-dir")
+        .and_then(|v| v.first())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| CliError::new("--dump-dir requires a directory"))?;
+    let target = nvoc_core::GpuTarget::without_backends(nvoc_core::GpuId(0), 0);
+    let statuses = nvoc_core::operation::run(&target, nvoc_core::QueryVbiosOverrideStatus)
+        .map_err(|e| CliError::new(format!("get-vbios-override: {e}")))?
+        .output;
+    let dumps = dump_vbios_override_adapters(
+        statuses.as_slice(),
+        dir,
+        invocation.options.contains_key("all"),
+    )?;
+    match invocation.output {
+        OutputFormat::Json => {
+            let adapters: Vec<Value> = statuses
+                .iter()
+                .filter(|a| invocation.options.contains_key("all") || a.is_nvidia)
+                .map(|a| {
+                    json!({
+                        "pci": format!("{:02x}:{:02x}.{}", a.bus, a.device, a.func),
+                        "instance_id": a.instance_id,
+                        "description": a.description,
+                        "override_present": a.override_len.is_some(),
+                        "override_len": a.override_len,
+                        "romoverride_fragments": a.romoverride_fragments.len(),
+                        "session_vbios_source": a.session_vbios_source,
+                        "session_vbios_len": a.session_vbios_len,
+                    })
+                })
+                .collect();
+            let rendered = serde_json::to_string(&json!({
+                "dump_dir": dir,
+                "adapters": adapters,
+                "dumps": dumps,
+                "source": "registry-only (SetupDi + devreg; no live GPU/NVAPI read)",
+                "note": "safe while the GPU is code 43; manifest.json in each subdir carries SHA256 + per-PCIR/NPDS checksum status",
+            }))?;
+            Ok(RunOutput {
+                rendered,
+                exit_code: 0,
+            })
+        }
+        OutputFormat::Human => {
+            let mut text = vec!["get-vbios-override (registry-only, code-43 safe)".to_string()];
+            for d in &dumps {
+                text.push(format!(
+                    "  {} [{}] -> {}{}",
+                    d["instance_id"].as_str().unwrap_or("-"),
+                    d["pci"].as_str().unwrap_or("-"),
+                    d["dir"].as_str().unwrap_or("-"),
+                    match d["vbios_sha256"].as_str() {
+                        Some(sha) => format!("  vbios sha256 {sha}"),
+                        None => "  vbios: absent".to_string(),
+                    }
+                ));
+            }
+            if dumps.is_empty() {
+                text.push("  (no display adapters matched)".to_string());
+            }
+            text.push(
+                "diff vbios.bin against get-vbios --out / set-vbios-override --dry-run --out with: nvoc-cli diff-vbios LEFT RIGHT"
+                    .to_string(),
+            );
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+/// `VbiosSurfacePatch` 的 raw 编码按 source 不同；回执统一解码成 MHz，
+/// 避免把 profile/ladder 的 raw 当成 kHz（旧回执把 8400 显示成 8.4 MHz）。
+/// - factory-clock / factory-offset: kHz（÷1000）
+/// - pascal-p0 / pascal-profile-XX: raw = MHz/2（×2）
+/// - vp-p0 / vp-profile-XX: raw = MHz/4（×4）
+/// - pascal-ladder: MHz×2^15 定点（÷32768）
+/// - vp-ladder: 低 14 位直存 MHz（&0x3FFF）
+/// - vf-offset-min/max: 直存 i16 MHz
+fn vbios_surface_patch_mhz(source: &str, raw: i64) -> Option<f64> {
+    match source {
+        "factory-clock" | "factory-offset" => Some(raw as f64 / 1000.0),
+        "pascal-p0" => Some(raw as f64 * 2.0),
+        "vp-p0" => Some(raw as f64 * 4.0),
+        s if s.starts_with("pascal-profile-") => Some(raw as f64 * 2.0),
+        s if s.starts_with("vp-profile-") => Some(raw as f64 * 4.0),
+        "pascal-ladder" => Some(raw as f64 / 32768.0),
+        "vp-ladder" => Some((raw as u32 & 0x3FFF) as f64),
+        "vf-offset-min" | "vf-offset-max" => Some(raw as f64),
+        _ => None,
+    }
+}
+
+// ── Linux B′ 车道（GSP override payload + 内核补丁模块，2026-11-29）──────
+//
+// GPU 无关系统级命令（/proc + /sys + 文件面 + 少量 shell），不经 target
+// 管线、无 OperationKind。平台门在 renderer 内：Windows 上默认报
+// Linux-only；设 NVOC_LINUX_VBIOS_ROOT 指向假机树可在任意主机上做
+// dry-run 预演（测试/演示用）。
+
+fn linux_vbios_root() -> std::path::PathBuf {
+    std::env::var_os("NVOC_LINUX_VBIOS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
+fn render_linux_vbios_payload_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
+    let root = linux_vbios_root();
+    if !nvoc_core::linux_vbios::platform_supported()
+        && std::env::var_os("NVOC_LINUX_VBIOS_ROOT").is_none()
+    {
+        return Err(CliError::new(
+            "linux vbios lane: Linux-only (GSP override payload + kernel-module patch lane; \
+             no Windows registry equivalent) — set NVOC_LINUX_VBIOS_ROOT to preview against \
+             a fake machine tree",
+        ));
+    }
+    match invocation.command {
+        Some(Command::SetVbiosPayload) => render_set_vbios_payload(invocation, &root),
+        Some(Command::ResetVbiosPayload) => render_reset_vbios_payload(invocation, &root),
+        Some(Command::GetVbiosPayloadStatus) => render_get_vbios_payload_status(invocation, &root),
+        Some(Command::BuildVbiosModule) => render_build_vbios_module(invocation, &root),
+        _ => unreachable!("linux vbios short-circuit covers only its four commands"),
+    }
+}
+
+/// Linux lane 的补丁选项解析（与 set-vbios-override 同语义子集）。
+fn parse_linux_patch_set(
+    invocation: &Invocation,
+) -> CliResult<nvoc_core::linux_vbios::VbiosPatchSet> {
+    let mut set = nvoc_core::linux_vbios::VbiosPatchSet::default();
+    if let Some(w) = invocation
+        .options
+        .get("power-max-w")
+        .and_then(|v| v.first())
+    {
+        let watts: f64 = w
+            .parse()
+            .map_err(|e| CliError::new(format!("--power-max-w: {e}")))?;
+        set.power_peak_mw = Some((watts * 1000.0).round() as u32);
+    }
+    let (power_minimum_mw, power_default_mw, power_policy_override) =
+        parse_power_limit_opts(invocation)?;
+    set.power_minimum_mw = power_minimum_mw;
+    set.power_default_mw = power_default_mw;
+    set.power_policy_override = power_policy_override;
+    for (key, role) in [
+        ("volt-rel-mv", nvoc_core::vbios::tables_v3::RailRole::Rel),
+        ("volt-alt-mv", nvoc_core::vbios::tables_v3::RailRole::Alt),
+        ("volt-ov-mv", nvoc_core::vbios::tables_v3::RailRole::Ov),
+        (
+            "volt-vmin-mv",
+            nvoc_core::vbios::tables_v3::RailRole::VminEvaluated,
+        ),
+    ] {
+        if let Some(v) = invocation.options.get(key).and_then(|x| x.first()) {
+            let mv = v
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--{key}: {e}")))?;
+            set.voltage_walls_mv.push((role, mv));
+        }
+    }
+    for spec in invocation
+        .options
+        .get("thermal-temps")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, temps) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--thermal-temps {spec:?}: expected INDEX:C1,C2,C3"))
+        })?;
+        let idx: usize = idx
+            .parse()
+            .map_err(|e| CliError::new(format!("--thermal-temps: {e}")))?;
+        let mut vals = [0i16; 3];
+        for (i, part) in temps.split(',').enumerate().take(3) {
+            vals[i] = (part
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--thermal-temps: {e}")))?
+                * 32.0)
+                .round() as i16;
+        }
+        set.thermal_temps.push((idx, vals));
+    }
+    // Help/Windows lane use MHz; the patch functions store kHz — multiply here
+    // (the raw-value form was a 1000x unit bug on the Linux lane).
+    for spec in invocation
+        .options
+        .get("factory-clock")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, mhz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-clock {spec:?}: expected INDEX:MHZ"))
+        })?;
+        set.factory_clock_khz.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?,
+            (mhz.trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--factory-clock: {e}")))?
+                * 1000.0)
+                .round() as i64,
+        ));
+    }
+    for spec in invocation
+        .options
+        .get("factory-offset")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, mhz) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--factory-offset {spec:?}: expected INDEX:MHZ"))
+        })?;
+        set.factory_offset_khz.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?,
+            (mhz.trim()
+                .parse::<f64>()
+                .map_err(|e| CliError::new(format!("--factory-offset: {e}")))?
+                * 1000.0)
+                .round() as i64,
+        ));
+    }
+    for spec in invocation.options.get("factory-flag").into_iter().flatten() {
+        set.factory_flags.push(parse_factory_flag(spec)?);
+    }
+    // P0 是 ID 0x0F 的特化；解析走同一套 triplet 语义。
+    if let Some(spec) = invocation.options.get("pascal-p0").and_then(|v| v.first()) {
+        set.pascal_p0_limits = Some(parse_profile_limits(&format!("15:{spec}"), "--pascal-p0")?.1);
+    }
+    for spec in invocation
+        .options
+        .get("pascal-profile")
+        .into_iter()
+        .flatten()
+    {
+        set.pascal_profile_limits
+            .push(parse_profile_limits(spec, "--pascal-profile")?);
+    }
+    if let Some(spec) = invocation.options.get("vp-p0").and_then(|v| v.first()) {
+        set.vp_p0_limits = Some(parse_profile_limits(&format!("15:{spec}"), "--vp-p0")?.1);
+    }
+    for spec in invocation.options.get("vp-profile").into_iter().flatten() {
+        set.vp_profile_limits
+            .push(parse_profile_limits(spec, "--vp-profile")?);
+    }
+    for spec in invocation.options.get("fan-max").into_iter().flatten() {
+        let (ch, level) = spec
+            .split_once(':')
+            .map(|(a, b)| (a, Some(b)))
+            .unwrap_or((spec, None));
+        let ch: usize = ch
+            .parse()
+            .map_err(|e| CliError::new(format!("--fan-max: {e}")))?;
+        let level = match level {
+            Some(v) => {
+                let n: u16 = v
+                    .trim()
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--fan-max: {e}")))?;
+                // 无 clamp（用户裁定）：duty 字节语义由卡/驱动裁。
+                Some(u8::try_from(n).map_err(|_| {
+                    CliError::new(format!("--fan-max level {n}% exceeds the u8 duty byte"))
+                })?)
+            }
+            None => None,
+        };
+        set.fan_force.push((ch, level));
+    }
+    for spec in invocation
+        .options
+        .get("perf-cf-target")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, raw) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--perf-cf-target {spec:?}: expected INDEX:RAW"))
+        })?;
+        let raw: u32 = match raw.trim().strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16)
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+            None => raw
+                .trim()
+                .parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+        };
+        set.perf_cf_targets.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-target: {e}")))?,
+            raw,
+        ));
+    }
+    for spec in invocation
+        .options
+        .get("perf-cf-policy")
+        .into_iter()
+        .flatten()
+    {
+        let (idx, state) = spec.split_once(':').ok_or_else(|| {
+            CliError::new(format!("--perf-cf-policy {spec:?}: expected INDEX:ON|OFF"))
+        })?;
+        let active = match state.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => true,
+            "off" | "0" | "false" => false,
+            other => {
+                return Err(CliError::new(format!(
+                    "--perf-cf-policy state {other:?}: expected ON|OFF"
+                )));
+            }
+        };
+        set.perf_cf_policies.push((
+            idx.parse()
+                .map_err(|e| CliError::new(format!("--perf-cf-policy: {e}")))?,
+            active,
+        ));
+    }
+    if let Some(v) = invocation
+        .options
+        .get("pascal-ladder")
+        .and_then(|v| v.first())
+    {
+        let mhz: f64 = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("--pascal-ladder: {e}")))?;
+        // 无 clamp（用户裁定）：编码域检查在 patch fn（u32 fixed-point）。
+        set.pascal_ladder_mhz = Some(mhz);
+    }
+    if let Some(v) = invocation
+        .options
+        .get("vp-ladder-max")
+        .and_then(|v| v.first())
+    {
+        let mhz: f64 = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("--vp-ladder-max: {e}")))?;
+        // 无 clamp；编码域检查在 plan fn（14-bit MHz）。
+        set.vp_ladder_mhz = Some(mhz);
+    }
+    if let Some(spec) = invocation
+        .options
+        .get("vf-offset-range")
+        .and_then(|v| v.first())
+    {
+        set.vf_offset_range = Some(parse_vf_offset_range(spec)?);
+    }
+    if let Some(raw) = invocation.options.get("vf-domain").and_then(|v| v.first()) {
+        set.vf_domain = parse_usize(raw, "--vf-domain")?;
+    }
+    Ok(set)
+}
+
+fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let patch = parse_linux_patch_set(invocation)?;
+    let mode = invocation
+        .options
+        .get("mode")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("none");
+    let req = nvoc_core::linux_vbios::SetRequest {
+        device: invocation
+            .options
+            .get("device")
+            .and_then(|v| v.first())
+            .cloned(),
+        image: match invocation.options.get("image").and_then(|v| v.first()) {
+            Some(path) => Some(
+                std::fs::read(path)
+                    .map_err(|e| CliError::new(format!("failed to read --image {path:?}: {e}")))?,
+            ),
+            None => None,
+        },
+        payload: match invocation.options.get("payload").and_then(|v| v.first()) {
+            Some(path) => {
+                Some(std::fs::read(path).map_err(|e| {
+                    CliError::new(format!("failed to read --payload {path:?}: {e}"))
+                })?)
+            }
+            None => None,
+        },
+        patch,
+        mode: nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
+        assume_yes: invocation.options.contains_key("yes"),
+        auto_apply: invocation.options.contains_key("auto-apply"),
+        auto_apply_polls: 20,
+        dry_run: invocation.options.contains_key("dry-run"),
+    };
+    let out = nvoc_core::linux_vbios::set_vbios_payload(root, &req)
+        .map_err(|e| CliError::new(format!("set-vbios-payload: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "device": {"bdf": out.device.bdf, "vendor": out.device.vendor, "device": out.device.device, "model": out.device.model},
+                "payload_path": out.payload_path,
+                "payload_size": out.payload_size,
+                "payload_sha256": out.payload_sha256,
+                "legacy_offset": out.legacy_offset,
+                "legacy_length": out.legacy_length,
+                "cut_at": out.cut_at,
+                "tail_trimmed": out.tail_trimmed,
+                "checksum_repaired": out.checksum_repaired,
+                "conf_path": out.conf_path,
+                "conf_devices": out.conf_devices,
+                "mode": out.mode.as_str(),
+                "applied": out.applied,
+                "rolled_back": out.rolled_back,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!(
+                "set-vbios-payload [{}] {} — {}",
+                out.mode.as_str(),
+                out.device.bdf,
+                out.device.model
+            )];
+            text.push(format!(
+                "  payload: {} ({} bytes, sha256 {}…)",
+                out.payload_path,
+                out.payload_size,
+                &out.payload_sha256[..16.min(out.payload_sha256.len())]
+            ));
+            if out.cut_at.is_some() {
+                text.push(format!(
+                    "  first-bank cut at {:#x}, tail trimmed {} bytes",
+                    out.cut_at.unwrap_or(0),
+                    out.tail_trimmed
+                ));
+            }
+            text.push(format!(
+                "  conf: {} ({})",
+                out.conf_path,
+                out.conf_devices.join(", ")
+            ));
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing written".to_string());
+            } else if out.rolled_back {
+                text.push("  auto-apply ROLLED BACK this run's changes — the device did not come back; stock is in place".to_string());
+            } else if out.applied {
+                text.push(
+                    "  applied — check dmesg `vbios_override` lines and nvidia-smi -q -d POWER"
+                        .to_string(),
+                );
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_reset_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let mode = invocation
+        .options
+        .get("mode")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("reload");
+    let out = nvoc_core::linux_vbios::reset_vbios_payload(
+        root,
+        invocation
+            .options
+            .get("device")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
+        invocation.options.contains_key("dry-run"),
+    )
+    .map_err(|e| CliError::new(format!("reset-vbios-payload: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "removed": out.removed,
+                "conf_devices_before": out.conf_devices_before,
+                "mode": out.mode.as_str(),
+                "applied": out.applied,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!("reset-vbios-payload [{}]", out.mode.as_str())];
+            for r in &out.removed {
+                text.push(format!("  removed: {r}"));
+            }
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing written".to_string());
+            } else if out.applied {
+                text.push(
+                    "  reset applied — stock VBIOS is back (verify with nvidia-smi)".to_string(),
+                );
+            } else {
+                text.push("  files removed; takes effect at the next driver load".to_string());
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let st = nvoc_core::linux_vbios::status(root)
+        .map_err(|e| CliError::new(format!("get-vbios-payload-status: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "driver_version": st.driver_version,
+                "kernel": st.kernel,
+                "module_path": st.module_path,
+                "patched_module": st.patched_module,
+                "gpus": st.gpus.iter().map(|g| json!({
+                    "bdf": g.bdf, "vendor": g.vendor, "device": g.device, "model": g.model,
+                })).collect::<Vec<_>>(),
+                "conf_path": st.conf_path,
+                "conf_devices": st.conf_devices.iter().map(|d| json!({
+                    "bdf": d.bdf, "size": d.size, "image_rel": d.image_rel,
+                })).collect::<Vec<_>>(),
+                "payloads": st.payloads.iter().map(|p| json!({
+                    "name": p.name, "size": p.size, "sha256": p.sha256,
+                })).collect::<Vec<_>>(),
+                "override_log": st.override_log,
+                "power_summary": st.power_summary,
+                "notes": st.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec!["get-vbios-payload-status (Linux GSP override lane)".to_string()];
+            text.push(format!(
+                "  driver: {}  kernel: {}",
+                st.driver_version.as_deref().unwrap_or("?"),
+                st.kernel.as_deref().unwrap_or("?")
+            ));
+            text.push(format!(
+                "  module: {} — override patch marker: {}",
+                st.module_path.as_deref().unwrap_or("?"),
+                if st.patched_module {
+                    "present"
+                } else {
+                    "MISSING (run build-vbios-module)"
+                }
+            ));
+            for g in &st.gpus {
+                text.push(format!(
+                    "  gpu {} {:04x}:{:04x} {}",
+                    g.bdf, g.vendor, g.device, g.model
+                ));
+            }
+            if st.conf_devices.is_empty() {
+                text.push(format!("  conf: none at {}", st.conf_path));
+            } else {
+                for d in &st.conf_devices {
+                    text.push(format!(
+                        "  conf {} → {} ({} bytes)",
+                        d.bdf, d.image_rel, d.size
+                    ));
+                }
+            }
+            for p in &st.payloads {
+                text.push(format!("  payload {} ({} bytes)", p.name, p.size));
+            }
+            for l in &st.override_log {
+                text.push(format!("  kernel: {l}"));
+            }
+            for n in &st.notes {
+                text.push(format!("  note: {n}"));
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+fn render_build_vbios_module(invocation: &Invocation, root: &Path) -> CliResult<RunOutput> {
+    let source = invocation
+        .options
+        .get("source")
+        .and_then(|v| v.first())
+        .map(std::path::PathBuf::from);
+    let dry_run = invocation.options.contains_key("dry-run");
+    let Some(source) = source else {
+        // 探测模式：只报驱动版本 + 补丁是否已在位（不需要 --source 树）。
+        return Err(CliError::new(
+            "build-vbios-module: --source <open-gpu-kernel-modules tree> required (probe: \
+             point it at the tree for version/patch-state check)",
+        ));
+    };
+    let out = nvoc_core::linux_vbios::build_module(
+        root,
+        &source,
+        invocation
+            .options
+            .get("jobs")
+            .and_then(|v| v.first())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8),
+        invocation.options.contains_key("install"),
+        invocation.options.contains_key("reload"),
+        dry_run,
+    )
+    .map_err(|e| CliError::new(format!("build-vbios-module: {e}")))?;
+    match invocation.output {
+        OutputFormat::Json => Ok(RunOutput {
+            rendered: serde_json::to_string(&json!({
+                "driver_version": out.driver_version,
+                "kernel": out.kernel,
+                "already_patched": out.patch_report.already_patched,
+                "patch_edits": out.patch_report.edits,
+                "backups": out.patch_report.backups.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "built": out.built,
+                "installed": out.installed,
+                "verified": out.verified,
+                "reloaded": out.reloaded,
+                "dry_run": out.dry_run,
+                "notes": out.notes,
+            }))?,
+            exit_code: 0,
+        }),
+        OutputFormat::Human => {
+            let mut text = vec![format!(
+                "build-vbios-module: driver {} (kernel {})",
+                out.driver_version,
+                out.kernel.as_deref().unwrap_or("?")
+            )];
+            text.push(format!(
+                "  patch: {} ({} edit(s){})",
+                if out.patch_report.already_patched {
+                    "already in place"
+                } else {
+                    "applied"
+                },
+                out.patch_report.edits.len(),
+                if out.patch_report.backups.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} backup(s)", out.patch_report.backups.len())
+                }
+            ));
+            for b in &out.built {
+                text.push(format!("  built: {b}"));
+            }
+            for i in &out.installed {
+                text.push(format!("  installed: {i}"));
+            }
+            for n in &out.notes {
+                text.push(format!("  note: {n}"));
+            }
+            if out.dry_run {
+                text.push("  DRY RUN — nothing executed".to_string());
+            } else if out.verified {
+                text.push("  verified: modinfo vbios_override_per_gpu=1 — modprobe will now stage the override".to_string());
+            }
+            Ok(RunOutput {
+                rendered: text.join("\n"),
+                exit_code: 0,
+            })
+        }
+    }
+}
+
+/// set-vbios-override --image：GPU 无关直写（外部镜像不需要 live GPU；
+/// --power-max-w 的 live 镜像路径仍走 target 管线）。
+#[cfg(windows)]
+fn render_set_vbios_override_image_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
+    let Some(path) = invocation.options.get("image").and_then(|v| v.first()) else {
+        return Err(CliError::new(
+            "set-vbios-override --image: path required".to_string(),
+        ));
+    };
+    let image = std::fs::read(path)
+        .map_err(|e| CliError::new(format!("failed to read --image {path:?}: {e}")))?;
+    if image.len() < 512 || image[..2] != [0x55, 0xAA] {
+        return Err(CliError::new(
+            "set-vbios-override: --image must start with the 55 AA legacy image".to_string(),
+        ));
+    }
+    let dry_run = invocation.options.contains_key("dry-run");
+    let out_path = invocation
+        .options
+        .get("out")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .filter(|p| !p.is_empty());
+    if out_path.is_some() && !dry_run {
+        return Err(CliError::new(
+            "--out with --image requires --dry-run (the image is already a file; --out only re-writes it without touching the registry)",
+        ));
+    }
+    if dry_run {
+        if let Some(path) = out_path {
+            std::fs::write(path, &image)
+                .map_err(|e| CliError::new(format!("failed to write --out {path:?}: {e}")))?;
+        }
+        return match invocation.output {
+            OutputFormat::Json => {
+                let rendered = serde_json::to_string(&json!({
+                    "dry_run": true,
+                    "out_path": out_path,
+                    "image_len": image.len(),
+                    "image_sha256": nvoc_core::vbios::diff::sha256_hex(&image),
+                    "value": "vbios",
+                    "restart_hint": "dry run: no registry write; the --image bytes are already the payload",
+                }))?;
+                Ok(RunOutput {
+                    rendered,
+                    exit_code: 0,
+                })
+            }
+            OutputFormat::Human => Ok(RunOutput {
+                rendered: format!(
+                    "set-vbios-override --image (dry run)\n  Image: {} bytes, sha256 {}{}\n  registry NOT written",
+                    image.len(),
+                    nvoc_core::vbios::diff::sha256_hex(&image),
+                    out_path
+                        .map(|p| format!("\n  written to: {p}"))
+                        .unwrap_or_default()
+                ),
+                exit_code: 0,
+            }),
+        };
+    }
+    let adapters = nvoc_core::vbios_override::enumerate_display_adapters()
+        .map_err(|e| CliError::new(format!("set-vbios-override: {e}")))?;
+    let nvidia: Vec<_> = adapters.iter().filter(|a| a.is_nvidia).collect();
+    let adapter = if nvidia.len() == 1 {
+        nvidia[0]
+    } else {
+        return Err(CliError::new(format!(
+            "expected exactly one NVIDIA display adapter (GPU-independent lane has no BDF match); found {} — use the GPU-targeted lane while the GPU is alive",
+            nvidia.len()
+        )));
+    };
+    let previous_len = nvoc_core::vbios_override::read_override(&adapter.instance_id)
+        .ok()
+        .flatten()
+        .map(|v| v.len());
+    nvoc_core::vbios_override::write_override(&adapter.instance_id, &image)
+        .map_err(|e| CliError::new(format!("set-vbios-override: {e}")))?;
+    let dump_dir = invocation
+        .options
+        .get("dump-dir")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .filter(|p| !p.is_empty());
+    let dumps = match dump_dir {
+        Some(dir) => {
+            let probe = nvoc_core::GpuTarget::without_backends(nvoc_core::GpuId(0), 0);
+            let statuses =
+                nvoc_core::operation::run(&probe, nvoc_core::QueryVbiosOverrideStatus)?.output;
+            dump_vbios_override_adapters(&statuses, dir, false)?
+        }
+        None => Vec::new(),
+    };
+    match invocation.output {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string(&json!({
+                "instance_id": adapter.instance_id,
+                "description": adapter.description,
+                "image_len": image.len(),
+                "previous_override_len": previous_len,
+                "dump_dir": dump_dir,
+                "dumps": dumps,
+                "value": "vbios",
+                "restart_hint": "restart Windows (default driver mode) OR disable/enable the GPU (GSP firmware mode) to load; rollback = reset-vbios-override (works with the GPU dead)",
+            }))?;
+            Ok(RunOutput {
+                rendered,
+                exit_code: 0,
+            })
+        }
+        OutputFormat::Human => Ok(RunOutput {
+            rendered: format!(
+                "set-vbios-override --image (GPU-independent registry lane)\n  {} [{}]\n  Image: {} bytes (previous override: {})\n  restart: Windows restart (default) / disable+enable GPU (GSP mode); rollback: reset-vbios-override",
+                adapter.description,
+                adapter.instance_id,
+                image.len(),
+                previous_len
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "none".into())
+            ),
+            exit_code: 0,
+        }),
+    }
+}
+
 fn render_list_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
     let filter = invocation
         .positionals
@@ -2292,6 +3496,55 @@ fn power_command_json(channel: u8, command: u32, value: u32, applied: bool) -> V
     out
 }
 
+/// Temperature-sim input lane (`set/reset-thermal-channel-override` (state in get-thermal-channels `inputs`), the mVolt+
+/// "Thermal inputs" surface): control-view state joined with the
+/// get-thermal-channels primary mapping for the per-channel role labels
+/// (the 0/1 GPU↔hotspot order is generation-dependent — 2070 flips it).
+fn thermal_inputs_json(
+    state: &NvapiThermalInputState,
+    primaries: Option<&NvapiThermalChannelSnapshot>,
+) -> Value {
+    const TYPE_NAMES: [&str; 5] = [
+        "GPU_AVG",
+        "GPU_MAX(hotspot)",
+        "BOARD",
+        "MEMORY(vram)",
+        "PWR_SUPPLY",
+    ];
+    let role_of = |ch: usize| -> Option<&'static str> {
+        primaries.and_then(|snap| {
+            snap.info
+                .primary
+                .iter()
+                .position(|slot| slot.is_some_and(|i| i as usize == ch))
+                .and_then(|ty| TYPE_NAMES.get(ty).copied())
+        })
+    };
+    json!({
+        "supported": true,
+        "channel_mask": format!("0x{:08X}", state.channel_mask),
+        "channels": state.channels.iter().map(|c| json!({
+            "channel": c.channel,
+            "role": role_of(c.channel),
+            "applied": c.applied,
+            "sim_c": c.sim_c,
+        })).collect::<Vec<_>>(),
+        "hint": "settable set = channels 0..5 (mVolt UI map [1,3,4,5,2,0]); set-thermal-channel-override arms one, reset-thermal-channel-override restores the real sensor",
+    })
+}
+
+/// `--channel` parser for the thermal-channel-override lane: the settable set
+/// is the six mVolt UI-mapped driver channels (0..5).
+fn parse_thermal_input_channel(raw: &str) -> CliResult<usize> {
+    let ch = parse_usize(raw, "--channel")?;
+    if ch > 5 {
+        return Err(CliError::new(format!(
+            "--channel {ch} out of range (temperature-sim inputs are 0..5; on RTX50: 0=GPU_MAX/hotspot 1=GPU_AVG 2=VRAM, 3..5 aux)"
+        )));
+    }
+    Ok(ch)
+}
+
 fn parse_command(raw: &str) -> CliResult<Command> {
     // Naming-compat aliases: the per-pstate baseVoltage SET predates the
     // "legacy overvolt" GET naming; alias keeps the get/set pair obvious.
@@ -2615,7 +3868,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("slot")
             .value_name("SLOT")
             .action(ArgAction::Set)
-            .help("set-volt-rail-limit: melonVolt payload dword 0..3 (0 = the uV offset; 1 = VBIOS max wall offset, user A/B; 2 = VRM max wall offset; 3 = VMIN/min-hold offset, P100/582.41-pinned; ⚠️ 4/5 no known use — -300 crashed 4060L/610, -100..-200 observed safe, honored as-is). ClkDomains family (set/reset-private-freq-domain-global-offset): RAW record dword to write (0-7, never remapped; 10~40系 planes live in 0=freq/1=volt, Blackwell 50系 in 2=freq/3=volt — prefer the --freq/--volt aliases; 2-7 driver-opaque on 10~40系 — identify via A/B with get-clk-domain-freq). reset-private-vftable-offset: 0 = freq plane (mode-0 kHz offsets), 1 = volt plane (mode-1 raw values)"),
+            .help("set/reset-temp-limit --nvapi: thermal-policy slot 0..15 whose throttle curve to write/restore (TARGET RMW lane; RTX 50: 0=GPU wall 87C / 1=Hotspot 105C / 4=Memory 105C; Turing: 2=target-temp wall [65,81,88], bypasses the Allowed soft wall). set-volt-rail-limit: melonVolt payload dword 0..3 (0 = the uV offset; 1 = VBIOS max wall offset, user A/B; 2 = VRM max wall offset; 3 = VMIN/min-hold offset, P100/582.41-pinned; ⚠️ 4/5 no known use — -300 crashed 4060L/610, -100..-200 observed safe, honored as-is). ClkDomains family (set/reset-private-freq-domain-global-offset): RAW record dword to write (0-7, never remapped; 10~40系 planes live in 0=freq/1=volt, Blackwell 50系 in 2=freq/3=volt — prefer the --freq/--volt aliases; 2-7 driver-opaque on 10~40系 — identify via A/B with get-clk-domain-freq). reset-private-vftable-offset: 0 = freq plane (mode-0 kHz offsets), 1 = volt plane (mode-1 raw values)"),
         "freq" => Arg::new("freq")
             .long("freq")
             .action(ArgAction::SetTrue)
@@ -2644,6 +3897,15 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .value_name("IDX")
             .action(ArgAction::Set)
             .help("Fan-curve slot index (0-3; default 0)"),
+        "pff-curve" => Arg::new("pff-curve")
+            .long("pff-curve")
+            .value_name("TEMP:MHZ,...")
+            .action(ArgAction::Set)
+            .help("set-temp-limit --nvapi: PFF throttle curve, fan-curve style \"temp:freq_mhz,temp:freq_mhz,temp:freq_mhz\" (1-3 points, strictly increasing temp; uiT{1,2,3}OCY — 10/40-series lane; RTX 50 desktop refuses this family, use --slot (TARGET RMW lane))"),
+        "remove-tdp-limit" => Arg::new("remove-tdp-limit")
+            .long("remove-tdp-limit")
+            .action(ArgAction::SetTrue)
+            .help("set-temp-limit --nvapi: also set bRemoveTdpLimit on the policy entry (strip the TDP-based throttle alongside the temp wall)"),
         "cooler" => Arg::new("cooler")
             .long("cooler")
             .value_name("IDX")
@@ -2665,12 +3927,22 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("mode")
             .value_name("MODE")
             .action(ArgAction::Set)
-            .help("Whisper Mode 2.0 acoustic mode: quieter, quiet, or balanced (or 0/1/2); on reset-private-vftable-offset: freq or raw (clear only that mode's offsets, default both — same plane as --freq/--volt and --slot 0/1)"),
+            .help("Whisper Mode 2.0 acoustic mode: quieter, quiet, or balanced (or 0/1/2); on reset-private-vftable-offset: freq or raw (clear only that mode's offsets, default both — same plane as --freq/--volt and --slot 0/1); on set-vbios-override: file (default — whole-image `vbios` value, vix lane) or patch (mVolt direct lane — romOverride wildcard fragment for the cap byte); on set-vbios-payload/reset-vbios-payload: hot (per-GPU unbind/bind), reload (rmmod+modprobe), or none (files only — default for set, reload for reset)"),
         "out" => Arg::new("out")
             .long("out")
             .value_name("FILE")
             .action(ArgAction::Set)
-            .help("get-vbios: write the VBIOS image to FILE (e.g. vbios.rom); profile-export: output package path (.nvocprofile.json, default ./nvoc-profiles.nvocprofile.json)"),
+            .help("get-vbios: write the VBIOS image to FILE (e.g. vbios.rom); set-vbios-override --mode file: with --dry-run, write the patched image to FILE without touching the registry; profile-export: output package path (.nvocprofile.json, default ./nvoc-profiles.nvocprofile.json)"),
+        "dump-dir" => Arg::new("dump-dir")
+            .long("dump-dir")
+            .value_name("DIR")
+            .action(ArgAction::Set)
+            .help("get-vbios-override: dump the raw registry surfaces per adapter into DIR (vbios.bin, session-vbios.bin, romOverride-NN.bin, manifest.json with SHA256 and per-image checksums). Read-only; works with the GPU in code 43. set-vbios-override: snapshot the just-written registry state into DIR immediately after the write and BEFORE --auto-apply rollback — the forensic copy of a rejected image"),
+        "max-runs" => Arg::new("max-runs")
+            .long("max-runs")
+            .value_name("N")
+            .action(ArgAction::Set)
+            .help("diff-vbios: cap the number of recorded byte-diff runs (default 2048, 0 = unlimited); runs_total still reports the full count"),
         "dump" => Arg::new("dump")
             .long("dump")
             .action(ArgAction::SetTrue)
@@ -2771,6 +4043,193 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("unsafe")
             .action(ArgAction::SetTrue)
             .help("set-private-vftable-{point,range}-offset on a server Pascal dual-plane card: write the ONE addressed plane instead of the default paired write (both planes converged, safe order). Single-plane writes are your responsibility: plane B > plane A feeds the GPU a non-monotonic table and soft-hangs it"),
+        "power-max-w" => Arg::new("power-max-w")
+            .long("power-max-w")
+            .value_name("W")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: target power ceiling in watts (nvidia-smi Max Power Limit source; the P+0x2C power-budget cap entry). --mode file patches the image + checksum + writes the `vbios` whole-image value; --mode patch writes a wildcard romOverride fragment for the same byte. Admin; consumed at the next driver init"),
+        "power-min-w" => Arg::new("power-min-w")
+            .long("power-min-w")
+            .value_name("W")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): TGP/board cap entry MIN in watts (entry+2, the same P+0x2C cap entry as --power-max-w). The driver requires min<=default<=max, so raise --power-default/--power-max-w with it; values are passed through verbatim (no safety clamp)"),
+        "power-default" => Arg::new("power-default")
+            .long("power-default")
+            .value_name("W")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): TGP/board cap entry DEFAULT/avg in watts (entry+6, same cap entry as --power-max-w; the value NVAPI/`get-pwr-cur-info` reports as default). Pair with --power-max-w (and --power-min-w if needed) so min<=default<=max holds"),
+        "power-policy" => Arg::new("power-policy")
+            .long("power-policy")
+            .value_name("INDEX:MIN,DEFAULT,MAX")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): override any `get-pwr-cur-info` Policies row's min/default/max. INDEX = the row index (VBIOS power-policy row = NVAPI Policies index); values use the row's display unit (power rows W, current rows A); use '-' or an empty field to skip, e.g. '2:100,150,350' or '2::,350'. The final triple must satisfy min<=default<=max (driver consistency). 3x Turing/Ampere/Ada only; GB20x/Pascal fail closed"),
+        "ocp-amps" => Arg::new("ocp-amps")
+            .long("ocp-amps")
+            .value_name("A")
+            .action(ArgAction::Set)
+            .help("set-vbios-override --mode patch: NVVDD OCP current ceiling in amps — locates the kind-10 (NVVDD OCP) row in the live image's power-policy table and writes a wildcard romOverride fragment (mA units). If the image has no kind-10 row (GB20x often), the error lists every row (kind/max-offset/default) for manual --patch"),
+        "append" => Arg::new("append")
+            .long("append")
+            .action(ArgAction::SetTrue)
+            .conflicts_with("overwrite")
+            .help("set-vbios-override --mode patch (default behavior): merge by offset — existing romOverride fragments are KEPT (e.g. mVolt's OCP patches), same-offset fragments replaced by yours; the report shows kept/replaced/added counts"),
+        "overwrite" => Arg::new("overwrite")
+            .long("overwrite")
+            .action(ArgAction::SetTrue)
+            .help("set-vbios-override --mode patch: wipe the ENTIRE existing romOverride chain (00..FF + 000..999) and write only your fragments — use when the old chain is known-bad"),
+        "nvvdd-ocp-amps-default" => Arg::new("nvvdd-ocp-amps-default")
+            .long("nvvdd-ocp-amps-default")
+            .value_name("A")
+            .action(ArgAction::Set)
+            .help("set-vbios-override --mode patch: NVVDD OCP DEFAULT current in amps — patches the same kind-10 row's default field (the min..DEFAULT..max triple; companion of --ocp-amps which sets the max)"),
+        "volt-rel-mv" => Arg::new("volt-rel-mv")
+            .long("volt-rel-mv")
+            .value_name("MV")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: NVVDD REL (runtime ceiling, temperature-derated curve) target in mV — file mode patches the curve equation's max clamp (+7); patch mode writes wildcard romOverride fragments for the same bytes. Stock 5060 Ti clamp 900..1120 mV"),
+        "volt-alt-mv" => Arg::new("volt-alt-mv")
+            .long("volt-alt-mv")
+            .value_name("MV")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: NVVDD ALT/OP (backup ceiling) target in mV — the stock equation on GB20x is a small increment constant (e.g. +20 mV), so the value you pass REPLACES the equation clamp/value, not an increment"),
+        "volt-ov-mv" => Arg::new("volt-ov-mv")
+            .long("volt-ov-mv")
+            .value_name("MV")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: NVVDD OV (fixed ceiling = the driver's Vrm Max Wall, follow-OV constant) target in mV — stock 5060 Ti 1200 mV. This is the wall mVolt's Voltage page shows as 'OV' with theoretical max 1280"),
+        "volt-vmin-mv" => Arg::new("volt-vmin-mv")
+            .long("volt-vmin-mv")
+            .value_name("MV")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: NVVDD VMIN (evaluated @+0x13) target in mV — stock is a min/max tree (state 'stock', driver computes it); a value pins the root clamp"),
+        "patch" => Arg::new("patch")
+            .long("patch")
+            .value_name("OFFSET=HEX")
+            .action(ArgAction::Append)
+            .help("set-vbios-override --mode patch: raw wildcard fragment, repeatable — write HEX bytes (LE) at image OFFSET, e.g. --patch 0x57B2E=98929800 (mVolt's 5060 Ti sample offsets: 0x57B2E / 0x57B30 board-power trio, 0x57B94). Bypasses all auto-location"),
+        "image" => Arg::new("image")
+            .long("image")
+            .value_name("FILE")
+            .action(ArgAction::Set)
+            .help("set-vbios-override: write an externally patched VBIOS image (.rom, vix editor output) as-is instead of auto-patching power"),
+        "thermal-temps" => Arg::new("thermal-temps")
+            .long("thermal-temps")
+            .value_name("INDEX:C1,C2,C3")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): thermal-policy wall patch, repeatable — write three 1/32C cells of entry INDEX, e.g. --thermal-temps 0:95,95,95 (TU106 #0 class1 [89/89/89] = the primary throttle wall). Sane range -60..200 C"),
+        "factory-clock" => Arg::new("factory-clock")
+            .long("factory-clock")
+            .value_name("INDEX:MHZ")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): factory boost clock patch, repeatable — P+0x98 clocks table entry INDEX to MHZ (TU106 clocks[1]=1650 MHz is the rated boost; this is the first-order server-card P0 ceiling patch)"),
+        "factory-offset" => Arg::new("factory-offset")
+            .long("factory-offset")
+            .value_name("INDEX:MHZ")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): factory clock offset patch, repeatable — P+0x98 offsets table entry INDEX to signed MHZ (TU106 offsets[1]=+45 MHz)"),
+        "factory-flag" => Arg::new("factory-flag")
+            .long("factory-flag")
+            .value_name("TABLE:INDEX:VALUE")
+            .action(ArgAction::Append)
+            .help("set-vbios-override/set-vbios-payload (both modes): write a P+0x98 factory-clock entry's flag byte — TABLE = clocks|clock or offsets|offset, INDEX = 0..1, VALUE = 0x.. or decimal u8 (raw, no clamp). The frequency writers (--factory-clock/--factory-offset) preserve this byte; on T10/P100 the record flags are 0 (table inert), TU106 clocks[1]/offsets[0] are 1. Use this to enable/disable an entry explicitly"),
+        "pascal-profile" => Arg::new("pascal-profile")
+            .long("pascal-profile")
+            .value_name("ID:L1[,L2[,L3]]")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): Pascal VP profile limits by ID (0x.. or decimal; e.g. 0x0f = P0, 0x0e = P1, 0x07 = P8) in MHz — generic form of --pascal-p0 (raw = MHz/2, display = raw×2). Single value = all three limits; repeatable for multiple profiles"),
+        "vp-profile" => Arg::new("vp-profile")
+            .long("vp-profile")
+            .value_name("ID:L1[,L2[,L3]]")
+            .action(ArgAction::Append)
+            .help("set-vbios-override/set-vbios-payload (both modes): Turing+/Ampere/Ada VP profile limits by ID (0x.. or decimal; 0x0f = P0, 0x0e = P1, 0x07 = P8) in MHz — generic form of --vp-p0 (raw = MHz/4, display = raw×4). Writes the ID in EVERY VP table present; single value = all three limits; repeatable for multiple profiles"),
+        "fan-max" => Arg::new("fan-max")
+            .long("fan-max")
+            .value_name("CH[:LEVEL]")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): force a fan channel's curve to a fixed duty (default = the card's own level_maximum = 100%) at all three curve temps, RPMs raised to the rated rpm_maximum, zero-RPM removed — the high-power-vBIOS cooling rescue"),
+        "perf-cf-target" => Arg::new("perf-cf-target")
+            .long("perf-cf-target")
+            .value_name("INDEX:RAW")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): PERF_CF controller target_raw rewrite (u32, semantic follows kind: 1 = temp-step threshold, 3 = uV voltage cap — TU106 #5 kind3 1200000 = the 1.2V VMAX). See get-vbios --verbose perf_cf"),
+        "perf-cf-policy" => Arg::new("perf-cf-policy")
+            .long("perf-cf-policy")
+            .value_name("INDEX:ON|OFF")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): PERF_CF policy active-bit (flags 0x80) set/clear"),
+        "pascal-ladder" => Arg::new("pascal-ladder")
+            .long("pascal-ladder")
+            .value_name("MHZ")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): GP100 (P100) ladder top lift — every ladder entry at the current max frequency is rewritten to MHZ (Pascal fixed-point MHz x 2^15); P100's ladder-only VP table has no profiles so this is its P0 lane"),
+        "vp-ladder-max" => Arg::new("vp-ladder-max")
+            .long("vp-ladder-max")
+            .value_name("MHZ")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): Turing+/Ampere/Ada VP ladder top lift — every ladder entry at the current max frequency is rewritten to MHZ in EVERY VP table present (the Windows live image is one bank/one table; a full-flash dump carries two banks/two tables). Two 14-bit MHz copies at bits[13:0]/[27:14]; bits[28:31] preserved; bit15 is part of the high copy, not a flag. V/F curve top (does not move get-pstate-freq-range alone; combine with --vp-p0 for the profile); --pascal-ladder is the Pascal fixed-point variant"),
+        "pascal-p0" => Arg::new("pascal-p0")
+            .long("pascal-p0")
+            .value_name("L1[,L2[,L3]]")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): Pascal VPState P0 limits in MHz — patches the P0 profile's three limit_raw cells (raw = MHz/2; display = raw×2) in the VP table; P104-100/P102 mining cards = GP104 profiles variant (P100 ladder-only is a separate lane). Single value = all three limits"),
+        "vp-p0" => Arg::new("vp-p0")
+            .long("vp-p0")
+            .value_name("L1[,L2[,L3]]")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): Turing+/Ampere/Ada VPState P0 limits in MHz — patches the P0 profile's three limit_raw cells in EVERY VP table present (the live image is one bank/one table; a full-flash dump two banks/two tables). raw = MHz/4 (display = raw×4; T10 P0 raw 397 -> 1588 ~= NVML P0 Core Max 1590, P8 raw 161 -> 644 ~= 645). This is a profile limiter, not the only range source: raise --vp-ladder-max first so every table's ladder/P-State view is >= the profile. --pascal-p0 is the Pascal raw = MHz/2 variant. Single value = all three limits"),
+        "vf-offset-range" => Arg::new("vf-offset-range")
+            .long("vf-offset-range")
+            .value_name("MIN,MAX")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): patch the V/F-offset GLOBAL GATE in BIT_C[2] CLK_DOMAIN (GV HAL row), not the VPState P0 profile. Writes the row's signed i16 freqDeltaMin/Max (row+3/+5, MHz) so the driver exposes runtime NVAPI/Afterburner V/F offset control. Stock is commonly 0,0 = no offset allowed; GV100 Tuner Studio uses -500,500. Works on Turing/Ampere/Ada (v0x35/v0x40 tables) and Pascal GP100/P100 (v0x10; domain 0 only). Default domain 0 = GPC. Only the i16 encoding domain is checked (no safety clamp); min > max is rejected. After the gate, apply the actual offset with the existing NVAPI lane (e.g. set-pstate-global-freq-offset / set-clock-offset)"),
+        "vf-domain" => Arg::new("vf-domain")
+            .long("vf-domain")
+            .value_name("N")
+            .action(ArgAction::Set)
+            .help("set-vbios-override --vf-offset-range: CLK_DOMAIN row index (GV HAL order 0=GPC, 1=XBAR, 2=DRAM, 3=SYS, 4=HUB, 5=VID, 6=PWR, 7=DISP, 8=PCIEGEN, 9=HOST). Default 0 = GPC (the core V/F curve). Only rows that store a delta range (range_stored) are writable; fail closed otherwise"),
+        "auto-apply" => Arg::new("auto-apply")
+            .long("auto-apply")
+            .action(ArgAction::SetTrue)
+            .help("set-vbios-override (both modes): run the device-manager disable/enable cycle right after the write, poll the devnode problem code, and roll back THIS command's registry changes (previous vbios bytes + previous romOverride chain) automatically on code 43. Also reports the driver's Session\\vbiosSource (00 = override active, 07 = flash): disable/enable only reloads the override in GSP firmware mode — default driver mode still needs a full Windows restart"),
+        "failsafe" => Arg::new("failsafe")
+            .long("failsafe")
+            .value_name("SECS")
+            .action(ArgAction::Set)
+            .num_args(0..=1)
+            .default_missing_value("15")
+            .help("set-vbios-override (both modes): after a healthy reinit print a press-Y confirm with the given timeout (default 15s) — a black screen means no Y arrives and the write rolls back automatically (same restore path as --auto-apply)"),
+        "device" => Arg::new("device")
+            .long("device")
+            .value_name("BDF")
+            .action(ArgAction::Set)
+            .help("linux vbios lane: target GPU PCI address (0000:03:00.0, as /proc/driver/nvidia/gpus lists); default = the only GPU when exactly one is present"),
+        "payload" => Arg::new("payload")
+            .long("payload")
+            .value_name("FILE")
+            .action(ArgAction::Set)
+            .help("set-vbios-payload: stage a prebuilt payload .bin (skips the dump+patch stage; still reconciled against the GSP receiver contract — warnings only)"),
+        "yes" => Arg::new("yes")
+            .long("yes")
+            .action(ArgAction::SetTrue)
+            .help("set-vbios-payload --mode hot: proceed even though /dev/nvidia* is held by running processes (they will be killed or the unbind hangs — stop them instead)"),
+        "source" => Arg::new("source")
+            .long("source")
+            .value_name("TREE")
+            .action(ArgAction::Set)
+            .help("build-vbios-module: open-gpu-kernel-modules source tree matching the INSTALLED driver version exactly (version.mk is checked against anchors)"),
+        "jobs" => Arg::new("jobs")
+            .long("jobs")
+            .value_name("N")
+            .action(ArgAction::Set)
+            .help("build-vbios-module: parallel make jobs (default 8)"),
+        "install" => Arg::new("install")
+            .long("install")
+            .action(ArgAction::SetTrue)
+            .help("build-vbios-module: copy every built .ko into /usr/lib/modules/$(uname -r)/updates/vbios-override/ and run depmod -a (updates/ wins on the next modprobe)"),
+        "reload" => Arg::new("reload")
+            .long("reload")
+            .action(ArgAction::SetTrue)
+            .help("build-vbios-module --install: rmmod/modprobe the nvidia stack right after install (kills any GPU session on that driver)"),
         _ => unreachable!("unknown command-specific option {name}"),
     }
 }
@@ -2895,10 +4354,17 @@ fn collect_named_options(
             | "freq"
             | "volt"
             | "dump-records"
+            | "auto-apply"
+            | "append"
+            | "overwrite"
             | "force"
             | "kmd"
             | "ddc"
-            | "unsafe" => {
+            | "unsafe"
+            | "remove-tdp-limit"
+            | "yes"
+            | "install"
+            | "reload" => {
                 if matches.get_flag(name) {
                     options.insert(name.to_string(), vec!["true".to_string()]);
                 }
@@ -2925,6 +4391,50 @@ pub fn run_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
     // Meta command: interface-resolution probe, no GPU targets either.
     if invocation.command == Some(Command::Doctor) {
         return render_doctor_invocation(invocation);
+    }
+    // Linux B′ 车道四命令：GPU 无关系统级命令（/proc + /sys + 文件面 +
+    // 少量 shell），绕开 target 发现；平台门在 renderer 内。
+    if matches!(
+        invocation.command,
+        Some(Command::BuildVbiosModule)
+            | Some(Command::GetVbiosPayloadStatus)
+            | Some(Command::ResetVbiosPayload)
+            | Some(Command::SetVbiosPayload)
+    ) {
+        return render_linux_vbios_payload_invocation(invocation);
+    }
+    // GPU 无关命令（纯 SetupDi + 注册表，vix loader unload 语义）：GPU 代码
+    // 43 / 驱动拒载 override 时 NVAPI 枚举死路，reset 必须绕开 target 发现。
+    // set --image 同理（外部镜像直写不需要 live GPU）。Windows-only（注册表
+    // 车道无 POSIX 等价物）。
+    #[cfg(windows)]
+    {
+        if invocation.command == Some(Command::ResetVbiosOverride) {
+            return render_reset_vbios_override_invocation(invocation);
+        }
+        // --dump-dir 只读取证：code 43 时 NVAPI live 读面不可用，注册表
+        // 值仍可 dump（SetupDi + devreg），必须绕开 target 发现。
+        if invocation.command == Some(Command::GetVbiosOverride)
+            && invocation.options.contains_key("dump-dir")
+        {
+            return render_vbios_override_dump_invocation(invocation);
+        }
+        if invocation.command == Some(Command::SetVbiosOverride)
+            && invocation.options.contains_key("image")
+        {
+            return render_set_vbios_override_image_invocation(invocation);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if invocation.command == Some(Command::ResetVbiosOverride)
+            || (invocation.command == Some(Command::SetVbiosOverride)
+                && invocation.options.contains_key("image"))
+        {
+            return Err(CliError::new(
+                "vbios registry override: Windows-only (SetupDi + devreg lane; no POSIX equivalent)",
+            ));
+        }
     }
 
     let execution = execute(invocation)?;
@@ -2960,6 +4470,11 @@ fn execute(invocation: &Invocation) -> CliResult<Execution> {
         return execute_get_vbios_file(invocation, command, path);
     }
 
+    // diff-vbios <LEFT> <RIGHT>: 纯离线字节差分，不需要 GPU/NVAPI。
+    if command == Command::DiffVbios {
+        return execute_diff_vbios(invocation, command);
+    }
+
     // set-power-command --kmd:内核功率墙原子流。系统级(无 GPU backend、
     // 无 NVAPI 依赖的入口),在 backend 机器前短路。
     if command == Command::SetPowerCommand && invocation.options.contains_key("kmd") {
@@ -2982,7 +4497,7 @@ fn execute_auto(invocation: &Invocation, command: Command) -> CliResult<Executio
     let supports_nvml = command.adapters().contains(&BackendAdapter::Nvml);
 
     // Where a command advertises both backends, honour its preferred default
-    // before falling back. Commands that prefer NVML (e.g. GetTemperatureThresholds)
+    // before falling back. Commands that prefer NVML (e.g. GetTempLimit)
     // short-circuit straight to the NVML path on auto; the NVAPI branch stays
     // reachable via an explicit `--nvapi`.
     //
@@ -3455,6 +4970,12 @@ fn discovery_backend_set(command: Command, adapter: BackendAdapter) -> BackendSe
     match (command, adapter) {
         (Command::GetInfo, BackendAdapter::Nvapi) => BackendSet::Both,
         (Command::GetStatus, BackendAdapter::Nvapi) => BackendSet::Both,
+        // The auto view of get-temp-thresholds merges BOTH backends into one
+        // readout, so the NVML-preferred route must still discover the NVAPI
+        // inventory — otherwise the NVAPI sections degrade to "no NvAPI
+        // backend" on every target (the routing picks NVML first, discovery
+        // must not narrow behind it).
+        (Command::GetTempLimit, BackendAdapter::Nvml) => BackendSet::Both,
         (Command::GetUuid, BackendAdapter::Nvapi) => BackendSet::Both,
         (Command::SetPstateLockViaMemRange, BackendAdapter::Nvapi) => BackendSet::Both,
         // Profile binding keys on the NVML UUID and verifies power via NVML,
@@ -3517,6 +5038,14 @@ fn execute_target(
         Command::GetGpuList => unreachable!("get-gpu-list is handled before target execution"),
         Command::List => unreachable!("list is handled in run_invocation"),
         Command::Doctor => unreachable!("doctor is handled in run_invocation"),
+        // Linux B′ 车道四命令：run_invocation 短路（GPU 无关系统级命令，
+        // 无 target 管线）。
+        Command::SetVbiosPayload
+        | Command::ResetVbiosPayload
+        | Command::GetVbiosPayloadStatus
+        | Command::BuildVbiosModule => unreachable!(
+            "linux vbios lane commands short-circuit in run_invocation (no GPU target)"
+        ),
         Command::ProfileCaptureStock => {
             let store = profile_store(invocation)?;
             let (_, identity) = profile_live_identity(target)?;
@@ -4594,64 +6123,230 @@ fn execute_target(
             )?;
             Ok(json!({"applied": true, "curve": curve, "fan_stop": enable}))
         }
-        Command::GetTemperatureThresholds => {
-            // Two backend flavours of "temperature threshold":
+        Command::GetTempLimit => {
+            // Three views of "temperature threshold":
             //  - NVML: the classic Shutdown/Slowdown/GpuMax/GpsCurr/... table.
-            //  - NVAPI: the private target-temp (温度墙) policy table — every
-            //    policy slot the driver exposes (private GET-prime 0xC4554575).
+            //  - NVAPI target-temp policies: the private 温度墙 policy table —
+            //    every slot the driver exposes (private GET-prime 0xC4554575).
             //    On RTX 4060 Laptop idx 2 is the "GPU Target Temperature" wall
-            //    (matches nvidia-smi and NVML's GpsCurr channel); surfacing all
-            //    slots here lets callers discover the right index per-GPU
-            //    instead of hardcoding 2.
+            //    (matches nvidia-smi and NVML's GpsCurr channel); on RTX 50
+            //    desktop slots 0=GPU / 1=Hotspot / 4=Memory. This is where the
+            //    set-temp-limit --nvapi --slot (v2|984 curve-quad) writes read back.
+            //  - NVAPI thermal-policy status: the documented
+            //    ClientThermalPoliciesGetStatus family — per-armed policy temp
+            //    wall + bRemoveTdpLimit + PFF throttle curve. This is the
+            //    read-back of `set-temp-limit --nvapi --pff-curve /
+            //    --remove-tdp-limit` (10/40-series lane); RTX 50 desktop arms
+            //    no policies (empty list).
             //
-            // Backend routing (per the user's explicit contract — no merging
-            // while the index↔channel mapping is still being worked out):
-            //  - `--nvapi`         → NVAPI policy indices only.
-            //  - `--nvml` or auto  → NVML table only.
-            let mut entries: Vec<Value> = Vec::new();
-            if adapter == BackendAdapter::Nvapi {
-                // Auto-discover the target-temp wall index (private GetInfo:
-                // GPS idx, else acoustics fallback) so the "(TargetTemp)" tag
-                // follows the driver's own choice instead of a hardcoded 2.
+            // Backend routing:
+            //  - auto (default) → ALL views at once, keyed `nvml` / `nvapi`;
+            //    each NVAPI section degrades to `{"supported": false, ...}`
+            //    instead of failing the whole readout.
+            //  - `--nvml` → legacy flat NVML array only.
+            //  - `--nvapi` → legacy flat target-temp array only.
+            let explicit = invocation.backend != BackendChoice::Auto;
+            if explicit {
+                let mut entries: Vec<Value> = Vec::new();
+                if adapter == BackendAdapter::Nvapi {
+                    // Auto-discover the target-temp wall index (private GetInfo:
+                    // GPS idx, else acoustics fallback) so the "(TargetTemp)" tag
+                    // follows the driver's own choice instead of a hardcoded 2.
+                    let chosen_idx = run(target, QueryNvapiTargetTempPolicyIndex)
+                        .ok()
+                        .and_then(|r| r.output);
+                    let policies = run(target, QueryNvapiTargetTempPolicies)?.output;
+                    for p in policies {
+                        // Name is just the index (the human renderer prefixes the
+                        // "Threshold" label, so "2" -> "Threshold 2"). Only the
+                        // auto-discovered wall slot gets the "(TargetTemp)" tag.
+                        let is_wall = chosen_idx == Some(p.policy_index);
+                        let name = if is_wall {
+                            format!("{} (TargetTemp)", p.policy_index)
+                        } else {
+                            format!("{}", p.policy_index)
+                        };
+                        let mut entry = json!({
+                            "name": name,
+                            "policy_index": p.policy_index,
+                            "celsius": p.celsius,
+                        });
+                        if let Some(obj) = entry.as_object_mut() {
+                            if let Some(mn) = p.min {
+                                obj.insert("min_c".into(), json!(mn));
+                            }
+                            if let Some(def) = p.default {
+                                obj.insert("default_c".into(), json!(def));
+                            }
+                            if let Some(mx) = p.max {
+                                obj.insert("max_c".into(), json!(mx));
+                            }
+                        }
+                        entries.push(entry);
+                    }
+                } else {
+                    let thresholds = run(target, QueryTemperatureThresholds)?.output;
+                    for item in thresholds {
+                        entries.push(json!({"name": item.name, "celsius": item.celsius}));
+                    }
+                }
+                return Ok(Value::Array(entries));
+            }
+            // Default: both backends, all three views.
+            let nvml_view = match run(target, QueryTemperatureThresholds) {
+                Ok(report) => Value::Array(
+                    report
+                        .output
+                        .iter()
+                        .map(|t| json!({"name": t.name, "celsius": t.celsius}))
+                        .collect(),
+                ),
+                Err(e) => json!({"supported": false, "error": e.to_string()}),
+            };
+            let target_temps = || -> Result<Vec<Value>, nvoc_core::Error> {
                 let chosen_idx = run(target, QueryNvapiTargetTempPolicyIndex)
                     .ok()
                     .and_then(|r| r.output);
                 let policies = run(target, QueryNvapiTargetTempPolicies)?.output;
-                for p in policies {
-                    // Name is just the index (the human renderer prefixes the
-                    // "Threshold" label, so "2" -> "Threshold 2"). Only the
-                    // auto-discovered wall slot gets the "(TargetTemp)" tag.
-                    let is_wall = chosen_idx == Some(p.policy_index);
-                    let name = if is_wall {
-                        format!("{} (TargetTemp)", p.policy_index)
-                    } else {
-                        format!("{}", p.policy_index)
-                    };
-                    let mut entry = json!({
-                        "name": name,
-                        "policy_index": p.policy_index,
-                        "celsius": p.celsius,
-                    });
-                    if let Some(obj) = entry.as_object_mut() {
-                        if let Some(mn) = p.min {
-                            obj.insert("min_c".into(), json!(mn));
+                // Per-slot bRemoveTdpLimit mirror from the raw TARGET v2|984
+                // buffer (entry dword14, active-low) — the only flag readout
+                // on GPUs where the documented STATUS family arms nothing.
+                // Best-effort: the section stays useful when it refuses.
+                let tdp_flags = run(target, QueryNvapiTargetRemoveTdpFlags)
+                    .ok()
+                    .map(|r| r.output);
+                Ok(policies
+                    .iter()
+                    .map(|p| {
+                        let is_wall = chosen_idx == Some(p.policy_index);
+                        let name = if is_wall {
+                            format!("{} (TargetTemp)", p.policy_index)
+                        } else {
+                            format!("{}", p.policy_index)
+                        };
+                        let mut entry = json!({
+                            "name": name,
+                            "policy_index": p.policy_index,
+                            "celsius": p.celsius,
+                        });
+                        // Turing pairing note (live-verified on 2070): slot 0
+                        // and slot 2 SHARE driver state — 2 is the writable
+                        // target-temp wall, 0 mirrors its throttle quad (a
+                        // --slot 2 write shows up in 0's read-back). Attached
+                        // as a separate note key, never overriding the slot
+                        // identity.
+                        if p.policy_index == 0
+                            && policies.iter().any(|q| q.policy_index == 2)
+                            && let Some(obj) = entry.as_object_mut()
+                        {
+                            obj.insert(
+                                "note".into(),
+                                json!(
+                                    "mirrors slot 2 (shared driver state; 2 is the writable wall)"
+                                ),
+                            );
                         }
-                        if let Some(def) = p.default {
-                            obj.insert("default_c".into(), json!(def));
+                        if let Some(obj) = entry.as_object_mut() {
+                            if let Some(mn) = p.min {
+                                obj.insert("min_c".into(), json!(mn));
+                            }
+                            if let Some(def) = p.default {
+                                obj.insert("default_c".into(), json!(def));
+                            }
+                            if let Some(mx) = p.max {
+                                obj.insert("max_c".into(), json!(mx));
+                            }
+                            // The d14 mirror is only meaningful on an armed
+                            // policy slot (T13 verified the wall slot);
+                            // elsewhere a raw 0 would decode as a phantom
+                            // "remove_tdp = true".
+                            if is_wall
+                                && let Some(flags) = &tdp_flags
+                                && let Some(v) = flags.get(p.policy_index)
+                                && let Some(v) = v
+                            {
+                                obj.insert("remove_tdp_limit".into(), json!(v));
+                            }
                         }
-                        if let Some(mx) = p.max {
-                            obj.insert("max_c".into(), json!(mx));
+                        entry
+                    })
+                    .collect())
+            };
+            let policies_status = || -> Result<Vec<Value>, nvoc_core::Error> {
+                let entries = run(target, QueryNvapiThermalPoliciesStatus)?.output;
+                Ok(entries
+                    .iter()
+                    .map(|p| {
+                        let mut entry = json!({
+                            "policy_id": p.policy_id,
+                            "celsius": p.celsius,
+                            "remove_tdp_limit": p.remove_tdp_limit,
+                        });
+                        if !p.pff_points.is_empty() {
+                            entry["pff_curve"] = Value::Array(
+                                p.pff_points
+                                    .iter()
+                                    .map(|(temp_c, freq_khz)| {
+                                        json!({"temp_c": temp_c, "freq_khz": freq_khz})
+                                    })
+                                    .collect(),
+                            );
                         }
-                    }
-                    entries.push(entry);
+                        entry
+                    })
+                    .collect())
+            };
+            // RM-lane compact STATUS (mVolt+ "Thermal limits" readout): the
+            // read face that stays alive on RTX 50 desktop where the
+            // documented family arms nothing. None = lane unavailable
+            // (impl not loaded / signature absent) → supported:false.
+            let compact_status = || -> Value {
+                match run(target, QueryNvapiCompactThermalPolicies) {
+                    Ok(report) => match report.output {
+                        Some(v) => Value::Array(
+                            v.iter()
+                                .map(|p| {
+                                    let mut entry = json!({
+                                        "slot": p.slot,
+                                        "celsius": p.celsius,
+                                        "remove_tdp_limit": p.remove_tdp_limit,
+                                        "throttle_quad_c": p.quad,
+                                    });
+                                    if !p.pff_points.is_empty() {
+                                        entry["pff_curve"] = Value::Array(
+                                            p.pff_points
+                                                .iter()
+                                                .map(|(temp_c, freq_khz)| {
+                                                    json!({"temp_c": temp_c, "freq_khz": freq_khz})
+                                                })
+                                                .collect(),
+                                        );
+                                    }
+                                    entry
+                                })
+                                .collect(),
+                        ),
+                        None => {
+                            json!({"supported": false, "reason": "RM lane unavailable (nvapi64_impl not loaded or transport signature absent)"})
+                        }
+                    },
+                    Err(e) => json!({"supported": false, "error": e.to_string()}),
                 }
-            } else {
-                let thresholds = run(target, QueryTemperatureThresholds)?.output;
-                for item in thresholds {
-                    entries.push(json!({"name": item.name, "celsius": item.celsius}));
-                }
-            }
-            Ok(Value::Array(entries))
+            };
+            Ok(json!({
+                "nvml": nvml_view,
+                "nvapi": {
+                    "target_temp_policies": match target_temps() {
+                        Ok(v) => json!(v),
+                        Err(e) => json!({"supported": false, "error": e.to_string()}),
+                    },
+                    "thermal_policies_status": match policies_status() {
+                        Ok(v) => json!(v),
+                        Err(e) => json!({"supported": false, "error": e.to_string()}),
+                    },
+                    "rm_lane_policies": compact_status(),
+                },
+            }))
         }
         Command::GetLegacyTempSensor => {
             let sensors = run(target, QueryNvapiThermalSettings)?.output;
@@ -5309,6 +7004,45 @@ fn execute_target(
                 None => json!({"supported": false}),
             })
         }
+        Command::GetVfeTables => {
+            let t = run(target, QueryNvapiVfeTables)?.output;
+            Ok(json!({
+                "var_info": t.var_info,
+                "var_control": t.var_control,
+                "equ_info": t.equ_info,
+                "equ_control": t.equ_control,
+                "note": "var records are 88B {type u32, payload…}; writable via set-vfe-var <index> <dword> <value>; entries absent on pre-VFE drivers report null",
+            }))
+        }
+        Command::SetVfeVarEntry => {
+            let index = parse_usize(&invocation.positionals[0], "vfe var index")?;
+            let dword = parse_usize(&invocation.positionals[1], "vfe var dword")?;
+            let raw = invocation.positionals[2].trim();
+            let value =
+                if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    raw.parse::<u32>()
+                }
+                .map_err(|e| CliError::Message(format!("invalid vfe value {raw:?}: {e}")))?;
+            let w = run(
+                target,
+                SetNvapiVfeVarEntry {
+                    index,
+                    dword,
+                    value,
+                },
+            )?
+            .output;
+            Ok(json!({
+                "index": w.index,
+                "dword": w.dword,
+                "old_value": w.old_value,
+                "new_value": w.new_value,
+                "old_value_hex": format!("0x{:08X}", w.old_value),
+                "new_value_hex": format!("0x{:08X}", w.new_value),
+            }))
+        }
         Command::GetVoltRailInfo => {
             let verbose = option_bool(invocation, "verbose", false)?;
             let rails = run(target, QueryNvapiVoltRails)?.output;
@@ -5454,6 +7188,60 @@ fn execute_target(
             let value = run(target, QueryNvapiPowerCommand { channel, command })?.output;
             Ok(power_command_json(channel, command, value, false))
         }
+        Command::GetPowerControl => {
+            let Some(snap) = run(target, QueryPowerControl)?.output else {
+                return Ok(json!({"supported": false}));
+            };
+            Ok(json!({
+                "class": snap.class,
+                "class_note": "1 = Turing/pre-Blackwell descriptors, 2 = Blackwell (mVolt INFO-probe semantics)",
+                "rows": snap.rows.iter().map(|r| {
+                    let unit = r.unit.unwrap_or("n/a");
+                    let display = if r.writable {
+                        format!("{} {} request ({})", r.request, unit, if r.identity == 0 {
+                            format!("{} W board-power", r.request as f64 / 1000.0)
+                        } else {
+                            format!("{} A nvvdd-ocp", r.request as f64 / 1000.0)
+                        })
+                    } else {
+                        format!("{} raw (mirror row, SET refuses)", r.request)
+                    };
+                    json!({
+                        "channel": r.channel,
+                        "identity": r.identity,
+                        "writable": r.writable,
+                        "unit": unit,
+                        "request_raw": r.request,
+                        "display": display,
+                    })
+                }).collect::<Vec<_>>(),
+                "hint": "identity {0,23} rows are the SET-sanctioned targets (set-power-control); other rows are driver mirrors",
+            }))
+        }
+        Command::SetPowerControl => {
+            let channel: usize = invocation.positionals[0].parse().map_err(|_| {
+                CliError::new("CHANNEL must be a channel index from get-power-control")
+            })?;
+            let raw: u32 = invocation.positionals[1]
+                .parse()
+                .map_err(|_| CliError::new("VALUE must be a raw driver-unit integer (mW on identity-0 rows, mA on identity-23 rows; no implicit multiplication)"))?;
+            let out = run(target, SetPowerControlRow { channel, raw })?.output;
+            Ok(json!({
+                "applied": true,
+                "lane": "control-v3",
+                "class": out.class,
+                "channel": out.channel,
+                "identity": out.identity,
+                "request_raw": raw,
+                "previous_raw": out.previous,
+                "display": if out.identity == 0 {
+                    format!("{} W board-power (was {} W)", raw as f64 / 1000.0, out.previous as f64 / 1000.0)
+                } else {
+                    format!("{} A nvvdd-ocp (was {} A)", raw as f64 / 1000.0, out.previous as f64 / 1000.0)
+                },
+                "restore_hint": format!("set-power-control {channel} {}", out.previous),
+            }))
+        }
         Command::GetBoostLocks => {
             let Some(entries) = run(target, QueryNvapiBoostLocks)?.output else {
                 return Ok(json!({"supported": false}));
@@ -5467,6 +7255,57 @@ fn execute_target(
                     "voltage_lock": e.is_voltage_lock(),
                 })).collect::<Vec<_>>(),
                 "hint": "id0/1+mode2 = clock-range lock (kHz bounds, -lgc family); id6+mode3 = V/F voltage lock (uV); all mode 0 = unlocked",
+            }))
+        }
+        Command::SetThermalInput => {
+            let celsius = parse_i32_unit(&invocation.positionals[0], "c", "celsius")?;
+            if celsius == 0 {
+                return Err(CliError::new(
+                    "celsius 0 is ambiguous in the sim lane (applied + Q8 0) — use reset-thermal-channel-override to restore the real sensor, or a nonzero value",
+                ));
+            }
+            if !(-40..=150).contains(&celsius) {
+                return Err(CliError::new(format!(
+                    "celsius {celsius} outside the driver-reported sim range (-40..150)"
+                )));
+            }
+            let channel = match option_one(invocation, "channel") {
+                Some(raw) => parse_thermal_input_channel(raw)?,
+                None => 1,
+            };
+            run(
+                target,
+                SetNvapiThermalInput {
+                    channel,
+                    celsius: celsius as f32,
+                },
+            )?;
+            // Retain check (T6d discipline): re-read the SET view and report
+            // whether the driver kept the requested arm + value.
+            let retain = run(target, QueryNvapiThermalInputs)
+                .ok()
+                .and_then(|r| r.output)
+                .and_then(|s| s.channels.into_iter().find(|c| c.channel == channel));
+            Ok(json!({
+                "applied": true,
+                "channel": channel,
+                "sim_c": celsius,
+                "retained_applied": retain.as_ref().map(|c| c.applied),
+                "retained_sim_c": retain.as_ref().map(|c| c.sim_c),
+                "restore": "reset-thermal-channel-override [--channel N]",
+                "note": "temperature-sim input armed (mVolt Thermal inputs lane, 0x8df19fa2); sim temps alter DVFS/boost behavior",
+            }))
+        }
+        Command::ResetThermalInputs => {
+            let mask = match option_one(invocation, "channel") {
+                Some(raw) => 1u32 << parse_thermal_input_channel(raw)?,
+                None => 0x3F,
+            };
+            run(target, ResetNvapiThermalInputs { channel_mask: mask })?;
+            Ok(json!({
+                "applied": true,
+                "restored_mask": format!("0x{mask:X}"),
+                "note": "sim inputs cleared (applied=0, value=0) — real sensor readings resume",
             }))
         }
         Command::GetThermalChannels => {
@@ -5488,7 +7327,7 @@ fn execute_target(
                         .is_some_and(|c| c.therm_dev_idx == want_dev && c.therm_dev_prov_idx == 0)
                 })
             };
-            Ok(json!({
+            let mut out = json!({
                 "channel_mask": format!("0x{:08X}", snap.info.channel_mask),
                 "primary": snap.info.primary.iter().enumerate().map(|(ty, slot)| json!({
                     "type": type_names.get(ty).copied().unwrap_or("UNKNOWN"),
@@ -5533,7 +7372,24 @@ fn execute_target(
                     }
                     Err(e) => json!({"supported": false, "error": e.to_string()}),
                 },
-            }))
+            });
+            // Temperature-sim input state (the CONTROL half of the same
+            // ThermChannel family, 0xa933ce98 v3 — the mVolt+ "Thermal
+            // inputs" surface). Absent/"supported":false where the CONTROL
+            // view refuses (pre-621 / privilege-gated SET faces still GET).
+            out["inputs"] = match run(target, QueryNvapiThermalInputs) {
+                Ok(report) => report
+                    .output
+                    .map(|state| thermal_inputs_json(&state, Some(&snap)))
+                    .unwrap_or_else(|| {
+                        json!({
+                            "supported": false,
+                            "hint": "ThermChannel CONTROL (0xa933ce98 v3) refused on this driver",
+                        })
+                    }),
+                Err(e) => json!({"supported": false, "error": e.to_string()}),
+            };
+            Ok(out)
         }
         Command::SetPwrCurLimit => {
             let target_name = invocation.positionals[0].to_ascii_lowercase();
@@ -5559,6 +7415,64 @@ fn execute_target(
                         }))
                     }
                     BackendAdapter::Nvapi => {
+                        // ── V3-first 级联（2026-11-16 用户裁定终态）：CONTROL
+                        // 大包车道（identity-0 板载功耗 request，mW）优先——
+                        // 2070 实证 175000 → 功耗墙 175W；失败回落 compact
+                        // 车道（30 系+ 老驱动回退语义）。pre-Ampere 上 compact
+                        // 被毒写门拒（nvlddmkm 14/153），V3 是唯一活车道，
+                        // 不再需要 --force 即可写。
+                        let v3_note: Option<String>;
+                        if watts <= u32::MAX / 1000 {
+                            match run(target, QueryPowerControl)?.output {
+                                Some(snap) => {
+                                    match snap.rows.iter().find(|r| r.identity == 0 && r.writable) {
+                                        Some(row) => {
+                                            match run(
+                                                target,
+                                                SetPowerControlRow {
+                                                    channel: row.channel,
+                                                    raw: watts * 1000,
+                                                },
+                                            ) {
+                                                Ok(out) => {
+                                                    let o = out.output;
+                                                    return Ok(json!({
+                                                        "applied": true,
+                                                        "backend": "nvapi",
+                                                        "lane": "control-v3",
+                                                        "target": target_name,
+                                                        "class": o.class,
+                                                        "channel": o.channel,
+                                                        "identity": o.identity,
+                                                        "tgp_watt": watts,
+                                                        "tgp_mw": watts * 1000,
+                                                        "previous_mw": o.previous,
+                                                        "restore_hint": format!("set-power-control {} {}", o.channel, o.previous),
+                                                    }));
+                                                }
+                                                Err(e) => {
+                                                    v3_note = Some(format!(
+                                                        "control-v3 write failed: {e}"
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                        None => v3_note = Some(
+                                            "control-v3: no writable identity-0 row on this card"
+                                                .to_string(),
+                                        ),
+                                    }
+                                }
+                                None => {
+                                    v3_note = Some(
+                                        "control-v3: lane unavailable on this GPU/driver"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                        } else {
+                            v3_note = Some("control-v3: watts×1000 overflows u32 mW".to_string());
+                        }
                         let policy_index = option_one(invocation, "policy-index")
                             .map(|s| s.parse::<usize>())
                             .transpose()
@@ -5572,13 +7486,18 @@ fn execute_target(
                             },
                         )?
                         .output;
-                        Ok(json!({
+                        let mut out = json!({
                             "applied": true,
                             "backend": "nvapi",
+                            "lane": "compact-v1",
                             "target": target_name,
                             "tgp_watt": watts,
                             "tgp_mw": mw,
-                        }))
+                        });
+                        if let Some(note) = v3_note {
+                            out["v3_fallback"] = json!(note);
+                        }
+                        Ok(out)
                     }
                 };
             }
@@ -5591,6 +7510,52 @@ fn execute_target(
                 )));
             }
             let value_raw = parse_power_channel_value(raw_value)?;
+            // ── V3-first 级联（nvvdd 语义目标）：CONTROL identity-23 行 =
+            // NVVDD OCP request（mA；Blackwell 面）。Turing 无 id23 行 → 直接
+            // 走 compact；V3 写失败也回落 compact（pre-Ampere 上由毒写门
+            // 拒，行为不变）。msvdd/数字 index 目标无 V3 对应（通道号命名
+            // 空间不同），一律 compact。
+            let mut v3_note: Option<String> = None;
+            if matches!(target_name.as_str(), "nvvdd" | "core") {
+                match run(target, QueryPowerControl)?.output {
+                    Some(snap3) => match snap3.rows.iter().find(|r| r.identity == 23 && r.writable)
+                    {
+                        Some(row) => {
+                            match run(
+                                target,
+                                SetPowerControlRow {
+                                    channel: row.channel,
+                                    raw: value_raw,
+                                },
+                            ) {
+                                Ok(out) => {
+                                    let o = out.output;
+                                    return Ok(json!({
+                                        "applied": true,
+                                        "lane": "control-v3",
+                                        "target": target_name,
+                                        "class": o.class,
+                                        "channel": o.channel,
+                                        "identity": o.identity,
+                                        "raw_mA": value_raw,
+                                        "amperes": value_raw as f64 / 1000.0,
+                                        "previous_mA": o.previous,
+                                        "restore_hint": format!("set-power-control {} {}", o.channel, o.previous),
+                                    }));
+                                }
+                                Err(e) => v3_note = Some(format!("control-v3 write failed: {e}")),
+                            }
+                        }
+                        None => {
+                            v3_note = Some(
+                                "control-v3: no identity-23 (nvvdd-ocp) row on this generation"
+                                    .to_string(),
+                            )
+                        }
+                    },
+                    None => v3_note = Some("control-v3: lane unavailable".to_string()),
+                }
+            }
             let snap = run(target, QueryNvapiPowerChannels)?
                 .output
                 .ok_or_else(|| {
@@ -5652,8 +7617,12 @@ fn execute_target(
             };
             let mut output = serde_json::Map::new();
             output.insert("applied".to_string(), json!(true));
+            output.insert("lane".to_string(), json!("compact-v1"));
             output.insert("target".to_string(), json!(target_name));
             output.insert("index".to_string(), json!(channel.index));
+            if let Some(note) = v3_note {
+                output.insert("v3_fallback".to_string(), json!(note));
+            }
             output.insert(
                 "identity".to_string(),
                 json!(format!("({},{})", channel.policy_id, channel.subtype)),
@@ -6347,19 +8316,807 @@ fn execute_target(
             }
             Ok(value)
         }
+        Command::GetVbiosOverride => {
+            // vix loader 车道读面（SetupDi 枚举 + 驱动键 vbios 值）。只读、
+            // 不需要管理员；--all 不过滤非 NVIDIA 适配器。
+            // 反向解析：取 live 镜像逐片段 diff（orig→new + u32 LE 解读），
+            // GPU 不可读时降级为纯解码。
+            let live = run(target, QueryVbiosImage).ok().map(|r| r.output);
+            let mut statuses = run(target, QueryVbiosOverrideStatus)?.output;
+            if !invocation.options.contains_key("all") {
+                statuses.retain(|a| a.is_nvidia);
+            }
+            let adapters: Vec<Value> = statuses
+                .iter()
+                .map(|a| {
+                    json!({
+                        "pci": format!("{:02x}:{:02x}.{}", a.bus, a.device, a.func),
+                        "description": a.description,
+                        "instance_id": a.instance_id,
+                        "override_present": a.override_len.is_some(),
+                        "override_len": a.override_len,
+                        "override_prefix_hex": a.override_prefix_hex,
+                        "romoverride_present": !a.romoverride_fragments.is_empty(),
+                        "romoverride_fragment_count": a.romoverride_fragments.len(),
+                        "override_any_present": a.override_len.is_some()
+                            || !a.romoverride_fragments.is_empty(),
+                        // 驱动运行层：来源标记（07=flash / 00=override 实查）+ 当前
+                        // 加载镜像回显 + mVolt 分块车道（romOverride00~）在写否。
+                        "session_vbios_source": a.session_vbios_source,
+                        "session_vbios_len": a.session_vbios_len,
+                        // Session 键缺失（老驱动/驱动未加载）时 read_session_state
+                        // 返回 None，但根部 romOverride 链已经是存在性明证。
+                        "mvolt_romoverride_present": a
+                            .mvolt_romoverride_present
+                            .or(Some(!a.romoverride_fragments.is_empty())),
+                        "romoverride_fragments": a
+                            .romoverride_fragments
+                            .iter()
+                            .map(|f| {
+                                // 反解：orig = live 镜像同偏移字节（越界=未知）；
+                                // interpreted = 两边各按 u32 LE 出十进制（mW/mA
+                                // 语义由 offset 归属决定，这里只给原始量）。
+                                let diff = live.as_ref().and_then(|img| {
+                                    let off = f.offset as usize;
+                                    let end = off.checked_add(usize::from(f.len))?;
+                                    if end > img.len() {
+                                        return None;
+                                    }
+                                    let orig = &img[off..end];
+                                    // u32 LE 解读（前 4 字节；mW/mA 语义由 offset
+                                    // 归属决定，这里只给原始量）。
+                                    let le = |b: &[u8]| {
+                                        b.first_chunk::<4>()
+                                            .map(|c| u32::from_le_bytes(*c))
+                                    };
+                                    let new_bytes = (0..f.data_hex.len() / 2)
+                                        .filter_map(|i| {
+                                            u8::from_str_radix(
+                                                &f.data_hex[i * 2..i * 2 + 2],
+                                                16,
+                                            )
+                                            .ok()
+                                        })
+                                        .collect::<Vec<_>>();
+                                    Some(json!({
+                                        "orig_hex": orig.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                                        "orig_u32_le": le(orig),
+                                        "new_u32_le": le(&new_bytes),
+                                        "modified": orig != new_bytes.as_slice(),
+                                    }))
+                                });
+                                json!({
+                                    "name": f.name,
+                                    "version_gate": format!("{:08x}/{:02x}", f.version_gate_a, f.version_gate_b),
+                                    "offset": f.offset,
+                                    "len": f.len,
+                                    "data_hex": f.data_hex,
+                                    "diff_vs_live": diff,
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                        "read_error": a.read_error,
+                    })
+                })
+                .collect();
+            // --dump-dir：把驱动键里的原始字节面落盘（只读）——整镜像
+            // 车道 debug 的取证入口。code 43 时 NVAPI 读面可能失败，但
+            // 注册表值仍可读；manifest 带 SHA256 + 每个 PCIR/NPDS 镜像
+            // 的校验状态，可直接与 stock/dry-run 镜像做 diff-vbios。
+            let dump_dir = invocation
+                .options
+                .get("dump-dir")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .filter(|p| !p.is_empty());
+            #[cfg(windows)]
+            let dump_entries = match dump_dir {
+                Some(dir) => dump_vbios_override_adapters(
+                    statuses.as_slice(),
+                    dir,
+                    invocation.options.contains_key("all"),
+                )?,
+                None => Vec::new(),
+            };
+            #[cfg(not(windows))]
+            let dump_entries: Vec<Value> = Vec::new();
+            let mut value = json!({
+                "value": "vbios",
+                "lane": "vix-loader registry override (driver-init consumed, 616.56+; GSP mode applies on GPU restart, default mode on Windows restart)",
+                "adapters": adapters,
+            });
+            if let Some(dir) = dump_dir {
+                value["dump_dir"] = json!(dir);
+                value["dumps"] = json!(dump_entries);
+            }
+            Ok(value)
+        }
+        Command::SetVbiosOverride => {
+            // 电压墙参数（双模共用）：--volt-{rel,alt,ov,vmin}-mv。
+            let mut voltage_walls_mv: Vec<(nvoc_core::vbios::tables_v3::RailRole, f64)> =
+                Vec::new();
+            for (key, role) in [
+                ("volt-rel-mv", nvoc_core::vbios::tables_v3::RailRole::Rel),
+                ("volt-alt-mv", nvoc_core::vbios::tables_v3::RailRole::Alt),
+                ("volt-ov-mv", nvoc_core::vbios::tables_v3::RailRole::Ov),
+                (
+                    "volt-vmin-mv",
+                    nvoc_core::vbios::tables_v3::RailRole::VminEvaluated,
+                ),
+            ] {
+                if let Some(v) = invocation.options.get(key).and_then(|x| x.first()) {
+                    let mv = v
+                        .parse::<f64>()
+                        .map_err(|e| CliError::new(format!("--{key}: {e}")))?;
+                    voltage_walls_mv.push((role, mv));
+                }
+            }
+            // 温度墙/出厂时钟参数（双模共用）：--thermal-temps INDEX:C1,C2,C3、
+            // --factory-clock INDEX:MHZ、--factory-offset INDEX:MHZ。
+            let mut thermal_temps: Vec<(usize, [i16; 3])> = Vec::new();
+            for spec in invocation
+                .options
+                .get("thermal-temps")
+                .into_iter()
+                .flatten()
+            {
+                let (idx, temps) = spec.split_once(':').ok_or_else(|| {
+                    CliError::new(format!(
+                        "--thermal-temps {spec:?}: expected INDEX:C1,C2,C3 (celsius, e.g. 0:95,95,95)"
+                    ))
+                })?;
+                let idx: usize = idx
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--thermal-temps index {idx:?}: {e}")))?;
+                let mut raw = [0i16; 3];
+                for (i, c) in temps.split(',').enumerate() {
+                    if i >= 3 {
+                        return Err(CliError::new(format!(
+                            "--thermal-temps {spec:?}: at most 3 temps (C1,C2,C3)"
+                        )));
+                    }
+                    let c: f64 = c
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--thermal-temps temp {c:?}: {e}")))?;
+                    // 无 clamp（用户裁定）：1/32 C 单元格由 i16 编码域裁。
+                    raw[i] = (c * 32.0).round() as i16;
+                }
+                thermal_temps.push((idx, raw));
+            }
+            let mut factory_clock_khz: Vec<(usize, i64)> = Vec::new();
+            let mut factory_offset_khz: Vec<(usize, i64)> = Vec::new();
+            for (key, out) in [
+                ("factory-clock", &mut factory_clock_khz),
+                ("factory-offset", &mut factory_offset_khz),
+            ] {
+                for spec in invocation.options.get(key).into_iter().flatten() {
+                    let (idx, mhz) = spec.split_once(':').ok_or_else(|| {
+                        CliError::new(format!(
+                            "--{key} {spec:?}: expected INDEX:MHZ (e.g. 1:2100; offset may be negative)"
+                        ))
+                    })?;
+                    let idx: usize = idx
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--{key} index {idx:?}: {e}")))?;
+                    let mhz: f64 = mhz
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--{key} mhz {mhz:?}: {e}")))?;
+                    let khz = (mhz * 1000.0).round() as i64;
+                    if khz.abs() > 10_000_000 {
+                        return Err(CliError::new(format!(
+                            "--{key}: {mhz} MHz out of the sane range (abs <= 10000 MHz)"
+                        )));
+                    }
+                    out.push((idx, khz));
+                }
+            }
+            let mut factory_flags: Vec<(bool, usize, u8)> = Vec::new();
+            for spec in invocation.options.get("factory-flag").into_iter().flatten() {
+                factory_flags.push(parse_factory_flag(spec)?);
+            }
+            // 安全网旗标：--auto-apply（写后自动禁用/启用 + code43 回退）、
+            // --failsafe（健康后 15 秒按 Y 防呆，黑屏超时自动回退）。
+            let auto_apply = invocation.options.contains_key("auto-apply");
+            let failsafe = invocation.options.contains_key("failsafe");
+            // 整镜像 debug：--dry-run 只构建 --out 镜像，不碰注册表。
+            let dry_run = invocation.options.contains_key("dry-run");
+            let out_path = invocation
+                .options
+                .get("out")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .filter(|p| !p.is_empty());
+            // 写后取证：在 --auto-apply 回退**之前**把刚写入的注册表值落盘。
+            let dump_dir = invocation
+                .options
+                .get("dump-dir")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .filter(|p| !p.is_empty());
+            if dry_run && (auto_apply || failsafe) {
+                return Err(CliError::new(
+                    "--dry-run cannot be combined with --auto-apply/--failsafe (nothing is written)",
+                ));
+            }
+            if out_path.is_some() && !dry_run {
+                return Err(CliError::new(
+                    "--out in file mode requires --dry-run (build the image without touching the registry; diff it, then apply)",
+                ));
+            }
+            let failsafe_secs: u64 = invocation
+                .options
+                .get("failsafe")
+                .and_then(|v| v.first())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(15);
+            if failsafe && failsafe_secs == 0 {
+                return Err(CliError::new("--failsafe SECS must be >= 1"));
+            }
+            #[cfg(windows)]
+            let safety_snapshot = if (auto_apply || failsafe) && !dry_run {
+                let (instance_id, _) = nvoc_core::operation::match_nvidia_adapter(target)?;
+                Some((
+                    instance_id.clone(),
+                    nvoc_core::vbios_override::read_override(&instance_id)
+                        .ok()
+                        .flatten(),
+                    nvoc_core::vbios_override::read_romoverride_fragments(&instance_id)
+                        .ok()
+                        .map(|frs| frs.iter().map(|f| f.raw.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                ))
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            if auto_apply || failsafe {
+                return Err(CliError::new(
+                    "--auto-apply/--failsafe are Windows-only (SetupDi device cycle)",
+                ));
+            }
+            // Pascal P0 上限：--pascal-p0 L1[,L2[,L3]]（MHz；单值=三档同值）。
+            let mut pascal_p0_limits: Option<[f64; 3]> = None;
+            if let Some(spec) = invocation.options.get("pascal-p0").and_then(|v| v.first()) {
+                let parts: Vec<&str> = spec.split(',').collect();
+                if parts.is_empty() || parts.len() > 3 {
+                    return Err(CliError::new(format!(
+                        "--pascal-p0 {spec:?}: expected L1[,L2[,L3]] in MHz"
+                    )));
+                }
+                let mut limits = [0.0f64; 3];
+                for (i, v) in parts.iter().enumerate() {
+                    let mhz: f64 = v
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--pascal-p0 {v:?}: {e}")))?;
+                    // 无 clamp（用户裁定）：编码域检查在 patch fn（u16 half-MHz）。
+                    limits[i] = mhz;
+                }
+                if parts.len() == 1 {
+                    limits[1] = limits[0];
+                    limits[2] = limits[0];
+                } else if parts.len() == 2 {
+                    limits[2] = limits[1];
+                }
+                pascal_p0_limits = Some(limits);
+            }
+            // Pascal 任意 profile：--pascal-profile ID:L1[,L2[,L3]]（MHz）。
+            let mut pascal_profile_limits: Vec<(u8, [f64; 3])> = Vec::new();
+            for spec in invocation
+                .options
+                .get("pascal-profile")
+                .into_iter()
+                .flatten()
+            {
+                pascal_profile_limits.push(parse_profile_limits(spec, "--pascal-profile")?);
+            }
+            // Turing+ P0 上限：--vp-p0 L1[,L2[,L3]]（MHz；单值=三档同值）。
+            let mut vp_p0_limits: Option<[f64; 3]> = None;
+            if let Some(spec) = invocation.options.get("vp-p0").and_then(|v| v.first()) {
+                let parts: Vec<&str> = spec.split(',').collect();
+                if parts.is_empty() || parts.len() > 3 {
+                    return Err(CliError::new(format!(
+                        "--vp-p0 {spec:?}: expected L1[,L2[,L3]] in MHz"
+                    )));
+                }
+                let mut limits = [0.0f64; 3];
+                for (i, v) in parts.iter().enumerate() {
+                    let mhz: f64 = v
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--vp-p0 {v:?}: {e}")))?;
+                    // 无 clamp：编码域检查在 plan fn（u16 quarter-MHz）。
+                    limits[i] = mhz;
+                }
+                if parts.len() == 1 {
+                    limits[1] = limits[0];
+                    limits[2] = limits[0];
+                } else if parts.len() == 2 {
+                    limits[2] = limits[1];
+                }
+                vp_p0_limits = Some(limits);
+            }
+            // Turing+ 任意 profile：--vp-profile ID:L1[,L2[,L3]]（MHz）。
+            let mut vp_profile_limits: Vec<(u8, [f64; 3])> = Vec::new();
+            for spec in invocation.options.get("vp-profile").into_iter().flatten() {
+                vp_profile_limits.push(parse_profile_limits(spec, "--vp-profile")?);
+            }
+            // V/F offset 全局门：--vf-offset-range MIN,MAX（MHz，i16 编码）
+            // + --vf-domain N（0=GPC）。只做编码域检查，无数值安全 clamp。
+            let vf_offset_range: Option<(i16, i16)> = invocation
+                .options
+                .get("vf-offset-range")
+                .and_then(|v| v.first())
+                .map(|spec| parse_vf_offset_range(spec))
+                .transpose()?;
+            let vf_domain: usize = match invocation.options.get("vf-domain").and_then(|v| v.first())
+            {
+                Some(raw) => parse_usize(raw, "--vf-domain")?,
+                None => 0,
+            };
+            // 风扇强制：--fan-max CH[:LEVEL]（level 默认 = 卡自身 100%）。
+            let mut fan_force: Vec<(usize, Option<u8>)> = Vec::new();
+            for spec in invocation.options.get("fan-max").into_iter().flatten() {
+                let (ch, level) = spec
+                    .split_once(':')
+                    .map(|(a, b)| (a, Some(b)))
+                    .unwrap_or((spec, None));
+                let ch: usize = ch
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--fan-max channel {ch:?}: {e}")))?;
+                let level: Option<u8> = match level {
+                    Some(v) => {
+                        let n: u16 = v
+                            .trim()
+                            .parse()
+                            .map_err(|e| CliError::new(format!("--fan-max level {v:?}: {e}")))?;
+                        // 无 clamp（用户裁定）：duty 字节语义由卡/驱动裁。
+                        Some(n as u8)
+                    }
+                    None => None,
+                };
+                fan_force.push((ch, level));
+            }
+            // PERF_CF：--perf-cf-target INDEX:RAW、--perf-cf-policy INDEX:ON|OFF。
+            let mut perf_cf_targets: Vec<(usize, u32)> = Vec::new();
+            for spec in invocation
+                .options
+                .get("perf-cf-target")
+                .into_iter()
+                .flatten()
+            {
+                let (idx, raw) = spec.split_once(':').ok_or_else(|| {
+                    CliError::new(format!("--perf-cf-target {spec:?}: expected INDEX:RAW"))
+                })?;
+                let idx: usize = idx
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--perf-cf-target index {idx:?}: {e}")))?;
+                let raw: u32 = if let Some(hex) = raw.trim().strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|e| CliError::new(format!("--perf-cf-target raw {raw:?}: {e}")))?
+                } else {
+                    raw.parse()
+                        .map_err(|e| CliError::new(format!("--perf-cf-target raw {raw:?}: {e}")))?
+                };
+                perf_cf_targets.push((idx, raw));
+            }
+            let mut perf_cf_policies: Vec<(usize, bool)> = Vec::new();
+            for spec in invocation
+                .options
+                .get("perf-cf-policy")
+                .into_iter()
+                .flatten()
+            {
+                let (idx, state) = spec.split_once(':').ok_or_else(|| {
+                    CliError::new(format!("--perf-cf-policy {spec:?}: expected INDEX:ON|OFF"))
+                })?;
+                let idx: usize = idx
+                    .parse()
+                    .map_err(|e| CliError::new(format!("--perf-cf-policy index {idx:?}: {e}")))?;
+                let active = match state.trim().to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => {
+                        return Err(CliError::new(format!(
+                            "--perf-cf-policy state {other:?}: expected ON|OFF"
+                        )));
+                    }
+                };
+                perf_cf_policies.push((idx, active));
+            }
+            // GP100 ladder：--pascal-ladder MHZ。
+            let pascal_ladder_mhz: Option<f64> = invocation
+                .options
+                .get("pascal-ladder")
+                .and_then(|v| v.first())
+                .map(|v| {
+                    let mhz: f64 = v
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--pascal-ladder {v:?}: {e}")))?;
+                    // 无 clamp（用户裁定）：编码域检查在 patch fn（u32 fixed-point）。
+                    Ok::<f64, CliError>(mhz)
+                })
+                .transpose()?;
+            // Turing+/Ampere/Ada ladder：--vp-ladder-max MHZ。
+            let vp_ladder_mhz: Option<f64> = invocation
+                .options
+                .get("vp-ladder-max")
+                .and_then(|v| v.first())
+                .map(|v| {
+                    let mhz: f64 = v
+                        .trim()
+                        .parse()
+                        .map_err(|e| CliError::new(format!("--vp-ladder-max {v:?}: {e}")))?;
+                    // 无 clamp；编码域检查在 plan fn（14-bit MHz）。
+                    Ok::<f64, CliError>(mhz)
+                })
+                .transpose()?;
+            // 双模：--mode file（默认，vix 整镜像车道）/ --mode patch（mVolt
+            // direct patch 车道：romOverride00 通配片段，驱动 init 对内存
+            // VBIOS 影像就地改写、免校验）。
+            let mode = invocation
+                .options
+                .get("mode")
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .unwrap_or("file");
+            let (out, applied_instance) = if mode == "patch" {
+                let watts = invocation
+                    .options
+                    .get("power-max-w")
+                    .and_then(|v| v.first())
+                    .map(|s| {
+                        s.parse::<f64>()
+                            .map_err(|e| CliError::new(format!("--power-max-w: {e}")))
+                    })
+                    .transpose()?;
+                let ocp = invocation
+                    .options
+                    .get("ocp-amps")
+                    .and_then(|v| v.first())
+                    .map(|s| {
+                        s.parse::<f64>()
+                            .map_err(|e| CliError::new(format!("--ocp-amps: {e}")))
+                    })
+                    .transpose()?;
+                let ocp_def = invocation
+                    .options
+                    .get("nvvdd-ocp-amps-default")
+                    .and_then(|v| v.first())
+                    .map(|s| {
+                        s.parse::<f64>()
+                            .map_err(|e| CliError::new(format!("--nvvdd-ocp-amps-default: {e}")))
+                    })
+                    .transpose()?;
+                let (power_minimum_mw, power_default_mw, power_policy_override) =
+                    parse_power_limit_opts(invocation)?;
+                let mut raw_patches: Vec<(u32, Vec<u8>)> = Vec::new();
+                for spec in invocation.options.get("patch").into_iter().flatten() {
+                    let (off, hex) = spec.split_once('=').ok_or_else(|| {
+                        CliError::new(format!(
+                            "--patch {spec:?}: expected OFFSET=HEX (e.g. 0x57B2E=98929800)"
+                        ))
+                    })?;
+                    let off = u32::from_str_radix(off.trim_start_matches("0x"), 16)
+                        .map_err(|e| CliError::new(format!("--patch offset {off:?}: {e}")))?;
+                    let hex = hex
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>();
+                    if !hex.len().is_multiple_of(2) || hex.is_empty() || hex.len() > 492 {
+                        return Err(CliError::new(format!(
+                            "--patch {off:#x}: hex must be 2..=492 digits (≤246 bytes)"
+                        )));
+                    }
+                    let mut bytes = Vec::with_capacity(hex.len() / 2);
+                    for i in (0..hex.len()).step_by(2) {
+                        bytes.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| {
+                            CliError::new(format!("--patch {off:#x}: bad hex at {i}: {e}"))
+                        })?);
+                    }
+                    raw_patches.push((off, bytes));
+                }
+                if watts.is_none()
+                    && power_minimum_mw.is_none()
+                    && power_default_mw.is_none()
+                    && power_policy_override.is_none()
+                    && ocp.is_none()
+                    && ocp_def.is_none()
+                    && voltage_walls_mv.is_empty()
+                    && thermal_temps.is_empty()
+                    && factory_clock_khz.is_empty()
+                    && factory_offset_khz.is_empty()
+                    && factory_flags.is_empty()
+                    && pascal_p0_limits.is_none()
+                    && pascal_profile_limits.is_empty()
+                    && vp_p0_limits.is_none()
+                    && vp_profile_limits.is_empty()
+                    && fan_force.is_empty()
+                    && perf_cf_targets.is_empty()
+                    && perf_cf_policies.is_empty()
+                    && pascal_ladder_mhz.is_none()
+                    && vp_ladder_mhz.is_none()
+                    && vf_offset_range.is_none()
+                    && raw_patches.is_empty()
+                {
+                    return Err(CliError::new(
+                        "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch"
+                            .to_string(),
+                    ));
+                }
+                let op = SetVbiosDirectPatch {
+                    power_peak_mw: watts.map(|w| (w * 1000.0).round() as u32),
+                    power_minimum_mw,
+                    power_default_mw,
+                    power_policy_override,
+                    ocp_milliamps: ocp.map(|a| (a * 1000.0).round() as u32),
+                    ocp_default_milliamps: ocp_def.map(|a| (a * 1000.0).round() as u32),
+                    voltage_walls_mv,
+                    thermal_temps,
+                    factory_clock_khz,
+                    factory_offset_khz,
+                    factory_flags,
+                    pascal_p0_limits,
+                    pascal_profile_limits,
+                    vp_p0_limits,
+                    vp_profile_limits,
+                    fan_force,
+                    perf_cf_targets,
+                    perf_cf_policies,
+                    pascal_ladder_mhz,
+                    vp_ladder_mhz,
+                    vf_offset_range,
+                    vf_domain,
+                    raw_patches,
+                    overwrite_chain: invocation.options.contains_key("overwrite"),
+                };
+                let a = run(target, op)?.output;
+                let patches: Vec<Value> = a
+                    .patches
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "offset": p.offset,
+                            "source": p.source,
+                            "data_hex": p.data_hex,
+                            "old_value_raw": p.old_peak_mw,
+                        })
+                    })
+                    .collect();
+                (
+                    json!({
+                        "mode": "patch",
+                        "merge": if invocation.options.contains_key("overwrite") { "overwrite" } else { "append" },
+                        "instance_id": a.instance_id,
+                        "description": a.description,
+                        "fragments_written": a.fragments_written,
+                        "kept_existing": a.kept_existing,
+                        "replaced_existing": a.replaced_existing,
+                        "patches": patches,
+                        "value_family": "romOverride00..",
+                        "high_risk": "driver applies fragments in-place to the in-memory VBIOS shadow at init; verify with nvidia-smi -q (Power Limit -> Max) after GPU disable/enable",
+                        "restart_hint": a.restart_hint,
+                    }),
+                    a.instance_id.clone(),
+                )
+            } else if mode != "file" {
+                return Err(CliError::new(format!(
+                    "set-vbios-override: unknown --mode {mode:?} (expected file | patch)"
+                )));
+            } else {
+                // --mode file（默认）：vix 整镜像车道。HIGH RISK：管理员 + 驱动
+                // 重启才生效；输出回滚路径。
+                let watts = invocation
+                    .options
+                    .get("power-max-w")
+                    .and_then(|v| v.first())
+                    .map(|s| {
+                        s.parse::<f64>()
+                            .map_err(|e| CliError::new(format!("--power-max-w: {e}")))
+                    })
+                    .transpose()?;
+                let (power_minimum_mw, power_default_mw, power_policy_override) =
+                    parse_power_limit_opts(invocation)?;
+                let image = invocation
+                    .options
+                    .get("image")
+                    .and_then(|v| v.first())
+                    .map(|path| {
+                        std::fs::read(path).map_err(|e| {
+                            CliError::new(format!("failed to read --image {path:?}: {e}"))
+                        })
+                    })
+                    .transpose()?;
+                if watts.is_none()
+                    && power_minimum_mw.is_none()
+                    && power_default_mw.is_none()
+                    && power_policy_override.is_none()
+                    && image.is_none()
+                    && voltage_walls_mv.is_empty()
+                    && thermal_temps.is_empty()
+                    && factory_clock_khz.is_empty()
+                    && factory_offset_khz.is_empty()
+                    && factory_flags.is_empty()
+                    && pascal_p0_limits.is_none()
+                    && pascal_profile_limits.is_empty()
+                    && vp_p0_limits.is_none()
+                    && vp_profile_limits.is_empty()
+                    && fan_force.is_empty()
+                    && perf_cf_targets.is_empty()
+                    && perf_cf_policies.is_empty()
+                    && pascal_ladder_mhz.is_none()
+                    && vp_ladder_mhz.is_none()
+                    && vf_offset_range.is_none()
+                {
+                    return Err(CliError::new(
+                    "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range (auto-patch the live \
+                     image) or --image <file.rom> (externally patched image)"
+                        .to_string(),
+                ));
+                }
+                let op = SetVbiosOverride {
+                    power_peak_mw: watts.map(|w| (w * 1000.0).round() as u32),
+                    power_minimum_mw,
+                    power_default_mw,
+                    power_policy_override,
+                    image,
+                    voltage_walls_mv,
+                    thermal_temps,
+                    factory_clock_khz,
+                    factory_offset_khz,
+                    factory_flags,
+                    pascal_p0_limits,
+                    pascal_profile_limits,
+                    vp_p0_limits,
+                    vp_profile_limits,
+                    fan_force,
+                    perf_cf_targets,
+                    perf_cf_policies,
+                    pascal_ladder_mhz,
+                    vp_ladder_mhz,
+                    vf_offset_range,
+                    vf_domain,
+                    dry_run,
+                };
+                let mut a = run(target, op)?.output;
+                let dry_image = a.image.take();
+                if let Some(path) = out_path {
+                    let bytes = dry_image.as_ref().ok_or_else(|| {
+                        CliError::new("--out: dry-run image missing from the operation result")
+                    })?;
+                    std::fs::write(path, bytes).map_err(|e| {
+                        CliError::new(format!("failed to write --out {path:?}: {e}"))
+                    })?;
+                }
+                let image_sha256 = dry_image
+                    .as_ref()
+                    .map(|bytes| nvoc_core::vbios::diff::sha256_hex(bytes));
+                let patched: Vec<Value> = a
+                    .patched_entries
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "index": p.index,
+                            "offset": p.offset,
+                            "tag": format!("{:#04x}", p.tag),
+                            "old_peak_mw": p.old_peak_mw,
+                            "new_peak_mw": p.new_peak_mw,
+                        })
+                    })
+                    .collect();
+                (
+                    json!({
+                    "mode": "file",
+                    "dry_run": dry_run,
+                    "out_path": out_path,
+                    "image_sha256": image_sha256,
+                    "instance_id": a.instance_id,
+                    "description": a.description,
+                    "image_len": a.image_len,
+                    "cleared_romoverride_fragments": a.cleared_romoverride,
+                    "patched_power_entries": patched,
+                    "thermal_patches": a.thermal_patches.iter().map(|p| json!({
+                        "source": p.source,
+                        "offset": p.offset,
+                        "old_raw": p.old_raw,
+                        "new_raw": p.new_raw,
+                    })).collect::<Vec<_>>(),
+                    "surface_patches": a.factory_clock_patches.iter().map(|p| json!({
+                        "source": p.source,
+                        "offset": p.offset,
+                        "offset_hex": format!("{:#x}", p.offset),
+                        "old_raw": p.old_raw,
+                        "new_raw": p.new_raw,
+                        "old_mhz": vbios_surface_patch_mhz(&p.source, p.old_raw),
+                        "new_mhz": vbios_surface_patch_mhz(&p.source, p.new_raw),
+                    })).collect::<Vec<_>>(),
+                    "previous_override_len": a.previous_len,
+                    "value": "vbios",
+                    "high_risk": if dry_run {
+                        "dry run: the registry was NOT written; diff out_path against get-vbios --out / get-vbios-override --dump-dir"
+                    } else {
+                        "consumed at the next driver init; verify with nvidia-smi -q (Power Limit -> Max) after restart"
+                    },
+                    "restart_hint": a.restart_hint,
+                    }),
+                    a.instance_id.clone(),
+                )
+            };
+            // 安全网收尾：reinit → 健康判定 →（failsafe）15 秒按 Y → 回退本次更改。
+            #[cfg(not(windows))]
+            let _ = dump_dir;
+            #[cfg(windows)]
+            let mut out = out;
+            // 取证快照必须在 safety finish 之前：auto-apply 检测到 code 43
+            // 会回退本次写入，回退后注册表里就只剩旧镜像，坏镜像无法再 dump。
+            #[cfg(windows)]
+            if let Some(dir) = dump_dir
+                && !dry_run
+            {
+                let probe = nvoc_core::GpuTarget::without_backends(nvoc_core::GpuId(0), 0);
+                let statuses =
+                    nvoc_core::operation::run(&probe, nvoc_core::QueryVbiosOverrideStatus)?.output;
+                let dumps = dump_vbios_override_adapters(&statuses, dir, false)?;
+                out["dump_dir"] = json!(dir);
+                out["dumps"] = json!(dumps);
+            }
+            #[cfg(windows)]
+            if let Some((instance_id, old_vbios, old_chain)) = safety_snapshot {
+                out["safety"] = vbios_safety_finish(
+                    &instance_id,
+                    old_vbios,
+                    old_chain,
+                    failsafe,
+                    failsafe_secs,
+                )?;
+                out["instance_id"] = json!(instance_id);
+            }
+            let _ = &applied_instance;
+            Ok(out)
+        }
+        Command::ResetVbiosOverride => {
+            // vix loader 车道清除（幂等）。
+            let c = run(target, ClearVbiosOverride)?.output;
+            Ok(json!({
+                "instance_id": c.instance_id,
+                "description": c.description,
+                "cleared": c.cleared,
+                "restart_hint": c.restart_hint,
+            }))
+        }
+        Command::DiffVbios => Err(CliError::new(
+            "diff-vbios is offline (LEFT/RIGHT file arguments); it does not use a GPU target",
+        )),
         Command::GetVbios => {
-            // WINDOWS-ONLY: NvAPI_GPU_GetVbiosImage routes through the
-            // WDDM/TCC kernel escape 0x0700004F — no Linux NVAPI equivalent.
-            // meta companions (best-effort): the VBIOS security word and the
-            // status string never gate the image read
+            // NvAPI_GPU_GetVbiosImage routes through the WDDM/TCC kernel
+            // escape 0x0700004F on Windows. On Linux the RM has NO
+            // implementation for it (libnvidia-api carries the QI but the
+            // control behind it is not implemented in GSP-RM) — the image
+            // comes from pci-sysfs instead (root; the same dump channel
+            // set-vbios-payload uses).
             let security_flags = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
             let status_string = run(target, QueryVbiosStatusString).ok().map(|r| r.output);
-            // NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F). Reads
-            // the full VBIOS image. Brief output by default (version, size,
-            // BIT location); --dump prints the full structural dump (BIT
-            // token table + Fermi-model raw blocks);
-            // --out <file> writes the raw image.
-            let image = run(target, QueryVbiosImage)?.output;
+            // Brief output by default (version, size, BIT location); --dump
+            // prints the full structural dump (BIT token table + Fermi-model
+            // raw blocks); --out <file> writes the raw image.
+            let mut linux_bdf: Option<String> = None;
+            let image = if cfg!(target_os = "linux") {
+                let minor = nvoc_core::nvml::query_nvml_minor_number(target.nvml()?, target.id.0)
+                    .map_err(|e| CliError::new(format!("get-vbios: NVML minor ({e})")))?;
+                let root = linux_vbios_root();
+                let bdf = nvoc_core::linux_vbios::bdf_for_minor(&root, minor)
+                    .map_err(|e| CliError::new(format!("get-vbios: {e}")))?;
+                let image = nvoc_core::linux_vbios::read_sysfs_rom(&root, &bdf).map_err(|e| {
+                    CliError::new(format!("get-vbios: sysfs rom read for {bdf}: {e}"))
+                })?;
+                linux_bdf = Some(bdf);
+                image
+            } else {
+                run(target, QueryVbiosImage)?.output
+            };
             // --verbose 合并了退役的 --enable-detail-parser /
             // --maxwell-vftable-decode（Boost 2.0 阶梯现为 detail 输出的一节）。
             let detail = invocation.options.contains_key("verbose");
@@ -6371,6 +9128,8 @@ fn execute_target(
                     let mut value = json!({
                         "size": image.len(),
                         "path": path,
+                        "source": linux_bdf.as_ref().map_or("nvapi", |_| "sysfs-rom"),
+                        "bdf": linux_bdf,
                         "bit_offset": find_bit_signature(&image),
                         "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
                         "status_string": status_string,
@@ -7260,13 +10019,170 @@ fn execute_target(
                             "--domain is only valid on the NVML path of set-temp-limit",
                         ));
                     }
+                    // --slot N: the TARGET RMW throttle-curve lane (v2|984
+                    // quad [c+1,c,c-1,c-3], retain-verified) — the only
+                    // working policy write on RTX 50 desktop AND the lane
+                    // that bypasses the Allowed soft wall on Turing slot 2
+                    // (live-verified both). Mutually exclusive with the
+                    // documented-lane options (that family has no slot).
+                    if let Some(raw) = option_one(invocation, "slot") {
+                        if invocation.options.contains_key("pff-curve")
+                            || invocation.options.contains_key("remove-tdp-limit")
+                        {
+                            return Err(CliError::new(
+                                "--slot (TARGET RMW lane) cannot be combined with --pff-curve/--remove-tdp-limit (documented SetStatus lane; that family has no slot address)",
+                            ));
+                        }
+                        let slot = parse_usize(raw, "--slot")?;
+                        if slot >= 16 {
+                            return Err(CliError::new(format!(
+                                "--slot {slot} out of range (policy slots are 0..15; RTX50: 0=GPU 1=Hotspot 4=Memory; Turing: 2=target-temp wall)"
+                            )));
+                        }
+                        run(
+                            target,
+                            SetNvapiThermalPolicyCurve {
+                                slot,
+                                celsius: celsius as f32,
+                            },
+                        )?;
+                        return Ok(json!({
+                            "applied": true,
+                            "lane": "target-rmw",
+                            "slot": slot,
+                            "limit_c": celsius,
+                            "curve": [
+                                (celsius + 1) as f32,
+                                celsius as f32,
+                                (celsius - 1) as f32,
+                                (celsius - 3) as f32,
+                            ],
+                            "restore": "reset-temp-limit --slot N",
+                            "note": "thermal-policy throttle curve written (TARGET RMW v2|984, retain-verified); raising a wall delays protective throttling",
+                        }));
+                    }
+                    // --curve: fan-curve-style temp:freq_mhz points (1-3,
+                    // strictly increasing temp) — written as the policy's PFF
+                    // curve (uiT{1,2,3}OCY) in the same ClientThermalPolicies
+                    // SetStatus transaction as the temp limit. 10/40-series
+                    // lane (the documented SetStatus family; RTX 50 desktop
+                    // refuses it — use --slot (TARGET RMW lane) there).
+                    let remove_tdp = invocation.options.contains_key("remove-tdp-limit");
+                    // Preserve the currently armed flag through the temp
+                    // transaction: the sensor-limits write sends the whole
+                    // remove_tdp field, and a cleared arm cannot be re-set
+                    // through that transaction (desktop drivers drop full-
+                    // struct writes that touch the armed pff bits — live
+                    // 2070/621). Flag changes go through the dedicated raw
+                    // field RMW below instead.
+                    let current_tdp = run(target, QueryNvapiThermalPoliciesStatus)
+                        .ok()
+                        .and_then(|r| r.output.first().map(|p| p.remove_tdp_limit))
+                        .unwrap_or(false);
+                    let throttle = match option_one(invocation, "pff-curve") {
+                        Some(raw) => {
+                            let points = parse_pff_curve_points(raw)?;
+                            nvoc_core::SensorThrottle {
+                                value: nvoc_core::Celsius(celsius),
+                                remove_tdp_limit: current_tdp,
+                                curve: Some(nvoc_core::PffCurve {
+                                    points: points
+                                        .iter()
+                                        .map(|&(t, mhz)| nvoc_core::PffPoint {
+                                            x: nvoc_core::CelsiusShifted(t * 256),
+                                            y: nvoc_core::Kilohertz((mhz * 1000) as u32),
+                                        })
+                                        .collect(),
+                                }),
+                            }
+                        }
+                        None => nvoc_core::SensorThrottle {
+                            value: nvoc_core::Celsius(celsius),
+                            remove_tdp_limit: current_tdp,
+                            curve: None,
+                        },
+                    };
+                    let curve_echo = throttle.curve.as_ref().map(|c| {
+                        c.points
+                            .iter()
+                            .map(|p| {
+                                json!({
+                                    "temp_c": p.x.get(),
+                                    "freq_mhz": p.y.0 / 1000,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let requested_curve = throttle.curve.as_ref().map(|c| {
+                        c.points
+                            .iter()
+                            .map(|p| (p.x.get() as f32, p.y.0))
+                            .collect::<Vec<_>>()
+                    });
                     run(
                         target,
                         SetNvapiSensorLimits {
-                            limits: vec![nvoc_core::Celsius(celsius).into()],
+                            limits: vec![throttle],
                         },
                     )?;
-                    Ok(json!({"applied": true, "thermal_limit_c": celsius}))
+                    // Flag changes ride the dedicated raw field RMW (the only
+                    // TRUE-write recipe that retains on desktop — probe T13):
+                    // patch remove_tdp on the armed entries with the pff bits
+                    // untouched. HIGH RISK when enabling: releases the
+                    // TDP-derived thermal clamp.
+                    let mut flag_retained = true;
+                    if remove_tdp != current_tdp {
+                        flag_retained = run(
+                            target,
+                            SetNvapiThermalPolicyRemoveTdp { enable: remove_tdp },
+                        )?
+                        .output;
+                    }
+                    // Honesty: SET=0 is NOT effect — some drivers accept the
+                    // transaction and drop fields (live 2070/621: the PFF
+                    // curve drops while temp/flag apply). Re-read the
+                    // documented STATUS table and compare what came back
+                    // against what was requested.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let retained = flag_retained
+                        && run(target, QueryNvapiThermalPoliciesStatus)
+                            .ok()
+                            .map(|r| {
+                                r.output.iter().any(|p| {
+                                    let temp_ok = (p.celsius - celsius as f32).abs() < 0.01;
+                                    let curve_ok = match &requested_curve {
+                                        Some(want) => {
+                                            p.pff_points.len() == want.len()
+                                                && p.pff_points.iter().zip(want.iter()).all(
+                                                    |((t, f), (wt, wf))| {
+                                                        (*t - wt).abs() < 0.01 && f == wf
+                                                    },
+                                                )
+                                        }
+                                        None => true,
+                                    };
+                                    // Exact match — the flag is field-write-
+                                    // through (live 2070: flips stick via the
+                                    // dedicated RMW).
+                                    let tdp_ok = p.remove_tdp_limit == remove_tdp;
+                                    temp_ok && curve_ok && tdp_ok
+                                })
+                            })
+                            .unwrap_or(false);
+                    let mut out = json!({"applied": true, "thermal_limit_c": celsius});
+                    if let Some(c) = curve_echo {
+                        out["pff_curve"] = json!(c);
+                    }
+                    if remove_tdp {
+                        out["remove_tdp_limit"] = json!(true);
+                    }
+                    out["retained"] = json!(retained);
+                    if !retained {
+                        out["warning"] = json!(
+                            "SET returned 0 but the documented STATUS readback does not reflect the written values — accepted-but-dropped by the driver (observed on RTX 2070 desktop); verify with get-temp-thresholds"
+                        );
+                    }
+                    Ok(out)
                 }
                 BackendAdapter::Nvml => {
                     // --domain picks the NVML threshold to write: gpu
@@ -8000,6 +10916,23 @@ fn execute_target(
             Ok(json!({"applied": true}))
         }
         Command::ResetTempLimit => {
+            // --slot N: restore that thermal-policy slot's throttle curve to
+            // stock (companion of set-temp-limit --nvapi --slot); without
+            // --slot reset the documented NVAPI sensor limits.
+            if let Some(raw) = option_one(invocation, "slot") {
+                let slot = parse_usize(raw, "--slot")?;
+                if slot >= 16 {
+                    return Err(CliError::new(format!("--slot {slot} out of range (0..15)")));
+                }
+                let stock = run(target, ResetNvapiThermalPolicyCurve { slot })?.output;
+                return Ok(json!({
+                    "applied": true,
+                    "lane": "target-rmw",
+                    "slot": slot,
+                    "stock_c": stock,
+                    "note": "throttle curve restored to stock (f(live temp-limit readback))",
+                }));
+            }
             run(target, ResetNvapiSensorLimits)?;
             Ok(json!({"applied": true}))
         }
@@ -8388,6 +11321,137 @@ fn execute_get_vbios_file(
     })
 }
 
+/// `diff-vbios LEFT RIGHT`：离线全量差分（无 GPU/NVAPI 依赖）。
+fn execute_diff_vbios(invocation: &Invocation, command: Command) -> CliResult<Execution> {
+    if invocation.positionals.len() != 2 {
+        return Err(CliError::new(
+            "diff-vbios: expected exactly two image paths (LEFT RIGHT)",
+        ));
+    }
+    let left_path = invocation.positionals[0].as_str();
+    let right_path = invocation.positionals[1].as_str();
+    let left = std::fs::read(left_path)
+        .map_err(|e| CliError::new(format!("failed to read LEFT {left_path:?}: {e}")))?;
+    let right = std::fs::read(right_path)
+        .map_err(|e| CliError::new(format!("failed to read RIGHT {right_path:?}: {e}")))?;
+    let max_runs = match invocation.options.get("max-runs").and_then(|v| v.first()) {
+        Some(raw) => parse_usize(raw, "--max-runs")?,
+        None => 2048,
+    };
+    let diff = nvoc_core::vbios::diff::diff_images(&left, &right, max_runs);
+    let mut value = serde_json::to_value(&diff)?;
+    value["left_path"] = json!(left_path);
+    value["right_path"] = json!(right_path);
+    Ok(Execution {
+        function: "diff-vbios",
+        command,
+        backend: "file".to_string(),
+        warnings: vec![],
+        results: vec![TargetResult {
+            gpu_id: None,
+            backend: "file",
+            ok: true,
+            output: Some(value),
+            error: None,
+        }],
+    })
+}
+
+/// `get-vbios-override --dump-dir` 的落盘实现（只读）：每个 NVIDIA 适配器
+/// 一个子目录 + `manifest.json`。返回顶部清单；handler 与 code-43 安全的
+/// registry-only 渲染器共用。
+#[cfg(windows)]
+fn dump_vbios_override_adapters(
+    statuses: &[nvoc_core::result::VbiosOverrideAdapterStatus],
+    dir: &str,
+    include_all: bool,
+) -> CliResult<Vec<Value>> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| CliError::new(format!("failed to create --dump-dir {dir:?}: {e}")))?;
+    let mut dump_entries: Vec<Value> = Vec::new();
+    for a in statuses.iter().filter(|a| include_all || a.is_nvidia) {
+        let sub = format!("{:02x}-{:02x}-{}", a.bus, a.device, a.func);
+        let subdir = Path::new(dir).join(&sub);
+        std::fs::create_dir_all(&subdir)
+            .map_err(|e| CliError::new(format!("failed to create dump dir {subdir:?}: {e}")))?;
+        let vbios = nvoc_core::vbios_override::read_override(&a.instance_id)
+            .map_err(|e| CliError::new(format!("dump vbios: {e}")))?;
+        let session = nvoc_core::vbios_override::read_session_vbios(&a.instance_id)
+            .map_err(|e| CliError::new(format!("dump Session\\vbios: {e}")))?;
+        let fragments = nvoc_core::vbios_override::read_romoverride_fragments(&a.instance_id)
+            .map_err(|e| CliError::new(format!("dump romOverride: {e}")))?;
+        let mut manifest = json!({
+            "instance_id": a.instance_id,
+            "description": a.description,
+            "pci": format!("{:02x}:{:02x}.{}", a.bus, a.device, a.func),
+            "session_vbios_source": a.session_vbios_source,
+            "session_vbios_len": a.session_vbios_len,
+            "mvolt_romoverride_present": !fragments.is_empty(),
+        });
+        let write_image = |value: &mut Value, key: &str, file: &str, bytes: &[u8]| {
+            std::fs::write(subdir.join(file), bytes)
+                .map_err(|e| CliError::new(format!("failed to write {file:?}: {e}")))?;
+            value[key] = json!({
+                "file": file,
+                "len": bytes.len(),
+                "sha256": nvoc_core::vbios::diff::sha256_hex(bytes),
+                "images": nvoc_core::vbios::diff::image_spans(bytes),
+            });
+            Ok::<(), CliError>(())
+        };
+        match &vbios {
+            Some(bytes) => write_image(&mut manifest, "vbios", "vbios.bin", bytes)?,
+            None => manifest["vbios"] = Value::Null,
+        }
+        match &session {
+            Some(bytes) => write_image(&mut manifest, "session_vbios", "session-vbios.bin", bytes)?,
+            None => manifest["session_vbios"] = Value::Null,
+        }
+        let mut fragment_rows = Vec::with_capacity(fragments.len());
+        for f in &fragments {
+            let file = format!("{}.bin", f.name);
+            std::fs::write(subdir.join(&file), &f.raw)
+                .map_err(|e| CliError::new(format!("failed to write {file:?}: {e}")))?;
+            fragment_rows.push(json!({
+                "name": f.name,
+                "file": file,
+                "version_gate": format!("{:08x}/{:02x}", f.version_gate_a, f.version_gate_b),
+                "offset": f.offset,
+                "len": f.len,
+                "data_hex": f.data_hex,
+                "raw_len": f.raw.len(),
+            }));
+        }
+        manifest["fragments"] = json!(fragment_rows);
+        std::fs::write(
+            subdir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| CliError::new(format!("manifest json: {e}")))?,
+        )
+        .map_err(|e| CliError::new(format!("failed to write manifest: {e}")))?;
+        dump_entries.push(json!({
+            "pci": format!("{:02x}:{:02x}.{}", a.bus, a.device, a.func),
+            "instance_id": a.instance_id,
+            "dir": subdir.to_string_lossy(),
+            "vbios_sha256": manifest["vbios"]["sha256"],
+            "session_vbios_sha256": manifest["session_vbios"]["sha256"],
+            "fragment_count": fragments.len(),
+        }));
+    }
+    let top = json!({
+        "value": "vbios",
+        "note": "raw registry dump: diff vbios.bin / session-vbios.bin against get-vbios --out and set-vbios-override --dry-run --out with `nvoc-cli diff-vbios`",
+        "adapters": &dump_entries,
+    });
+    std::fs::write(
+        Path::new(dir).join("manifest.json"),
+        serde_json::to_vec_pretty(&top)
+            .map_err(|e| CliError::new(format!("manifest json: {e}")))?,
+    )
+    .map_err(|e| CliError::new(format!("failed to write dump manifest: {e}")))?;
+    Ok(dump_entries)
+}
+
 /// Boost 2.0 V/F ladder JSON (get-public-vftable points shape), or `None` when
 /// the image carries no ladder. The ladder lives at BIT 'P'+0x34 (v0x10, RE'd
 /// off MaxwellBiosTweaker 1.36 via ILSpy): 79×5B GPC points (u16 half-MHz +
@@ -8614,6 +11678,30 @@ fn structural_sections_json(image: &[u8]) -> Value {
             "bios_versions": versions,
         },
     });
+    // BIT_C[2] CLK_DOMAIN 全局 V/F offset 范围门（Pascal v0x10 / Turing
+    // v0x35 / Ampere-Ada v0x40 共用 entry+3/+5 的 i16 MHz 字段）。
+    if let Ok(Some(gate)) = nvoc_core::vbios::legacy::find_clock_domain_gate(image) {
+        out["clock_domain_gate"] = json!({
+            "table_offset": gate.table_offset,
+            "version": format!("{:#04x}", gate.version),
+            "header_size": gate.header_size,
+            "entry_size": gate.entry_size,
+            "entry_count": gate.entry_count,
+            "master_flags": format!("{:#04x}", gate.master_flags),
+            "minimum_offset": gate.minimum_offset,
+            "maximum_offset": gate.maximum_offset,
+            "minimum_mhz": gate.minimum_mhz,
+            "maximum_mhz": gate.maximum_mhz,
+            "rows": gate.rows.iter().map(|r| json!({
+                "index": r.index,
+                "entry_offset": r.entry_offset,
+                "master": r.master,
+                "flags": format!("{:#04x}", r.flags),
+                "minimum_mhz": r.minimum_mhz,
+                "maximum_mhz": r.maximum_mhz,
+            })).collect::<Vec<_>>(),
+        });
+    }
     let Some((family, inferred)) = nvoc_core::vbios::tables_v3::detect_family(image) else {
         out["status"] = json!("pre-vliw-legacy");
         return out;
@@ -8639,25 +11727,25 @@ fn structural_sections_json(image: &[u8]) -> Value {
                 "image_checksums": integrity.image_checksums,
                 "legacy_directory_present": layout.legacy_dir.is_some(),
             },
-            "power_policy": nvoc_core::vbios::gb20x::power_policy(image, &layout).ok().map(|p| json!({
-                "version": format!("{:#04x}", p.version),
-                "notebook": p.notebook,
-                "tgp_row": if p.notebook { 2 } else { 8 },
-                "rows": p.rows.iter().map(|r| json!({
-                    "row": r.row, "kind": r.kind,
-                    "minimum_raw": r.minimum_raw, "default_raw": r.default_raw, "maximum_raw": r.maximum_raw,
-                })).collect::<Vec<_>>(),
-            })),
             "rails": nvoc_core::vbios::gb20x::rails(image, &layout).ok().map(|t| json!(t.rows.iter().map(|r| json!({
                 "name": r.name, "boot_voltage_uv": r.boot_voltage_uv,
                 "selectors": r.selectors.iter().map(|(role, off, raw)| json!({
                     "role": role.name(), "offset": off, "raw": raw, "absent": *raw == 0xFFFF,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>())),
-            "rel_limits": nvoc_core::vbios::gb20x::rail_limits(image, &layout).ok().map(|l| json!(l.iter().map(|r| json!({
-                "rail": r.rail_name, "rel_equation": r.rel_equation_index,
-                "max_mv": r.output_maximum_uv as f64 / 1000.0,
-                "maximum_offset": r.maximum_offset,
+            "voltage_walls": nvoc_core::vbios::gb20x::voltage_walls(image, &layout).ok().map(|w| json!(w.iter().map(|x| json!({
+                "rail": x.rail_name, "role": x.role_name,
+                "selector": format!("{:#06x}", x.selector_raw), "absent": x.absent,
+                "equation_offset": x.equation_offset,
+                "kind": x.equation_kind_raw,
+                "clamp_mv": x.clamp_uv.map(|(a, b)| (a as f64 / 1000.0, b as f64 / 1000.0)),
+                "constant_mv": x.constant_uv.map(|v| v as f64 / 1000.0),
+                "tree_state": x.tree_state,
+                "pinned_mv": x.pinned_uv.map(|v| v as f64 / 1000.0),
+                "min_offset": x.minimum_offset,
+                "max_offset": x.maximum_offset,
+                "constant_offset": x.constant_offset,
+                "editable_ceiling": x.editable_ceiling,
             })).collect::<Vec<_>>())),
             "vmin": nvoc_core::vbios::gb20x::rail_vmin(image, &layout).ok().map(|v| json!(v.iter().map(|r| json!({
                 "rail": r.rail_name, "pinned": r.pinned,
@@ -8667,6 +11755,7 @@ fn structural_sections_json(image: &[u8]) -> Value {
             "clocks": nvoc_core::vbios::gb20x::clock_ranges(image, &layout).ok().map(|c| json!(c.iter().map(|r| json!({
                 "domain": r.domain, "min_mhz": r.minimum_mhz, "max_mhz": r.maximum_mhz,
                 "range_stored": r.range_stored,
+                "minimum_offset": r.minimum_offset, "maximum_offset": r.maximum_offset,
             })).collect::<Vec<_>>())),
             "profiles": nvoc_core::vbios::gb20x::power_profiles(image, &layout).ok().map(|p| json!(p.iter().map(|prof| json!({
                 "index": prof.index,
@@ -8676,6 +11765,169 @@ fn structural_sections_json(image: &[u8]) -> Value {
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>())),
         });
+        // vix-editor 对照补差（surfaces 模块）：逐段独立赋值。
+        if let Ok(w) = nvoc_core::vbios::gb20x::voltage_walls(image, &layout) {
+            let items: Vec<Value> = w
+                .iter()
+                .map(|x| {
+                    json!({
+                        "rail": x.rail_name, "role": x.role_name,
+                        "selector": format!("{:#06x}", x.selector_raw), "absent": x.absent,
+                        "equation_offset": x.equation_offset, "kind": x.equation_kind_raw,
+                        "clamp_mv": x.clamp_uv.map(|(a, b)| (a as f64 / 1000.0, b as f64 / 1000.0)),
+                        "constant_mv": x.constant_uv.map(|v| v as f64 / 1000.0),
+                        "tree_state": x.tree_state, "pinned_mv": x.pinned_uv.map(|v| v as f64 / 1000.0),
+                        "min_offset": x.minimum_offset, "max_offset": x.maximum_offset,
+                        "constant_offset": x.constant_offset, "editable_ceiling": x.editable_ceiling,
+                    })
+                })
+                .collect();
+            out["gb20x"]["voltage_walls"] = Value::Array(items);
+        }
+        match nvoc_core::vbios::gb20x_surfaces::power_rows_full(image, &layout) {
+            Ok(r) => {
+                let items: Vec<Value> = r
+                    .iter()
+                    .map(|x| {
+                        // 行语义名 = kind 字节名 + 通道 role 名（26B 判定，
+                        // 与 3x power rows 渲染同源——用户裁定统一格式）。
+                        let role = nvoc_core::vbios::gb20x_surfaces::power_channel_bytes(
+                            image,
+                            &layout,
+                            x.monitor,
+                        )
+                        .and_then(|c| {
+                            let name = nvoc_core::vbios::gb20x_surfaces::channel_role_name(&c);
+                            (!name.is_empty()).then(|| name.to_string())
+                        });
+                        json!({
+                            "row": x.row, "kind": x.kind, "kind_name": x.kind_name,
+                            "unit": if x.unit_ma { "mA" } else { "mW" }, "monitor": x.monitor,
+                            "role": role,
+                            "min_raw": x.minimum_raw, "default_raw": x.default_raw, "max_raw": x.maximum_raw,
+                            "min_offset": x.minimum_offset, "default_offset": x.default_offset,
+                            "max_offset": x.maximum_offset, "ordered": x.ordered,
+                        })
+                    })
+                    .collect();
+                out["gb20x"]["power_rows"] = Value::Array(items);
+            }
+            Err(e) => out["gb20x"]["power_rows"] = json!({"error": e.to_string()}),
+        }
+        out["gb20x"]["notebook_power_layout"] =
+            nvoc_core::vbios::gb20x_surfaces::notebook_power_layout(image, &layout)
+                .ok()
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null);
+        if let Ok(Some((off, row, state))) =
+            nvoc_core::vbios::gb20x_surfaces::runtime_limit_slot(image, &layout)
+        {
+            out["gb20x"]["runtime_limit_slot"] = json!({"offset": off, "row": row, "state": state});
+        }
+        if let Ok(Some(v)) = nvoc_core::vbios::gb20x_surfaces::notebook_base_tgp(image, &layout) {
+            out["gb20x"]["notebook_base_tgp"] = json!(v);
+        }
+        if let Ok(Some(e)) = nvoc_core::vbios::gb20x_surfaces::thermal_policies(image, &layout) {
+            let items: Vec<Value> = e
+                .iter()
+                .map(|x| {
+                    json!({
+                        "index": x.index, "offset": x.offset, "policy_class": x.policy_class,
+                        "byte1": x.byte1, "temperatures_raw_1_32c": x.temperatures_raw,
+                    })
+                })
+                .collect();
+            out["gb20x"]["thermal_policies"] = Value::Array(items);
+        }
+        if let Ok(Some((offsets, clocks))) =
+            nvoc_core::vbios::gb20x_surfaces::factory_clocks(image, &layout)
+        {
+            out["gb20x"]["factory_clocks"] = json!({
+                "offsets": offsets.iter().map(|x| json!({"index": x.index, "offset": x.offset, "flag": x.flag, "khz": x.khz})).collect::<Vec<_>>(),
+                "clocks": clocks.iter().map(|x| json!({"index": x.index, "offset": x.offset, "flag": x.flag, "khz": x.khz})).collect::<Vec<_>>(),
+            });
+        }
+        if let Ok(Some((controllers, policies))) =
+            nvoc_core::vbios::gb20x_surfaces::perf_cf(image, &layout)
+        {
+            out["gb20x"]["perf_cf"] = json!({
+                "controllers": controllers.iter().map(|c| json!({
+                    "index": c.index, "kind": c.kind, "target_raw": c.target_raw, "jump_raw": c.jump_raw,
+                    "domain": c.domain, "hysteresis_up": c.hysteresis_up, "hysteresis_down": c.hysteresis_down,
+                })).collect::<Vec<_>>(),
+                "policies": policies.iter().map(|p| json!({
+                    "index": p.index, "kind": p.kind, "active": p.active,
+                    "conflicts": p.conflicts, "controllers": p.controllers,
+                })).collect::<Vec<_>>(),
+            });
+        }
+        if let Ok(t) = nvoc_core::vbios::gb20x_surfaces::lpwr_tables(image, &layout) {
+            let items: Vec<Value> = t
+                .iter()
+                .map(|x| {
+                    json!({
+                        "name": x.name, "offset": x.offset,
+                        "object": format!("{:#x}", x.object_id), "entries": x.entries,
+                    })
+                })
+                .collect();
+            out["gb20x"]["lpwr"] = Value::Array(items);
+        }
+        if let Ok(p) = nvoc_core::vbios::gb20x_surfaces::dram_points(image, &layout) {
+            let items: Vec<Value> = p
+                .iter()
+                .map(|x| {
+                    json!({
+                        "index": x.index, "offset": x.offset,
+                        "flags": format!("{:#04x}", x.flags), "mhz": x.mhz,
+                    })
+                })
+                .collect();
+            out["gb20x"]["dram_points"] = Value::Array(items);
+        }
+        if let Ok(g) = nvoc_core::vbios::gb20x_surfaces::gpc_curve(image, &layout) {
+            out["gb20x"]["gpc_curve"] = json!({
+                "root": g.root, "root_offset": g.root_offset, "variable": g.variable,
+                "slot": g.slot, "slot_offset": g.slot_offset, "current_offset_mhz": g.current_mhz,
+            });
+        }
+        if let Ok(Some(rows)) = nvoc_core::vbios::gb20x_surfaces::fan_coolers(image, &layout) {
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|x| {
+                    json!({
+                        "index": x.index, "active": x.active, "enable": x.enable,
+                        "pwm_frequency_hz": x.pwm_frequency_hz,
+                        "pwm_frequency_offset": x.pwm_frequency_offset,
+                        "level_min": x.level_minimum, "level_max": x.level_maximum,
+                        "rpm_min": x.rpm_minimum, "rpm_max": x.rpm_maximum,
+                        "curve_levels": x.curve_levels, "curve_points_temp_rpm": x.curve_points,
+                        "stored": x.stored, "flag_byte": x.flag_byte,
+                        "row_offset": x.offset, "policy_offset": x.policy_offset,
+                        "mapping_offset": x.mapping_offset, "control_offset": x.control_offset,
+                        "speed_offset": x.speed_offset,
+                    })
+                })
+                .collect();
+            out["gb20x"]["fan_channels"] = Value::Array(items);
+        }
+        if let Ok(h) = nvoc_core::vbios::gb20x_surfaces::runtime_hooks(image, &layout) {
+            out["gb20x"]["runtime_hooks"] = json!({
+                "state": h.state, "layout_ok": h.layout_ok, "unused_tail": h.unused_tail,
+                "reference_variable": h.reference, "diagnostic": h.diagnostic, "blocked": h.blocked,
+                "slots": h.slots.iter().map(|s| json!({
+                    "rail": s.rail, "role": s.role, "selector_offset": s.selector_offset,
+                    "word": s.word, "hooked": s.hooked, "hook": s.hook,
+                    "variable": s.variable, "target": s.target,
+                })).collect::<Vec<_>>(),
+            });
+        }
+        if let Ok(Some(f)) = nvoc_core::vbios::gb20x_surfaces::follow_ov(image, &layout) {
+            out["gb20x"]["follow_ov"] = json!({
+                "index": f.index, "offset": f.offset, "value_mv": f.value_uv as f64 / 1000.0,
+                "dedicated": f.dedicated, "copy_slot": f.slot,
+            });
+        }
         return out;
     }
     // 3x 世代（Turing/Ampere/Ada）
@@ -8741,11 +11993,6 @@ fn structural_sections_json(image: &[u8]) -> Value {
                 "role": role.name(), "offset": off, "raw": raw, "absent": *raw == 0xFF,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>())),
-        "rel_limits": nvoc_core::vbios::tables_v3::rail_limits(image, &ctx).ok().map(|l| json!(l.iter().map(|r| json!({
-            "rail": r.rail_name, "kind": format!("{:?}", r.equation_kind),
-            "max_mv": r.output_maximum_uv as f64 / 1000.0,
-            "temperature_derated": r.equation_kind == nvoc_core::vbios::vfe::OutputKind::TemperatureDerated,
-        })).collect::<Vec<_>>())),
         "vmin": nvoc_core::vbios::tables_v3::rail_vmin(image, &ctx).ok().map(|v| json!(v.iter().map(|r| json!({
             "rail": r.rail_name, "pinned": r.pinned,
             "value_mv": r.value_uv.map(|u| u as f64 / 1000.0),
@@ -8754,6 +12001,7 @@ fn structural_sections_json(image: &[u8]) -> Value {
         "clocks": nvoc_core::vbios::tables_v3::clock_ranges(image, &ctx).ok().map(|c| json!(c.iter().map(|r| json!({
             "domain": r.domain, "min_mhz": r.minimum_mhz, "max_mhz": r.maximum_mhz,
             "range_stored": r.range_stored,
+            "minimum_offset": r.minimum_offset, "maximum_offset": r.maximum_offset,
         })).collect::<Vec<_>>())),
         "fans": match nvoc_core::vbios::tables_v3::fan_tables(image, &ctx) {
             Ok(None) => json!({"present": false}),
@@ -8784,6 +12032,138 @@ fn structural_sections_json(image: &[u8]) -> Value {
             Err(e) => json!({"present": "unknown", "reason": e.to_string()}),
         },
     });
+    // vix tables.py 对照补差（3x surfaces）：独立赋值。
+    match nvoc_core::vbios::tables_v3::voltage_walls(image, &ctx) {
+        Ok(w) => {
+            let items: Vec<Value> = w
+                    .iter()
+                    .map(|x| {
+                        json!({
+                            "rail": x.rail_name, "role": x.role_name,
+                            "selector": format!("{:#06x}", x.selector_raw), "absent": x.absent,
+                            "equation_offset": x.equation_offset, "kind": x.equation_kind_raw,
+                            "clamp_mv": x.clamp_uv.map(|(a, b)| (a as f64 / 1000.0, b as f64 / 1000.0)),
+                            "constant_mv": x.constant_uv.map(|v| v as f64 / 1000.0),
+                            "tree_state": x.tree_state, "pinned_mv": x.pinned_uv.map(|v| v as f64 / 1000.0),
+                            "min_offset": x.minimum_offset, "max_offset": x.maximum_offset,
+                            "constant_offset": x.constant_offset, "editable_ceiling": x.editable_ceiling,
+                        })
+                    })
+                    .collect();
+            out["tables_v3"]["voltage_walls"] = Value::Array(items);
+        }
+        Err(e) => out["tables_v3"]["voltage_walls"] = json!({"error": e.to_string()}),
+    }
+    if let Ok(p) = nvoc_core::vbios::tables_v3::power_policy(image, &ctx) {
+        let pick = |kind: u8| -> Vec<Value> {
+            p.rows
+                    .iter()
+                    .filter(|r| r.kind == kind)
+                    .map(|r| {
+                        json!({
+                            "row": r.row, "kind": r.kind,
+                            "unit": if r.unit_ma { "mA" } else { "mW" }, "channel": r.channel_index,
+                            "min_raw": r.minimum_raw, "default_raw": r.default_raw, "max_raw": r.maximum_raw,
+                            "max_offset": r.maximum_offset,
+                        })
+                    })
+                    .collect()
+        };
+        let ocp: Vec<Value> = pick(10);
+        if !ocp.is_empty() {
+            out["tables_v3"]["ocp_policies"] = Value::Array(ocp);
+        }
+        let ic: Vec<Value> = pick(11);
+        if let Some(x) = ic.first() {
+            out["tables_v3"]["input_current"] = x.clone();
+        }
+        let slot: Vec<Value> = pick(2);
+        if let Some(x) = slot.first() {
+            out["tables_v3"]["slot_power"] = x.clone();
+        }
+    }
+    if let Ok(Some(e)) = nvoc_core::vbios::tables_v3::thermal_policies(image, &ctx) {
+        let items: Vec<Value> = e
+            .iter()
+            .map(|x| {
+                json!({
+                    "index": x.index, "offset": x.offset, "policy_class": x.policy_class,
+                    "byte1": x.byte1, "temperatures_raw_1_32c": x.temperatures_raw,
+                })
+            })
+            .collect();
+        out["tables_v3"]["thermal_policies"] = Value::Array(items);
+    }
+    if let Ok(Some((offsets, clocks))) = nvoc_core::vbios::tables_v3::factory_clocks(image, &ctx) {
+        out["tables_v3"]["factory_clocks"] = json!({
+            "offsets": offsets.iter().map(|x| json!({"index": x.index, "offset": x.offset, "flag": x.flag, "khz": x.khz})).collect::<Vec<_>>(),
+            "clocks": clocks.iter().map(|x| json!({"index": x.index, "offset": x.offset, "flag": x.flag, "khz": x.khz})).collect::<Vec<_>>(),
+        });
+    }
+    if let Ok(Some((controllers, policies))) = nvoc_core::vbios::tables_v3::perf_cf(image, &ctx) {
+        out["tables_v3"]["perf_cf"] = json!({
+            "controllers": controllers.iter().map(|c| json!({
+                "index": c.index, "kind": c.kind, "target_raw": c.target_raw, "jump_raw": c.jump_raw,
+                "domain": c.domain, "hysteresis_up": c.hysteresis_up, "hysteresis_down": c.hysteresis_down,
+            })).collect::<Vec<_>>(),
+            "policies": policies.iter().map(|p| json!({
+                "index": p.index, "kind": p.kind, "active": p.active,
+                "conflicts": p.conflicts, "controllers": p.controllers,
+            })).collect::<Vec<_>>(),
+        });
+    }
+    if let Ok(t) = nvoc_core::vbios::tables_v3::lpwr_tables(image, &ctx) {
+        let items: Vec<Value> = t
+            .iter()
+            .map(|x| {
+                json!({
+                    "name": x.name, "offset": x.offset, "entries": x.entries,
+                })
+            })
+            .collect();
+        out["tables_v3"]["lpwr"] = Value::Array(items);
+    }
+    if let Ok(p) = nvoc_core::vbios::tables_v3::dram_points(image, &ctx) {
+        let items: Vec<Value> = p
+            .iter()
+            .map(|x| {
+                json!({
+                    "index": x.index, "offset": x.offset,
+                    "flags": format!("{:#04x}", x.flags), "mhz": x.mhz,
+                })
+            })
+            .collect();
+        out["tables_v3"]["dram_points"] = Value::Array(items);
+    }
+    if let Ok(g) = nvoc_core::vbios::tables_v3::gpc_curve(image, &ctx) {
+        out["tables_v3"]["gpc_curve"] = json!({
+            "root": g.root, "root_offset": g.root_offset,
+            "slot": g.slot, "slot_offset": g.slot_offset, "current_offset_mhz": g.current_mhz,
+        });
+    }
+    if let Ok(Some((off, row, state))) =
+        nvoc_core::vbios::tables_v3::runtime_limit_slot(image, &ctx)
+    {
+        out["tables_v3"]["runtime_limit_slot"] = json!({"offset": off, "row": row, "state": state});
+    }
+    if let Ok(profiles) = nvoc_core::vbios::tables_v3::power_profiles(image, &ctx)
+        && !profiles.is_empty()
+    {
+        let items: Vec<Value> = profiles
+            .iter()
+            .enumerate()
+            .map(|(idx, entries)| {
+                json!({
+                    "index": idx,
+                    "entries": entries.iter().map(|x| json!({
+                        "policy": x.policy, "field": x.field,
+                        "value_raw": x.value_raw, "value_offset": x.value_offset,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        out["tables_v3"]["power_profiles"] = Value::Array(items);
+    }
     out
 }
 
@@ -11070,9 +14450,244 @@ fn parse_u32(raw: &str, label: &str) -> CliResult<u32> {
         .map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
 }
 
+/// `0x..` 或十进制 u8（profile id / factory flag 值共用）。
+fn parse_u8(raw: &str, label: &str) -> CliResult<u8> {
+    let raw = raw.trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
+    } else {
+        raw.parse::<u8>()
+            .map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
+    }
+}
+
+/// `--vp-profile ID:L1[,L2[,L3]]` / `--pascal-profile ID:L1[,...]`：
+/// profile id（0x.. 或十进制）+ MHz 三档；单值/双值按 P0 参数的历史规则
+/// 补齐（单值 = 三档同值，双值 = L3 跟 L2）。
+fn parse_profile_limits(spec: &str, label: &str) -> CliResult<(u8, [f64; 3])> {
+    let (id_raw, limits_raw) = spec.split_once(':').ok_or_else(|| {
+        CliError::new(format!("{label} {spec:?}: expected ID:L1[,L2[,L3]] (MHz)"))
+    })?;
+    let profile_id = parse_u8(id_raw, &format!("{label} profile id"))?;
+    let parts: Vec<&str> = limits_raw.split(',').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(CliError::new(format!(
+            "{label} {spec:?}: expected ID:L1[,L2[,L3]] (MHz)"
+        )));
+    }
+    let mut limits = [0.0f64; 3];
+    for (i, v) in parts.iter().enumerate() {
+        limits[i] = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("{label} {v:?}: {e}")))?;
+    }
+    if parts.len() == 1 {
+        limits[1] = limits[0];
+        limits[2] = limits[0];
+    } else if parts.len() == 2 {
+        limits[2] = limits[1];
+    }
+    Ok((profile_id, limits))
+}
+
+/// `--factory-flag TABLE:INDEX:VALUE`：TABLE = clocks|clock 或 offsets|offset，
+/// VALUE = 0x.. 或十进制 u8（写入旗标字节，无 clamp）。
+fn parse_factory_flag(spec: &str) -> CliResult<(bool, usize, u8)> {
+    let mut parts = spec.split(':');
+    let table = parts.next().unwrap_or("").trim();
+    let index_raw = parts.next().ok_or_else(|| {
+        CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        ))
+    })?;
+    let value_raw = parts.next().ok_or_else(|| {
+        CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        ))
+    })?;
+    if parts.next().is_some() {
+        return Err(CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        )));
+    }
+    let is_clock = match table.to_ascii_lowercase().as_str() {
+        "clocks" | "clock" => true,
+        "offsets" | "offset" => false,
+        other => {
+            return Err(CliError::new(format!(
+                "--factory-flag table {other:?}: expected clocks|offsets"
+            )));
+        }
+    };
+    let index: usize = index_raw
+        .trim()
+        .parse()
+        .map_err(|e| CliError::new(format!("--factory-flag index {index_raw:?}: {e}")))?;
+    let value = parse_u8(value_raw, "--factory-flag value")?;
+    Ok((is_clock, index, value))
+}
+
+/// `--power-policy INDEX:MIN,DEFAULT,MAX`：行号 + 三字段（空/- 跳过）。
+/// 值按行单位（功率 W、电流 A），执行时 ×1000 成 mW/mA。
+fn parse_power_policy_override(spec: &str) -> CliResult<nvoc_core::operation::PowerPolicyOverride> {
+    let (index_raw, fields_raw) = spec.split_once(':').ok_or_else(|| {
+        CliError::new(format!(
+            "--power-policy {spec:?}: expected INDEX:MIN,DEFAULT,MAX (e.g. 2:100,150,350)"
+        ))
+    })?;
+    let row = parse_usize(index_raw, "--power-policy index")?;
+    let fields: Vec<&str> = fields_raw.split(',').collect();
+    if fields.len() != 3 {
+        return Err(CliError::new(format!(
+            "--power-policy {spec:?}: expected exactly MIN,DEFAULT,MAX (use '-' to skip)"
+        )));
+    }
+    let parse_field = |raw: &str| -> CliResult<Option<f64>> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "-" {
+            return Ok(None);
+        }
+        let value: f64 = raw
+            .parse()
+            .map_err(|e| CliError::new(format!("--power-policy {raw:?}: {e}")))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(CliError::new(format!(
+                "--power-policy {raw:?}: must be a finite non-negative number"
+            )));
+        }
+        // ×1000 后必须落进 u32（mW/mA）。
+        if value > (f64::from(u32::MAX) / 1000.0) {
+            return Err(CliError::new(format!(
+                "--power-policy {raw:?}: value too large for u32 milli-units"
+            )));
+        }
+        Ok(Some(value))
+    };
+    let minimum = parse_field(fields[0])?;
+    let default = parse_field(fields[1])?;
+    let maximum = parse_field(fields[2])?;
+    if minimum.is_none() && default.is_none() && maximum.is_none() {
+        return Err(CliError::new(format!(
+            "--power-policy {spec:?}: at least one of MIN/DEFAULT/MAX must be set"
+        )));
+    }
+    Ok(nvoc_core::operation::PowerPolicyOverride {
+        row,
+        minimum,
+        default,
+        maximum,
+    })
+}
+
+/// set-vbios-override 的两条车道共用：`--power-min-w` / `--power-default`
+/// （W→mW）+ `--power-policy` 行覆写。
+fn parse_power_limit_opts(
+    invocation: &Invocation,
+) -> CliResult<(
+    Option<u32>,
+    Option<u32>,
+    Option<nvoc_core::operation::PowerPolicyOverride>,
+)> {
+    let parse_watts = |name: &str| -> CliResult<Option<u32>> {
+        let Some(raw) = invocation.options.get(name).and_then(|v| v.first()) else {
+            return Ok(None);
+        };
+        let value: f64 = raw
+            .parse()
+            .map_err(|e| CliError::new(format!("--{name}: {e}")))?;
+        if !value.is_finite() || value < 0.0 || value > (f64::from(u32::MAX) / 1000.0) {
+            return Err(CliError::new(format!(
+                "--{name} {raw:?}: must be a finite 0..={} W value",
+                u32::MAX / 1000
+            )));
+        }
+        Ok(Some((value * 1000.0).round() as u32))
+    };
+    let minimum = parse_watts("power-min-w")?;
+    let default = parse_watts("power-default")?;
+    let policy = invocation
+        .options
+        .get("power-policy")
+        .and_then(|v| v.first())
+        .map(|spec| parse_power_policy_override(spec))
+        .transpose()?;
+    Ok((minimum, default, policy))
+}
+
+/// `--vf-offset-range MIN,MAX`：MHz，round 后只做 i16 编码域检查（无数值
+/// clamp），并要求 MIN <= MAX。
+fn parse_vf_offset_range(spec: &str) -> CliResult<(i16, i16)> {
+    let (min_raw, max_raw) = spec.split_once(',').ok_or_else(|| {
+        CliError::new(format!(
+            "--vf-offset-range {spec:?}: expected MIN,MAX in MHz (e.g. -300,300)"
+        ))
+    })?;
+    let parse_i16_mhz = |raw: &str| -> CliResult<i16> {
+        let mhz: f64 = raw
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("--vf-offset-range {raw:?}: {e}")))?;
+        let rounded = mhz.round();
+        if !(-32768.0..=32767.0).contains(&rounded) {
+            return Err(CliError::new(format!(
+                "--vf-offset-range {raw:?}: {mhz} MHz outside the i16 domain (-32768..32767)"
+            )));
+        }
+        Ok(rounded as i16)
+    };
+    let min_mhz = parse_i16_mhz(min_raw)?;
+    let max_mhz = parse_i16_mhz(max_raw)?;
+    if min_mhz > max_mhz {
+        return Err(CliError::new(format!(
+            "--vf-offset-range {spec:?}: MIN ({min_mhz}) > MAX ({max_mhz})"
+        )));
+    }
+    Ok((min_mhz, max_mhz))
+}
+
 /// Parse a fan-curve points positional (`40:800,60:1200,75:1800`) into
 /// strictly-applied `FanCurvePointReadout`s. The driver requires strictly
 /// increasing temperature AND RPM across the three points.
+/// `--curve` points for `set-temp-limit --nvapi` (PFF throttle curve,
+/// fan-curve style): `temp_c:freq_mhz` pairs, 1-3 points, strictly
+/// increasing temperature. Freq is given in MHz (rendered back as kHz —
+/// the wire format uiT{1,2,3}Y is kHz).
+fn parse_pff_curve_points(raw: &str) -> CliResult<Vec<(i32, i64)>> {
+    let pairs: Vec<&str> = raw.split(',').collect();
+    if pairs.is_empty() || pairs.len() > 3 {
+        return Err(CliError::new(format!(
+            "expected 1-3 curve points (temp:freq_mhz,...), got {}",
+            pairs.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        let (t, f) = pair.split_once(':').ok_or_else(|| {
+            CliError::new(format!(
+                "invalid curve point {pair:?}: expected temp:freq_mhz"
+            ))
+        })?;
+        let temp: i32 = t
+            .trim()
+            .parse()
+            .map_err(|_| CliError::new(format!("invalid curve temperature {t:?}")))?;
+        let mhz: i64 = f
+            .trim()
+            .parse()
+            .map_err(|_| CliError::new(format!("invalid curve frequency {f:?} (MHz)")))?;
+        out.push((temp, mhz));
+    }
+    for w in out.windows(2) {
+        if w[1].0 <= w[0].0 {
+            return Err(CliError::new(
+                "curve points must be strictly increasing in temperature",
+            ));
+        }
+    }
+    Ok(out)
+}
+
 fn parse_fan_curve_points(raw: &str) -> CliResult<Vec<FanCurvePointReadout>> {
     raw.split(',')
         .map(|pair| {
@@ -11771,6 +15386,19 @@ mod tests {
     }
 
     #[test]
+    fn vfe_commands_parse() {
+        // get-vfe-tables: no args
+        let inv = parse_args(["get-vfe-tables"]).unwrap();
+        assert_eq!(inv.command, Some(Command::GetVfeTables));
+        // set-vfe-var: index/dword/value, hex accepted
+        let inv = parse_args(["set-vfe-var", "5", "1", "0x3D0900"]).unwrap();
+        assert_eq!(inv.command, Some(Command::SetVfeVarEntry));
+        assert_eq!(inv.positionals, ["5", "1", "0x3D0900"]);
+        // arity: missing value refused
+        assert!(parse_args(["set-vfe-var", "5", "1"]).is_err());
+    }
+
+    #[test]
     fn commands_listed_in_lexicographic_order() {
         let names: Vec<&str> = all_commands().map(|c| c.name()).collect();
         let mut sorted = names.clone();
@@ -11808,7 +15436,7 @@ mod tests {
             | Command::SetFanCurve
             | Command::ResetFanCurveCmd
             | Command::SetFanstopStatus
-            | Command::GetTemperatureThresholds
+            | Command::GetTempLimit
             | Command::GetLegacyTempSensor
             | Command::GetPowerMode
             | Command::SetPowerMode
@@ -11834,12 +15462,18 @@ mod tests {
             | Command::GetPowerCeiling
             | Command::GetPwrCurInfo
             | Command::GetPowerCommand
+            | Command::GetPowerControl
             | Command::GetBoostLocks
             | Command::GetThermalChannels
+            | Command::ResetThermalInputs
+            | Command::SetThermalInput
             | Command::SetPwrCurLimit
             | Command::SetPowerCommand
+            | Command::SetPowerControl
             | Command::GetTopRelsRatio
             | Command::SetTopRelsRatio
+            | Command::GetVfeTables
+            | Command::SetVfeVarEntry
             | Command::GetVoltRailInfo
             | Command::SetVoltRailLimit
             | Command::ResetVoltRailLimit
@@ -11908,6 +15542,10 @@ mod tests {
             | Command::ResetLegacyGpcRailOvervoltLimit
             | Command::ResetPstateGlobalFreqOffset
             | Command::GetVbios
+            | Command::DiffVbios
+            | Command::GetVbiosOverride
+            | Command::SetVbiosOverride
+            | Command::ResetVbiosOverride
             | Command::ResetPublicGpcRailVoltBoost
             | Command::ProfileCaptureStock
             | Command::ProfileSave
@@ -11920,7 +15558,11 @@ mod tests {
             | Command::ProfileCopy
             | Command::ProfileDelete
             | Command::ProfileExport
-            | Command::ProfileImport => {}
+            | Command::ProfileImport
+            | Command::SetVbiosPayload
+            | Command::ResetVbiosPayload
+            | Command::GetVbiosPayloadStatus
+            | Command::BuildVbiosModule => {}
         }
     }
 
@@ -12105,29 +15747,32 @@ mod tests {
 
     #[test]
     fn temperature_thresholds_supports_both_backends() {
-        // get-temp-thresholds advertises BOTH backends so `--nvapi`
-        // (target-temp policy indices) is accepted, but auto prefers NVML
-        // (the classic Shutdown/Slowdown/... table).
+        // get-temp-thresholds advertises BOTH backends; auto prefers NVML
+        // routing (the classic Shutdown/Slowdown/... table stays primary) but
+        // the auto dispatch merges the NVAPI views into the same readout.
         assert!(
-            Command::GetTemperatureThresholds
+            Command::GetTempLimit
                 .adapters()
                 .contains(&BackendAdapter::Nvapi)
         );
         assert!(
-            Command::GetTemperatureThresholds
+            Command::GetTempLimit
                 .adapters()
                 .contains(&BackendAdapter::Nvml)
         );
         assert_eq!(
-            Command::GetTemperatureThresholds.auto_preferred_backend(),
+            Command::GetTempLimit.auto_preferred_backend(),
             BackendAdapter::Nvml
         );
-        // Explicit --nvapi parses and routes to the nvapi backend.
-        let invocation = parse_args(["get-temp-thresholds", "--nvapi"]).unwrap();
-        assert_eq!(invocation.command, Some(Command::GetTemperatureThresholds));
+        // Explicit --nvapi parses and routes to the nvapi backend (legacy flat
+        // target-temp array); --nvml keeps the legacy flat NVML array.
+        let invocation = parse_args(["get-temp-limit", "--nvapi"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::GetTempLimit));
         assert_eq!(invocation.backend, BackendChoice::Nvapi);
-        // No flag parses to auto (which routes to NVML via auto_preferred_backend).
-        let invocation = parse_args(["get-temp-thresholds"]).unwrap();
+        let invocation = parse_args(["get-temp-limit", "--nvml"]).unwrap();
+        assert_eq!(invocation.backend, BackendChoice::Nvml);
+        // No flag parses to auto (NVML routing + merged NVAPI sections).
+        let invocation = parse_args(["get-temp-limit"]).unwrap();
         assert_eq!(invocation.backend, BackendChoice::Auto);
     }
 
@@ -12367,6 +16012,397 @@ mod tests {
         assert_eq!(tx.length, 4);
         assert_eq!(tx.speed_khz, 100);
         assert_eq!(tx.port, Some(2));
+    }
+
+    #[test]
+    fn vbios_safety_options_parse() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--power-max-w",
+            "200",
+            "--auto-apply",
+        ])
+        .unwrap();
+        assert!(invocation.options.contains_key("auto-apply"));
+        assert!(!invocation.options.contains_key("failsafe"));
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--power-max-w",
+            "200",
+            "--failsafe",
+            "30",
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation.options.get("failsafe").and_then(|v| v.first()),
+            Some(&"30".to_string())
+        );
+        let invocation =
+            parse_args(["set-vbios-override", "--mode", "file", "--failsafe"]).unwrap();
+        assert_eq!(
+            invocation.options.get("failsafe").and_then(|v| v.first()),
+            Some(&"15".to_string())
+        );
+    }
+
+    #[test]
+    fn vbios_dry_run_and_diff_options_parse() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "file",
+            "--vp-ladder-max",
+            "1610",
+            "--dry-run",
+            "--out",
+            "expected.rom",
+        ])
+        .unwrap();
+        assert!(invocation.options.contains_key("dry-run"));
+        assert_eq!(
+            invocation.options.get("out").and_then(|v| v.first()),
+            Some(&"expected.rom".to_string())
+        );
+        let invocation =
+            parse_args(["diff-vbios", "stock.rom", "vbios.bin", "--max-runs", "32"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::DiffVbios));
+        assert_eq!(invocation.positionals, vec!["stock.rom", "vbios.bin"]);
+        assert_eq!(
+            invocation.options.get("max-runs").and_then(|v| v.first()),
+            Some(&"32".to_string())
+        );
+    }
+
+    #[test]
+    fn set_vbios_override_vp_ladder_option_parses() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--vp-ladder-max",
+            "1600",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::SetVbiosOverride));
+        assert_eq!(
+            invocation
+                .options
+                .get("vp-ladder-max")
+                .and_then(|v| v.first()),
+            Some(&"1600".to_string())
+        );
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--vp-p0",
+            "1700,1650,1600",
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation.options.get("vp-p0").and_then(|v| v.first()),
+            Some(&"1700,1650,1600".to_string())
+        );
+    }
+
+    #[test]
+    fn set_vbios_override_power_policy_options_parse() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--power-max-w",
+            "350",
+            "--power-default",
+            "350",
+            "--power-min-w",
+            "100",
+            "--power-policy",
+            "2:100,150,350",
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation
+                .options
+                .get("power-max-w")
+                .and_then(|v| v.first()),
+            Some(&"350".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-default")
+                .and_then(|v| v.first()),
+            Some(&"350".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-min-w")
+                .and_then(|v| v.first()),
+            Some(&"100".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-policy")
+                .and_then(|v| v.first()),
+            Some(&"2:100,150,350".to_string())
+        );
+    }
+
+    #[test]
+    fn factory_flag_and_profile_specs_parse() {
+        assert_eq!(parse_factory_flag("clocks:1:0").unwrap(), (true, 1, 0));
+        assert_eq!(parse_factory_flag("offsets:0:0x01").unwrap(), (false, 0, 1));
+        assert!(parse_factory_flag("fans:0:1").is_err());
+        assert!(parse_factory_flag("clocks:0").is_err());
+        assert!(parse_factory_flag("clocks:0:1:2").is_err());
+        assert!(parse_factory_flag("clocks:0:256").is_err());
+
+        let (id, limits) = parse_profile_limits("0x07:700,650,600", "--vp-profile").unwrap();
+        assert_eq!(id, 0x07);
+        assert_eq!(limits, [700.0, 650.0, 600.0]);
+        let (id, limits) = parse_profile_limits("14:1800", "--pascal-profile").unwrap();
+        assert_eq!(id, 0x0E);
+        assert_eq!(limits, [1800.0; 3]);
+        let (_, limits) = parse_profile_limits("0x0f:1700,1600", "--vp-profile").unwrap();
+        assert_eq!(limits, [1700.0, 1600.0, 1600.0]);
+        assert!(parse_profile_limits("0x07", "--vp-profile").is_err());
+        assert!(parse_profile_limits("0x07:1,2,3,4", "--vp-profile").is_err());
+        assert!(parse_profile_limits("0x107:1", "--vp-profile").is_err());
+    }
+
+    #[test]
+    fn power_policy_spec_parses_and_skips_fields() {
+        let over = parse_power_policy_override("2:100,150,350").unwrap();
+        assert_eq!(over.row, 2);
+        assert_eq!(over.minimum, Some(100.0));
+        assert_eq!(over.default, Some(150.0));
+        assert_eq!(over.maximum, Some(350.0));
+        let over = parse_power_policy_override("13:,,216").unwrap();
+        assert_eq!(over.row, 13);
+        assert!(over.minimum.is_none());
+        assert!(over.default.is_none());
+        assert_eq!(over.maximum, Some(216.0));
+        assert!(parse_power_policy_override("2:100,150").is_err());
+        assert!(parse_power_policy_override("2:-,-,-").is_err());
+        assert!(parse_power_policy_override("2:-100,0,0").is_err());
+    }
+
+    #[test]
+    fn set_vbios_override_vf_offset_range_option_parses() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--vf-offset-range=-300,300",
+            "--vf-domain",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::SetVbiosOverride));
+        assert_eq!(
+            invocation
+                .options
+                .get("vf-offset-range")
+                .and_then(|v| v.first()),
+            Some(&"-300,300".to_string())
+        );
+        assert_eq!(
+            invocation.options.get("vf-domain").and_then(|v| v.first()),
+            Some(&"0".to_string())
+        );
+        // --overwrite / --append 必须真正接线（曾只有 Arg 定义、不在
+        // CommandSpec.options 里，clap 报 unexpected argument）。
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--vf-offset-range=-500,500",
+            "--overwrite",
+        ])
+        .unwrap();
+        assert!(invocation.options.contains_key("overwrite"));
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--vf-offset-range=-500,500",
+            "--append",
+        ])
+        .unwrap();
+        assert!(invocation.options.contains_key("append"));
+    }
+
+    #[test]
+    fn vf_offset_range_spec_only_checks_i16_domain() {
+        assert_eq!(parse_vf_offset_range("-300,300").unwrap(), (-300, 300));
+        // round（不是截断）；不施加任何数值安全 clamp。
+        assert_eq!(parse_vf_offset_range(" -12.6 , 12.4 ").unwrap(), (-13, 12));
+        assert_eq!(
+            parse_vf_offset_range("-32768,32767").unwrap(),
+            (i16::MIN, i16::MAX)
+        );
+        assert!(parse_vf_offset_range("300,-300").is_err());
+        assert!(parse_vf_offset_range("0").is_err());
+        assert!(parse_vf_offset_range("-32769,0").is_err());
+        assert!(parse_vf_offset_range("0,40000").is_err());
+    }
+
+    #[test]
+    fn vbios_surface_patch_mhz_decodes_each_source() {
+        // factory clock/offset：raw 是 kHz。
+        assert_eq!(
+            vbios_surface_patch_mhz("factory-clock", 1_650_000),
+            Some(1650.0)
+        );
+        assert_eq!(
+            vbios_surface_patch_mhz("factory-offset", -45_000),
+            Some(-45.0)
+        );
+        // Pascal profile raw = MHz/2；Turing+ profile raw = MHz/4。
+        assert_eq!(vbios_surface_patch_mhz("pascal-p0", 955), Some(1910.0));
+        assert_eq!(vbios_surface_patch_mhz("vp-p0", 525), Some(2100.0));
+        assert_eq!(vbios_surface_patch_mhz("vp-p0", 397), Some(1588.0));
+        // Pascal ladder 定点；Turing+ ladder 双 14-bit 副本。
+        assert_eq!(vbios_surface_patch_mhz("pascal-ladder", 32768), Some(1.0));
+        let vp_raw = 2250 | (2250 << 14);
+        assert_eq!(vbios_surface_patch_mhz("vp-ladder", vp_raw), Some(2250.0));
+    }
+
+    #[test]
+    fn linux_vbios_payload_options_parse() {
+        // 四命令全部可解析 + bool 旗标进 contains_key（死代码防线，同
+        // auto-apply 教训）。
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--device",
+            "0000:03:00.0",
+            "--power-max-w",
+            "175",
+            "--thermal-temps",
+            "0:95,95,95",
+            "--mode",
+            "hot",
+            "--yes",
+            "--auto-apply",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::SetVbiosPayload));
+        assert!(invocation.options.contains_key("yes"));
+        assert!(invocation.options.contains_key("auto-apply"));
+        assert!(invocation.options.contains_key("device"));
+        assert_eq!(
+            invocation.options.get("mode").and_then(|v| v.first()),
+            Some(&"hot".to_string())
+        );
+        let invocation = parse_args(["set-vbios-payload", "--mode", "hot", "--dry-run"]).unwrap();
+        assert!(invocation.options.contains_key("dry-run"));
+        // MHz -> kHz: the patch functions store kHz; help and the Windows lane
+        // use MHz (the raw-value form was a 1000x unit bug).
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--factory-clock",
+            "1:1650",
+            "--factory-offset",
+            "1:-45",
+        ])
+        .unwrap();
+        let set = parse_linux_patch_set(&invocation).unwrap();
+        assert_eq!(set.factory_clock_khz, vec![(1, 1_650_000)]);
+        assert_eq!(set.factory_offset_khz, vec![(1, -45_000)]);
+        // 通用补丁集与 Windows 车道对齐：power policy、factory flag、
+        // 任意 VP profile、VP ladder、VF 门都能从 payload 入口解析。
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--power-min-w",
+            "120",
+            "--power-default",
+            "200",
+            "--power-policy",
+            "2:100,150,350",
+            "--factory-flag",
+            "clocks:1:0",
+            "--pascal-p0",
+            "1900",
+            "--pascal-profile",
+            "14:1800",
+            "--vp-p0",
+            "1700",
+            "--vp-profile",
+            "7:700,650,600",
+            "--vp-ladder-max",
+            "1710",
+            "--vf-offset-range=-300,300",
+            "--vf-domain",
+            "0",
+        ])
+        .unwrap();
+        let set = parse_linux_patch_set(&invocation).unwrap();
+        assert_eq!(set.power_minimum_mw, Some(120_000));
+        assert_eq!(set.power_default_mw, Some(200_000));
+        let over = set.power_policy_override.expect("power policy");
+        assert_eq!(over.row, 2);
+        assert_eq!(
+            (over.minimum, over.default, over.maximum),
+            (Some(100.0), Some(150.0), Some(350.0))
+        );
+        assert_eq!(set.factory_flags, vec![(true, 1, 0)]);
+        assert_eq!(set.pascal_p0_limits, Some([1900.0; 3]));
+        assert_eq!(set.pascal_profile_limits, vec![(14, [1800.0; 3])]);
+        assert_eq!(set.vp_p0_limits, Some([1700.0; 3]));
+        assert_eq!(set.vp_profile_limits, vec![(7, [700.0, 650.0, 600.0])]);
+        assert_eq!(set.vp_ladder_mhz, Some(1710.0));
+        assert_eq!(set.vf_offset_range, Some((-300, 300)));
+        assert_eq!(set.vf_domain, 0);
+        let invocation = parse_args([
+            "reset-vbios-payload",
+            "--device",
+            "0000:03:00.0",
+            "--mode",
+            "none",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::ResetVbiosPayload));
+        assert_eq!(
+            invocation.options.get("mode").and_then(|v| v.first()),
+            Some(&"none".to_string())
+        );
+        let invocation = parse_args(["get-vbios-payload-status"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::GetVbiosPayloadStatus));
+        let invocation = parse_args([
+            "build-vbios-module",
+            "--source",
+            "/tmp/open-gpu-kernel-modules",
+            "--jobs",
+            "16",
+            "--install",
+            "--reload",
+        ])
+        .unwrap();
+        assert_eq!(invocation.command, Some(Command::BuildVbiosModule));
+        assert!(invocation.options.contains_key("install"));
+        assert!(invocation.options.contains_key("reload"));
+        assert_eq!(
+            invocation.options.get("jobs").and_then(|v| v.first()),
+            Some(&"16".to_string())
+        );
+    }
+
+    #[test]
+    fn power_control_parses() {
+        let invocation = parse_args(["get-power-control"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::GetPowerControl));
+        let invocation = parse_args(["set-power-control", "2", "175000"]).unwrap();
+        assert_eq!(invocation.command, Some(Command::SetPowerControl));
+        assert_eq!(invocation.positionals, ["2", "175000"]);
+        assert!(parse_args(["set-power-control", "2"]).is_err());
+        assert!(parse_args(["set-power-control"]).is_err());
     }
 
     #[test]

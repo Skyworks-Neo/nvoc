@@ -3,14 +3,16 @@ use super::error::Error;
 use super::nvapi as low_nvapi;
 use super::nvml as low_nvml;
 use super::result::{
-    ApiRestrictionState, AppliedValue, AutoBoostState, BatchReport, ClockOffset, DNotifierInfo,
-    DNotifierLevel, DisplayInfo, EdidData, FanCurvePointReadout, FanCurveReadout, FanInfo,
-    NvapiCoolerInfoEntry, NvapiFanPercentResult, NvapiFanPolicyEntry, NvapiFanPolicyInfo,
-    NvapiFanRpmResult, NvapiPStateNativeLock, NvapiPerfFreqCap, OperationKind, OperationReport,
-    OvervoltApplied, PStateLevelEntry, PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus,
-    PstateBaseVoltage, PstateClockRange, SupportedApplicationClocks, TargetOutcome,
-    TargetTempPolicy, TdpTempLimits, TemperatureThreshold, ThermalSensorReading, ThrottleReason,
-    ViolationEntry, ViolationStatusReport, VoltageBoostState, VoltageFrequencyCheck,
+    ApiRestrictionState, AppliedValue, AutoBoostState, BatchReport, ClockOffset,
+    CompactPolicyStatusEntry, DNotifierInfo, DNotifierLevel, DisplayInfo, EdidData,
+    FanCurvePointReadout, FanCurveReadout, FanInfo, NvapiCoolerInfoEntry, NvapiFanPercentResult,
+    NvapiFanPolicyEntry, NvapiFanPolicyInfo, NvapiFanRpmResult, NvapiPStateNativeLock,
+    NvapiPerfFreqCap, OperationKind, OperationReport, OvervoltApplied, PStateLevelEntry,
+    PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage, PstateClockRange,
+    SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
+    TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
+    VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport, VoltageBoostState,
+    VoltageFrequencyCheck,
 };
 use super::target::GpuTarget;
 use super::types::{NvapiLockedVoltageTarget, VfpResetDomain};
@@ -1757,6 +1759,13 @@ impl GpuOperation for QueryVoltageBoost {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Legacy volt boost percent (0xB9306D9B, 40B/0x10028). Semantics pinned
+/// 2026-11-14 on RTX 5060 Ti / 621.01 (previously unknown): the percent
+/// maps the rail TARGET wall along
+/// `ceiling = StandardMax + (BoostMax − StandardMax) · percent/100`;
+/// 100 % pinned the target wall at the VBIOS wall (1020 mV). This is the
+/// CONSUMED voltage lane on Blackwell/621 — melonVolt payload-offset
+/// writes (set-volt-rail-limit) are accepted-but-dropped there.
 pub struct SetVoltageBoost {
     pub boost: Percentage,
 }
@@ -1773,6 +1782,64 @@ impl GpuOperation for SetVoltageBoost {
         Ok(AppliedValue {
             requested: self.boost,
             applied: self.boost,
+        })
+    }
+}
+
+/// Read the full PerfVFE surface (the mVolt+ "BIOS override" lane): variable
+/// directory + control, equation directory + control. Each side degrades to
+/// None where the family is absent (pre-Turing / old drivers).
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiVfeTables;
+
+impl GpuOperation for QueryNvapiVfeTables {
+    type Output = VfeTablesState;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiVfeTables
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        Ok(VfeTablesState {
+            var_info: gpu.vfe_var_info()?,
+            var_control: gpu.vfe_var_control()?,
+            equ_info: gpu.vfe_equ_info()?,
+            equ_control: gpu.vfe_equ_control()?,
+        })
+    }
+}
+
+/// One typed PerfVfeVar write — snapshot → patch → SET → converge → rollback
+/// (mVolt+ protocol). `index` picks the 88-byte variable record, `dword` the
+/// 4-byte word within it (0..21, payload starts at word 1). The writable
+/// surface spans every policy the VFE engine consumes (voltage walls, power
+/// and current limits, offset ranges, Speedo calibrations) — consult
+/// `get-vfe-tables` for entry semantics; non-writable fields are reported
+/// honestly via the converge-readback failure.
+#[derive(Clone, Copy, Debug)]
+pub struct SetNvapiVfeVarEntry {
+    pub index: usize,
+    pub dword: usize,
+    pub value: u32,
+}
+
+impl GpuOperation for SetNvapiVfeVarEntry {
+    type Output = VfeVarWrite;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetNvapiVfeVarEntry
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let old = target
+            .nvapi()?
+            .set_vfe_var_entry(self.index, self.dword, self.value)?;
+        Ok(VfeVarWrite {
+            index: self.index,
+            dword: self.dword,
+            old_value: old,
+            new_value: self.value,
         })
     }
 }
@@ -1888,6 +1955,112 @@ impl GpuOperation for SetNvapiTgpWatt {
             .nvapi()?
             .set_tgp_watt(self.watts, idx)
             .map_err(Error::from)
+    }
+}
+
+/// Get the mVolt engine-2 CONTROL big-packet rows (NDA 0x8B3E7343 GET /
+/// 0xAFFC2279 SET, desc-driven class1/class2 geometry —
+/// docs/reverse-engineering/nvapi/mvolt-ocp-control-lane.md). This is the
+/// pre-Ampere-safe write lane: the compact stamp (v1|2636) faults Turing-era
+/// drivers while this form is live there (2026-11-16, 2070/621.24: identity-0
+/// ch2 write 175000 → power wall 175 W, retention-verified). Class detection
+/// follows mVolt's INFO probe semantics (class1 first, -9 → class2).
+#[derive(Clone, Debug, Default)]
+pub struct QueryPowerControl;
+
+/// One CONTROL row. identity 0 = board-power request (**mW**), identity 23 =
+/// NVVDD OCP request (**mA**); other identities are driver mirror rows the
+/// SET refuses (-1).
+#[derive(Clone, Debug)]
+pub struct PowerControlEntry {
+    pub channel: usize,
+    pub identity: u32,
+    pub request: u32,
+    pub writable: bool,
+    pub unit: Option<&'static str>,
+}
+
+/// CONTROL rows snapshot for the detected class.
+#[derive(Clone, Debug)]
+pub struct PowerControlSnapshot {
+    /// mVolt class id (1 = Turing/pre-Blackwell descriptors, 2 = Blackwell).
+    pub class: u8,
+    pub rows: Vec<PowerControlEntry>,
+}
+
+impl GpuOperation for QueryPowerControl {
+    type Output = Option<PowerControlSnapshot>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryPowerControl
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        let Some(geom) = gpu.power_control_geometry() else {
+            return Ok(None);
+        };
+        let rows = gpu.power_control_rows(geom).map_err(Error::from)?;
+        Ok(Some(PowerControlSnapshot {
+            class: geom.class,
+            rows: rows
+                .iter()
+                .map(|r| PowerControlEntry {
+                    channel: r.channel,
+                    identity: r.identity,
+                    request: r.request,
+                    writable: r.writable,
+                    unit: r.unit(),
+                })
+                .collect(),
+        }))
+    }
+}
+
+/// Write one CONTROL row request (full mVolt recipe: identity {0,23} guard →
+/// SET → 12×100ms poll for 2 consecutive matching readbacks, auto-restore on
+/// non-retention). identity-0 = board-power request in mW (2070-proven: 175000
+/// → 175 W wall), identity-23 = NVVDD OCP request in mA. **DANGEROUS
+/// protection-adjacent write** — the caller owns the value choice.
+#[derive(Clone, Debug)]
+pub struct SetPowerControlRow {
+    pub channel: usize,
+    /// Raw driver unit (mW on identity-0 rows, mA on identity-23 rows).
+    pub raw: u32,
+}
+
+/// Write result (previous value is the restore anchor).
+#[derive(Clone, Debug)]
+pub struct PowerControlWriteOutput {
+    pub class: u8,
+    pub channel: usize,
+    pub identity: u32,
+    pub previous: u32,
+}
+
+impl GpuOperation for SetPowerControlRow {
+    type Output = PowerControlWriteOutput;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetPowerControlRow
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        let Some(geom) = gpu.power_control_geometry() else {
+            return Err(Error::from(
+                "power-control: CONTROL big-packet lane not available on this GPU/driver",
+            ));
+        };
+        let (previous, identity) = gpu
+            .set_power_control_row_checked(geom, self.channel, self.raw)
+            .map_err(Error::from)?;
+        Ok(PowerControlWriteOutput {
+            class: geom.class,
+            channel: self.channel,
+            identity,
+            previous,
+        })
     }
 }
 
@@ -2547,6 +2720,294 @@ impl GpuOperation for QueryNvapiThermalChannels {
         };
         let status = gpu.thermal_channel_status(info.channel_mask).ok();
         Ok(Some(NvapiThermalChannelSnapshot { info, status }))
+    }
+}
+
+/// Per-channel temperature-sim input state (the ThermChannel CONTROL half,
+/// 0xa933ce98 v3 10444 B): applied flag + simulated reading for the six
+/// settable channels (0..=5). The SET handler consumes `channel_mask` as
+/// the touched-channel bitmap, so only these six channels are addressable
+/// (mVolt+ UI map `[1,3,4,5,2,0]`; 0=GPU_MAX/hotspot, 1=GPU_AVG, 2=MEMORY).
+/// `None` when the surface refuses (pre-621 / pre-Turing).
+#[derive(Debug, Clone)]
+pub struct NvapiThermalInputState {
+    /// Driver-reported populated mask from the control response.
+    pub channel_mask: u32,
+    pub channels: Vec<NvapiThermalInputChannel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NvapiThermalInputChannel {
+    pub channel: usize,
+    /// Sim armed for this channel (driver consumes the reading below).
+    pub applied: bool,
+    /// Simulated reading in °C (Q8 ÷256). Unapplied channels report 0.
+    pub sim_c: f32,
+}
+
+pub struct QueryNvapiThermalInputs;
+
+impl GpuOperation for QueryNvapiThermalInputs {
+    type Output = Option<NvapiThermalInputState>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiThermalInputs
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        // Prime mask 0x3F = the mVolt+ SET-view request (probe T6d); the
+        // wide info mask reads fine for GET but this is the recipe mask.
+        let Ok(control) = gpu.thermal_channel_control(0x3F) else {
+            return Ok(None);
+        };
+        Ok(Some(NvapiThermalInputState {
+            channel_mask: control.channel_mask,
+            channels: (0..6)
+                .map(|ch| NvapiThermalInputChannel {
+                    channel: ch,
+                    applied: control.entry[ch].applied != 0,
+                    sim_c: control.entry[ch].sim_temp_q8 as f32 / 256.0,
+                })
+                .collect(),
+        }))
+    }
+}
+
+/// Arm one channel's temperature-sim input (mVolt+ "Thermal inputs" lane;
+/// mVolt-exact recipe — standalone CONSUMED on 5060 Ti / 621.24, probe
+/// T6d: Status pinned exactly, retain verified, restore clean). `celsius`
+/// becomes the simulated reading; restore with
+/// [`ResetNvapiThermalInputs`]. Sim temps alter DVFS/thermal behavior
+/// (the "LN2 preset" exists because a cold-reported GPU boosts harder).
+#[derive(Debug, Clone)]
+pub struct SetNvapiThermalInput {
+    /// Driver channel 0..=5.
+    pub channel: usize,
+    pub celsius: f32,
+}
+
+impl GpuOperation for SetNvapiThermalInput {
+    type Output = ();
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetNvapiThermalInput
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target
+            .nvapi()?
+            .set_thermal_channel_sim_temp(self.channel, self.celsius)
+            .map_err(Error::from)
+    }
+}
+
+/// Restore channels to "follow the real sensor" (applied = 0,
+/// sim_temp_q8 = 0). `channel_mask` is clipped to the six settable bits.
+#[derive(Debug, Clone)]
+pub struct ResetNvapiThermalInputs {
+    pub channel_mask: u32,
+}
+
+impl GpuOperation for ResetNvapiThermalInputs {
+    type Output = ();
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::ResetNvapiThermalInputs
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target
+            .nvapi()?
+            .clear_thermal_channel_sim_temps(self.channel_mask)
+            .map_err(Error::from)
+    }
+}
+
+/// Write one slot's thermal-policy throttle curve (the mVolt+ "Thermal
+/// limits" write face; TARGET v2|984 curve-quad recipe — the ONLY working
+/// policy-write path on RTX 50 desktop / 621.24, live-verified SET=0 +
+/// retain). Slots: 0=GPU wall (87C stock), 1=Hotspot (105C), 4=Memory
+/// (105C). HIGH RISK: raising a thermal wall delays protective throttling —
+/// keep the stock value for restore (readable via
+/// [`QueryNvapiTargetTempPolicies`]).
+#[derive(Debug, Clone)]
+pub struct SetNvapiThermalPolicyCurve {
+    /// Policy slot 0..16 (0=GPU / 1=hotspot / 4=VRAM on RTX50).
+    pub slot: usize,
+    pub celsius: f32,
+}
+
+impl GpuOperation for SetNvapiThermalPolicyCurve {
+    type Output = ();
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetNvapiThermalPolicyCurve
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target
+            .nvapi()?
+            .set_thermal_policy_curve(self.slot, self.celsius)
+            .map_err(Error::from)
+    }
+}
+
+/// Restore a slot's throttle curve to stock = f(live temp-limit readback).
+#[derive(Debug, Clone)]
+pub struct ResetNvapiThermalPolicyCurve {
+    pub slot: usize,
+}
+
+impl GpuOperation for ResetNvapiThermalPolicyCurve {
+    type Output = f32;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::ResetNvapiThermalPolicyCurve
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        let stock = gpu
+            .target_temperature(self.slot)
+            .map_err(Error::from)?
+            .ok_or_else(|| {
+                Error::from(format!(
+                    "slot {} temp-limit readback unavailable — cannot derive the stock curve",
+                    self.slot
+                ))
+            })?;
+        gpu.set_thermal_policy_curve(self.slot, stock)
+            .map_err(Error::from)?;
+        Ok(stock)
+    }
+}
+
+/// Read the documented ClientThermalPoliciesGetStatus family: per-armed
+/// thermal policy — temp wall (°C), `bRemoveTdpLimit`, PFF throttle curve.
+/// This is the read-back of the `set-temp-limit --nvapi` write face
+/// (`--pff-curve`/`--remove-tdp-limit`, the documented SetStatus lane that
+/// works on 10/40-series); RTX 50 desktop arms no policies (empty vec), and
+/// the mVolt-style v2|984 curve-quad writes (`set-thermal-limit`) are NOT
+/// visible here — those live in the private TARGET family, surfaced by
+/// [`QueryNvapiTargetTempPolicies`].
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiThermalPoliciesStatus;
+
+impl GpuOperation for QueryNvapiThermalPoliciesStatus {
+    type Output = Vec<ThermalPolicyStatusEntry>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiThermalPoliciesStatus
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let limits = target
+            .nvapi()?
+            .thermal_policy_status()
+            .map_err(Error::from)?;
+        Ok(limits
+            .iter()
+            .map(|l| ThermalPolicyStatusEntry {
+                policy_id: l.policy as i32,
+                celsius: l.value.get() as f32,
+                remove_tdp_limit: l.remove_tdp_limit,
+                pff_points: l
+                    .pff
+                    .as_ref()
+                    .map(|p| p.points().map(|pt| (pt.x.get() as f32, pt.y.0)).collect())
+                    .unwrap_or_default(),
+            })
+            .collect())
+    }
+}
+
+/// Flip `bRemoveTdpLimit` on every armed thermal policy via the raw
+/// field-level RMW (GET v3|1352 → patch remove_tdp dword @ entry+12 → SET
+/// 0x34C0B13D → re-GET verify). The only TRUE-write recipe that retains on
+/// desktop: full-struct writes that touch or clear the armed pff bits are
+/// accepted-but-dropped (live 2070/621). Returns whether the flip survived.
+/// HIGH RISK: TRUE releases the TDP-derived thermal clamp — restore with
+/// `enable: false`.
+#[derive(Clone, Copy, Debug)]
+pub struct SetNvapiThermalPolicyRemoveTdp {
+    pub enable: bool,
+}
+
+impl GpuOperation for SetNvapiThermalPolicyRemoveTdp {
+    type Output = bool;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetNvapiThermalPolicyRemoveTdp
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target
+            .nvapi()?
+            .set_thermal_policy_remove_tdp(self.enable)
+            .map_err(Error::from)
+    }
+}
+
+/// Per-slot `bRemoveTdpLimit` mirror from the raw TARGET v2|984 buffer
+/// (entry dword14, ACTIVE-LOW: 0 = TDP clamp released / remove_tdp TRUE, 1 =
+/// clamp armed / FALSE — probe T13 live-verified on 2070/621). `None` for
+/// unpopulated slots. The readout lane for GPUs where the documented STATUS
+/// family arms nothing (RTX 50 desktop).
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiTargetRemoveTdpFlags;
+
+impl GpuOperation for QueryNvapiTargetRemoveTdpFlags {
+    type Output = Vec<Option<bool>>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiTargetRemoveTdpFlags
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target
+            .nvapi()?
+            .thermal_target_remove_tdp_flags()
+            .map_err(Error::from)
+    }
+}
+
+/// Read the RM-lane compact thermal-policy STATUS (impl method 0x0700018F +
+/// RM control 0x2080852C — the mVolt+ "Thermal limits" readout):
+/// per-armed-slot temp wall, `bRemoveTdpLimit`, PFF curve and the live
+/// throttle quad. `None` when the lane is unavailable (nvapi64_impl.dll not
+/// loaded or the transport signature absent on this build) — callers should
+/// surface that as `supported: false` rather than an error.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiCompactThermalPolicies;
+
+impl GpuOperation for QueryNvapiCompactThermalPolicies {
+    type Output = Option<Vec<CompactPolicyStatusEntry>>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiCompactThermalPolicies
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let entries = target
+            .nvapi()?
+            .thermal_policy_compact_status()
+            .map_err(Error::from)?;
+        Ok(entries.map(|v| {
+            v.iter()
+                .map(|e| CompactPolicyStatusEntry {
+                    slot: e.slot,
+                    celsius: e.temp_c.get() as f32,
+                    remove_tdp_limit: e.remove_tdp_limit,
+                    pff_points: e
+                        .pff_points
+                        .iter()
+                        .map(|(t, f)| (t.get() as f32, f.0))
+                        .collect(),
+                    quad: e.quad.map(|q| q.get() as f32),
+                })
+                .collect()
+        }))
     }
 }
 
@@ -5660,6 +6121,1706 @@ impl GpuOperation for SetNvapiI2cWrite {
     }
 }
 
+// ── vBIOS 注册表 override（vix loader 车道，2026-11 mVolt BIOS-override RE）──
+//
+// 机制：GPU 显示类驱动键 Class\{4d36e968-...}\NNNN 下的 `vbios` REG_BINARY
+// 存镜像字节链（非路径），驱动初始化时读取（616.56+）。默认模式需 Windows
+// 完整重启生效；GSP 固件模式（EnableGpuFirmware=0x11）下设备禁用/启用即
+// 可。仅校验镜像 checksum + PCI ID，不验签名。
+
+/// 电压墙定位（按镜像族分派：GB20x → 3x Turing/Ampere/Ada）。
+/// 返回 (镜像内偏移, µV) 写入点列表。
+#[cfg(windows)]
+fn locate_wall_writes_any_family(
+    data: &[u8],
+    role: crate::vbios::tables_v3::RailRole,
+    millivolts: f64,
+) -> Result<Vec<(usize, f32)>, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(data) {
+        let patches = crate::vbios::gb20x::locate_voltage_wall_writes(data, &gb, role, millivolts)?;
+        return Ok(patches.into_iter().flat_map(|p| p.writes).collect());
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(data) else {
+        return Err(Error::from(
+            "volt wall: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(data, family)
+        .map_err(|e| Error::from(format!("volt wall: 3x context ({e})")))?;
+    let patches =
+        crate::vbios::tables_v3::locate_voltage_wall_writes(data, &ctx, role, millivolts)?;
+    Ok(patches.into_iter().flat_map(|p| p.writes).collect())
+}
+
+/// 电压墙就地应用（按镜像族分派；整镜像车道）。
+pub(crate) fn patch_wall_any_family(
+    img: &mut [u8],
+    role: crate::vbios::tables_v3::RailRole,
+    millivolts: f64,
+) -> Result<(), Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        return crate::vbios::gb20x::patch_voltage_wall_millivolts(img, &gb, role, millivolts)
+            .map(|_| ());
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "volt wall: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("volt wall: 3x context ({e})")))?;
+    crate::vbios::tables_v3::patch_voltage_wall_millivolts(img, &ctx, role, millivolts).map(|_| ())
+}
+
+/// 任意 Policies 行的 min/default/max 写面（3x；GB20x 该表几何未审）。
+pub(crate) fn patch_power_policy_override_any_family(
+    img: &mut [u8],
+    over: &PowerPolicyOverride,
+) -> Result<Vec<crate::vbios::tables_v3::PowerPolicyFieldWrite>, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "power-policy: GB20x power-policy writer is not implemented (3x only)",
+        ));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "power-policy: image family unrecognized (3x Turing/Ampere/Ada only)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+    let (minimum, default, maximum) = power_policy_override_milli(over);
+    crate::vbios::tables_v3::patch_power_policy_override(
+        img, &ctx, over.row, minimum, default, maximum,
+    )
+}
+
+/// fragment 车道：只定位 Policies 行字段，不写。
+#[cfg(windows)]
+fn locate_power_policy_override_any_family(
+    img: &[u8],
+    over: &PowerPolicyOverride,
+) -> Result<Vec<crate::vbios::tables_v3::PowerPolicyFieldWrite>, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "power-policy: GB20x power-policy writer is not implemented (3x only)",
+        ));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "power-policy: image family unrecognized (3x Turing/Ampere/Ada only)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+    let (minimum, default, maximum) = power_policy_override_milli(over);
+    crate::vbios::tables_v3::locate_power_policy_override(
+        img, &ctx, over.row, minimum, default, maximum,
+    )
+}
+
+/// CLK_DOMAIN delta range（BIT_C[2] / GV HAL row）的统一返回类型。
+/// 3x（Turing/Ampere/Ada）走 `tables_v3` 的 v0x35/v0x40 表；Pascal
+/// （GP100/P100 v0x10）走 `legacy::find_clock_domain_gate`。GB20x 的
+/// clock-range 写面尚未实装，fail closed。
+pub(crate) fn patch_vf_offset_range_any_family(
+    img: &mut [u8],
+    domain: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<crate::vbios::tables_v3::ClockRangeDeltaPatch, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "vf-offset-range: GB20x clock-range writer is not implemented (3x or Pascal only)",
+        ));
+    }
+    if let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) {
+        let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+        return crate::vbios::tables_v3::patch_clock_range_delta(
+            img, &ctx, domain, min_mhz, max_mhz,
+        );
+    }
+    if domain != 0 {
+        return Err(Error::from(
+            "vf-offset-range: Pascal v0x10 gate only exposes domain 0 (GPC)",
+        ));
+    }
+    let p = crate::vbios::legacy::patch_clock_domain_gate(img, min_mhz, max_mhz)?;
+    Ok(crate::vbios::tables_v3::ClockRangeDeltaPatch {
+        row: p.row,
+        domain: "GPC",
+        minimum_offset: p.minimum_offset,
+        maximum_offset: p.maximum_offset,
+        old_min_mhz: p.old_min_mhz,
+        old_max_mhz: p.old_max_mhz,
+        new_min_mhz: p.new_min_mhz,
+        new_max_mhz: p.new_max_mhz,
+    })
+}
+
+/// fragment 车道：只定位，不写（片段由驱动 apply）。
+#[cfg(windows)]
+fn locate_vf_offset_range_any_family(
+    img: &[u8],
+    domain: usize,
+) -> Result<crate::vbios::tables_v3::ClockRangeDeltaPatch, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "vf-offset-range: GB20x clock-range writer is not implemented (3x or Pascal only)",
+        ));
+    }
+    if let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) {
+        let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+        return crate::vbios::tables_v3::locate_clock_range_delta(img, &ctx, domain);
+    }
+    if domain != 0 {
+        return Err(Error::from(
+            "vf-offset-range: Pascal v0x10 gate only exposes domain 0 (GPC)",
+        ));
+    }
+    let p = crate::vbios::legacy::plan_clock_domain_gate(img, 0, 0)?;
+    Ok(crate::vbios::tables_v3::ClockRangeDeltaPatch {
+        row: p.row,
+        domain: "GPC",
+        minimum_offset: p.minimum_offset,
+        maximum_offset: p.maximum_offset,
+        old_min_mhz: p.old_min_mhz,
+        old_max_mhz: p.old_max_mhz,
+        new_min_mhz: p.new_min_mhz,
+        new_max_mhz: p.new_max_mhz,
+    })
+}
+
+/// 目标适配器解析结果（instance_id + 描述）。
+#[cfg(windows)]
+pub fn match_nvidia_adapter(target: &GpuTarget<'_>) -> Result<(String, String), Error> {
+    let adapters = crate::vbios_override::enumerate_display_adapters()?;
+    let nvidia: Vec<_> = adapters.into_iter().filter(|a| a.is_nvidia).collect();
+    if nvidia.is_empty() {
+        return Err(Error::from("no NVIDIA display adapters (SetupDi)"));
+    }
+    // PCI BDF 精确匹配（NvAPI bus id / slot ↔ 实例路径 BUS_xx&DEV_xx）。
+    let (bus, slot) = match target.nvapi()?.info() {
+        Ok(info) => (Some(info.bus.id), Some(info.bus.slot_id)),
+        Err(_) => (None, None),
+    };
+    if let (Some(bus), Some(slot)) = (bus, slot)
+        && let Some(a) = nvidia
+            .iter()
+            .find(|a| u32::from(a.bus) == bus && u32::from(a.device) == slot)
+    {
+        return Ok((a.instance_id.clone(), a.description.clone()));
+    }
+    if nvidia.len() == 1 {
+        return Ok((nvidia[0].instance_id.clone(), nvidia[0].description.clone()));
+    }
+    let list: Vec<String> = nvidia
+        .iter()
+        .map(|a| {
+            format!(
+                "  {:02x}:{:02x}.{} {} {}",
+                a.bus, a.device, a.func, a.instance_id, a.description
+            )
+        })
+        .collect();
+    Err(Error::from(format!(
+        "multiple NVIDIA adapters and BDF match failed (nvapi bus={bus:?} slot={slot:?}); pass --gpu matching one:\n{}",
+        list.join("\n")
+    )))
+}
+
+#[cfg(windows)]
+fn prefix_hex(bytes: &[u8], n: usize) -> String {
+    bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 读取 vix 车道 `vbios` override 状态（每适配器：存在性/大小/前 32B）。
+/// 读面；不需要管理员（驱动键对 Users 可读）。
+#[derive(Clone, Copy, Debug)]
+pub struct QueryVbiosOverrideStatus;
+
+impl GpuOperation for QueryVbiosOverrideStatus {
+    type Output = Vec<super::result::VbiosOverrideAdapterStatus>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryVbiosOverrideStatus
+    }
+
+    fn run(&self, _target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        #[cfg(windows)]
+        {
+            let adapters = crate::vbios_override::enumerate_display_adapters()?;
+            let out = adapters
+                .into_iter()
+                .map(|a| {
+                    let session = crate::vbios_override::read_session_state(&a.instance_id);
+                    let romoverride =
+                        crate::vbios_override::read_romoverride_fragments(&a.instance_id)
+                            .unwrap_or_default();
+                    let (len, prefix, err) =
+                        match crate::vbios_override::read_override(&a.instance_id) {
+                            Ok(Some(v)) => (Some(v.len()), Some(prefix_hex(&v, 32)), None),
+                            Ok(None) => (None, None, None),
+                            Err(e) => (None, None, Some(format!("{e}"))),
+                        };
+                    super::result::VbiosOverrideAdapterStatus {
+                        instance_id: a.instance_id,
+                        description: a.description,
+                        is_nvidia: a.is_nvidia,
+                        bus: a.bus,
+                        device: a.device,
+                        func: a.func,
+                        override_len: len,
+                        override_prefix_hex: prefix,
+                        read_error: err,
+                        session_vbios_source: session.as_ref().map(|s| s.vbios_source),
+                        session_vbios_len: session.as_ref().map(|s| s.session_vbios_len),
+                        mvolt_romoverride_present: session
+                            .as_ref()
+                            .map(|s| s.mvolt_romoverride_present),
+                        romoverride_fragments: romoverride
+                            .into_iter()
+                            .map(|f| super::result::VbiosRomOverrideFragment {
+                                name: f.name,
+                                version_gate_a: f.version_gate_a,
+                                version_gate_b: f.version_gate_b,
+                                offset: f.offset,
+                                len: f.len,
+                                data_hex: f.data_hex,
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            Ok(out)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Error::from(
+                "vbios override is Windows-only (vix loader registry lane)",
+            ))
+        }
+    }
+}
+
+/// 任意 `get-pwr-cur-info` Policies 行的 min/default/max 覆写。
+/// 值单位随行：功率行 W、电流行 A（执行时 ×1000 成 mW/mA）。
+#[derive(Clone, Copy, Debug)]
+pub struct PowerPolicyOverride {
+    /// `get-pwr-cur-info` / VBIOS `power_policy.rows[].row` 行号。
+    pub row: usize,
+    pub minimum: Option<f64>,
+    pub default: Option<f64>,
+    pub maximum: Option<f64>,
+}
+
+fn power_policy_override_milli(
+    over: &PowerPolicyOverride,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let scale = |value: Option<f64>| value.map(|v| (v * 1000.0).round() as u32);
+    (
+        scale(over.minimum),
+        scale(over.default),
+        scale(over.maximum),
+    )
+}
+
+/// 写入 `vbios` REG_BINARY override。HIGH RISK：驱动初始化时消费——默认
+/// 模式重启 Windows 生效，GSP 固件模式设备禁用/启用即可。需要管理员。
+#[derive(Clone, Debug)]
+pub struct SetVbiosOverride {
+    /// 目标功率上限（mW）：live 镜像 P+0x2C power budget 每条完整条目的
+    /// peak/max 域（entry+0xA）改写后修复镜像加性校验。nvidia-smi 的
+    /// Max Power Limit 源头。
+    pub power_peak_mw: Option<u32>,
+    /// TGP/board cap 条目的 min 域（entry+2，mW，`--power-min-w`）。
+    pub power_minimum_mw: Option<u32>,
+    /// TGP/board cap 条目的 default/avg 域（entry+6，mW，
+    /// `--power-default`）。
+    pub power_default_mw: Option<u32>,
+    /// 任意 Policies 行的 min/default/max（`--power-policy INDEX:...`）。
+    pub power_policy_override: Option<PowerPolicyOverride>,
+    /// 外部镜像直写（vix editor patch 好的 .rom）；与 `power_peak_mw` 互斥
+    /// 且优先。
+    pub image: Option<Vec<u8>>,
+    /// 电压墙目标（role, 毫伏）：live 镜像定位 GB20x rail×VFE 方程墙
+    /// （常数墙三点同写 / 曲线墙抬 max 钳位），与 power patch 叠加。
+    pub voltage_walls_mv: Vec<(crate::vbios::tables_v3::RailRole, f64)>,
+    /// 温度墙目标（策略条目 index, 三温度 1/32 ℃ i16）：热策略表
+    /// （P+0x50）entry+2/+4/+6 三 i16 改写——驱动节流墙源头（TU106
+    /// #0 class1 [89/89/89] = 主墙）。
+    pub thermal_temps: Vec<(usize, [i16; 3])>,
+    /// 出厂时钟目标（clocks 表条目 index, kHz）：P+0x98 B 表 u32 频率
+    /// 改写——卡面标称 boost/P0 频率源头（TU106 clocks[1] = 1650 MHz）。
+    pub factory_clock_khz: Vec<(usize, i64)>,
+    /// 出厂时钟偏移目标（offsets 表条目 index, kHz，可负）：P+0x98 A 表
+    /// i32 改写（TU106 offsets[1] = +45 MHz）。
+    pub factory_offset_khz: Vec<(usize, i64)>,
+    /// 出厂时钟旗标目标（`is_clock`, 条目 index, flag 字节）：P+0x98
+    /// 记录每条的 flag（TU106 clocks[1]/offsets[0] = 1，T10 全 0）。
+    pub factory_flags: Vec<(bool, usize, u8)>,
+    /// Pascal 任意 VP profile 上限（profile id, 三档 MHz）：0x0F 之外的
+    /// P1/P2/P8 档位通用写面；`pascal_p0_limits` 是它的 0x0F 特化。
+    pub pascal_profile_limits: Vec<(u8, [f64; 3])>,
+    /// Pascal VPState P0 上限（三档 MHz）：VP profiles P0（id 0x0F）半
+    /// MHz 直存改写——矿卡 P104-100/P102 与消费级 Pascal 的 P0 频率源头。
+    pub pascal_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）：P0 profile 的
+    /// limit_raw（×4 四分之一 MHz）——`get-pstate-freq-range` P0 Core Max
+    /// 的源头（T10 raw 397 → 1588 ≈ NVML 1590）。Pascal 走 pascal_p0_limits。
+    pub vp_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada 任意 VP profile 上限（profile id, 三档 MHz）：
+    /// P0 之外的档位通用写面；`vp_p0_limits` 是它的 0x0F 特化。
+    pub vp_profile_limits: Vec<(u8, [f64; 3])>,
+    /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
+    pub fan_force: Vec<(usize, Option<u8>)>,
+    /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
+    pub perf_cf_targets: Vec<(usize, u32)>,
+    /// PERF_CF 策略激活位（index, true=置 0x80/false=清）。
+    pub perf_cf_policies: Vec<(usize, bool)>,
+    /// Pascal GP100 ladder 顶部抬升（MHz）——P100 专用车道。
+    pub pascal_ladder_mhz: Option<f64>,
+    /// Turing+/Ampere/Ada VP ladder 顶部抬升（MHz）——最高频阶梯条目
+    /// （两份 14 位 MHz 副本）整体抬到该值；服务器卡 P0 上限的 offset-free
+    /// 参数（T10 1590→1600）。Pascal 走 `pascal_ladder_mhz`。
+    pub vp_ladder_mhz: Option<f64>,
+    /// GPC/V/F offset 全局门（CLK_DOMAIN delta range，i16 MHz）：原厂常见
+    /// `[0,0]`，改宽后驱动才接受运行时 NVAPI/Afterburner offset。
+    pub vf_offset_range: Option<(i16, i16)>,
+    /// `vf_offset_range` 的 domain 索引（0=GPC）。
+    pub vf_domain: usize,
+    /// 只构建镜像并回传，不写注册表（`--dry-run`）：调试整镜像车道时
+    /// 用 `--out` 落盘后与 stock/注册表 dump 做全量差分。
+    pub dry_run: bool,
+}
+
+/// 温度墙 patch（按镜像族分派：GB20x → 3x；就地写 + 校验修复）。
+pub(crate) fn patch_thermal_temps_any_family(
+    img: &mut [u8],
+    entry_index: usize,
+    temps_raw: [i16; 3],
+) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        let p = crate::vbios::gb20x_surfaces::patch_thermal_policy_temps(
+            img,
+            &gb,
+            entry_index,
+            temps_raw,
+        )?;
+        return Ok(p
+            .writes
+            .into_iter()
+            .map(|(off, old, new)| super::result::VbiosSurfacePatch {
+                source: "thermal-wall".to_string(),
+                offset: off,
+                old_raw: i64::from(old),
+                new_raw: i64::from(new),
+            })
+            .collect());
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "thermal wall: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("thermal wall: 3x context ({e})")))?;
+    let p =
+        crate::vbios::tables_v3::patch_thermal_policy_temps_3x(img, &ctx, entry_index, temps_raw)?;
+    Ok(p.writes
+        .into_iter()
+        .map(|(off, old, new)| super::result::VbiosSurfacePatch {
+            source: "thermal-wall".to_string(),
+            offset: off,
+            old_raw: i64::from(old),
+            new_raw: i64::from(new),
+        })
+        .collect())
+}
+
+/// 出厂时钟 patch（按镜像族分派；is_clock=false = offsets 表）。
+pub(crate) fn patch_factory_clock_any_family(
+    img: &mut [u8],
+    is_clock: bool,
+    entry_index: usize,
+    khz: i64,
+) -> Result<super::result::VbiosSurfacePatch, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        let p = crate::vbios::gb20x_surfaces::patch_factory_clock(
+            img,
+            &gb,
+            is_clock,
+            entry_index,
+            khz,
+        )?;
+        return Ok(super::result::VbiosSurfacePatch {
+            source: if is_clock {
+                "factory-clock"
+            } else {
+                "factory-offset"
+            }
+            .to_string(),
+            offset: p.offset,
+            old_raw: p.old_khz,
+            new_raw: p.new_khz,
+        });
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "factory clock: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("factory clock: 3x context ({e})")))?;
+    let p = crate::vbios::tables_v3::patch_factory_clock_3x(img, &ctx, is_clock, entry_index, khz)?;
+    Ok(super::result::VbiosSurfacePatch {
+        source: if is_clock {
+            "factory-clock"
+        } else {
+            "factory-offset"
+        }
+        .to_string(),
+        offset: p.offset,
+        old_raw: p.old_khz,
+        new_raw: p.new_khz,
+    })
+}
+
+/// 出厂时钟旗标 patch（按镜像族分派；is_clock=false = offsets 表）。
+/// 旗标字节在值域之前（条目 offset），是 TU106/T10 等卡上该表是否被驱动
+/// 采纳的开关；`--factory-flag` 的通用写入口。
+pub(crate) fn patch_factory_clock_flag_any_family(
+    img: &mut [u8],
+    is_clock: bool,
+    entry_index: usize,
+    flag: u8,
+) -> Result<super::result::VbiosSurfacePatch, Error> {
+    let (off, old) = locate_factory_clock_flag_any_family(img, is_clock, entry_index)?;
+    img[off] = flag;
+    crate::vbios::image_chain::repair_image_checksums(img)?;
+    Ok(super::result::VbiosSurfacePatch {
+        source: if is_clock {
+            "factory-clock-flag"
+        } else {
+            "factory-offset-flag"
+        }
+        .to_string(),
+        offset: off,
+        old_raw: i64::from(old),
+        new_raw: i64::from(flag),
+    })
+}
+
+/// 出厂时钟旗标定位（fragment 车道）——(flag 字节 offset, 旧值)。
+fn locate_factory_clock_flag_any_family(
+    image: &[u8],
+    is_clock: bool,
+    entry_index: usize,
+) -> Result<(usize, u8), Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(image) {
+        let (offsets, clocks) = crate::vbios::gb20x_surfaces::factory_clocks(image, &gb)?
+            .ok_or_else(|| {
+                Error::from("vbios: factory clock record not present or header unaudited")
+            })?;
+        let entries = if is_clock { &clocks } else { &offsets };
+        let e = entries
+            .iter()
+            .find(|e| e.index == entry_index)
+            .ok_or_else(|| {
+                Error::from(format!(
+                    "vbios: factory clock entry {entry_index} not found (0..{})",
+                    entries.len()
+                ))
+            })?;
+        return Ok((e.offset, e.flag));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(image) else {
+        return Err(Error::from(
+            "factory clock flag: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(image, family)
+        .map_err(|e| Error::from(format!("factory clock flag: 3x context ({e})")))?;
+    let (offsets, clocks) =
+        crate::vbios::tables_v3::factory_clocks(image, &ctx)?.ok_or_else(|| {
+            Error::from("vbios: factory clock record not present or header unaudited")
+        })?;
+    let entries = if is_clock { &clocks } else { &offsets };
+    let e = entries
+        .iter()
+        .find(|e| e.index == entry_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: factory clock entry {entry_index} not found (0..{})",
+                entries.len()
+            ))
+        })?;
+    Ok((e.offset, e.flag))
+}
+
+/// 风扇强制最大散热 patch（按镜像族分派：GB20x → 3x）。
+pub(crate) fn patch_fan_force_any_family(
+    img: &mut [u8],
+    channel: usize,
+    level: Option<u8>,
+    rpm: Option<u16>,
+) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        let p = crate::vbios::gb20x_surfaces::patch_fan_force(img, &gb, channel, level, rpm)?;
+        return Ok(p
+            .writes
+            .into_iter()
+            .map(|(off, old, new)| super::result::VbiosSurfacePatch {
+                source: "fan-force".to_string(),
+                offset: off,
+                old_raw: i64::from(old),
+                new_raw: i64::from(new),
+            })
+            .collect());
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "fan force: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("fan force: 3x context ({e})")))?;
+    let p = crate::vbios::tables_v3::patch_fan_force(img, &ctx, channel, level, rpm)?;
+    Ok(p.writes
+        .into_iter()
+        .map(|(off, old, new)| super::result::VbiosSurfacePatch {
+            source: "fan-force".to_string(),
+            offset: off,
+            old_raw: i64::from(old),
+            new_raw: i64::from(new),
+        })
+        .collect())
+}
+
+/// PERF_CF 控制器 target patch（按镜像族分派）。
+pub(crate) fn patch_perf_cf_target_any_family(
+    img: &mut [u8],
+    controller_index: usize,
+    target_raw: u32,
+) -> Result<super::result::VbiosSurfacePatch, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        let p = crate::vbios::gb20x_surfaces::patch_perf_cf_target(
+            img,
+            &gb,
+            controller_index,
+            target_raw,
+        )?;
+        return Ok(super::result::VbiosSurfacePatch {
+            source: "perf-cf-target".to_string(),
+            offset: p.offset,
+            old_raw: i64::from(p.old_raw),
+            new_raw: i64::from(p.new_raw),
+        });
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "perf-cf: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("perf-cf: 3x context ({e})")))?;
+    let p =
+        crate::vbios::tables_v3::patch_perf_cf_target_3x(img, &ctx, controller_index, target_raw)?;
+    Ok(super::result::VbiosSurfacePatch {
+        source: "perf-cf-target".to_string(),
+        offset: p.offset,
+        old_raw: i64::from(p.old_raw),
+        new_raw: i64::from(p.new_raw),
+    })
+}
+
+/// PERF_CF 策略激活位 patch（按镜像族分派）。
+pub(crate) fn patch_perf_cf_policy_any_family(
+    img: &mut [u8],
+    policy_index: usize,
+    active: bool,
+) -> Result<super::result::VbiosSurfacePatch, Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
+        let p = crate::vbios::gb20x_surfaces::patch_perf_cf_policy(img, &gb, policy_index, active)?;
+        return Ok(super::result::VbiosSurfacePatch {
+            source: "perf-cf-policy".to_string(),
+            offset: p.offset,
+            old_raw: i64::from(p.old_flags),
+            new_raw: i64::from(p.new_flags),
+        });
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "perf-cf: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
+        .map_err(|e| Error::from(format!("perf-cf: 3x context ({e})")))?;
+    let p = crate::vbios::tables_v3::patch_perf_cf_policy_3x(img, &ctx, policy_index, active)?;
+    Ok(super::result::VbiosSurfacePatch {
+        source: "perf-cf-policy".to_string(),
+        offset: p.offset,
+        old_raw: i64::from(p.old_flags),
+        new_raw: i64::from(p.new_flags),
+    })
+}
+
+/// Pascal VP profile 上限 patch（就地写 + 校验修复）。
+pub(crate) fn patch_pascal_profile_any_family(
+    img: &mut [u8],
+    profile_id: u8,
+    limits_mhz: [f64; 3],
+) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
+    let patches = crate::vbios::legacy::patch_pascal_profile_limits(img, profile_id, limits_mhz)?;
+    Ok(patches
+        .into_iter()
+        .map(|p| super::result::VbiosSurfacePatch {
+            source: if profile_id == 0x0F {
+                "pascal-p0".to_string()
+            } else {
+                format!("pascal-profile-{profile_id:02x}")
+            },
+            offset: p.field_offset,
+            old_raw: i64::from(p.old_raw),
+            new_raw: i64::from(p.new_raw),
+        })
+        .collect())
+}
+
+/// Pascal P0 上限 patch——[`patch_pascal_profile_any_family`] 的 0x0F 特化。
+pub(crate) fn patch_pascal_p0_any_family(
+    img: &mut [u8],
+    limits_mhz: [f64; 3],
+) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
+    patch_pascal_profile_any_family(img, 0x0F, limits_mhz)
+}
+
+/// Pascal VP profile 定位（fragment 车道）——返回 (offset, current raw) ×3。
+#[cfg(windows)]
+fn locate_pascal_profile_any_family(
+    image: &[u8],
+    profile_id: u8,
+) -> Result<Vec<(usize, u16)>, Error> {
+    let tables = crate::vbios::legacy::find_vp_tables(image);
+    let table = tables
+        .iter()
+        .find(|t| !t.profiles.is_empty())
+        .ok_or_else(|| {
+            Error::from(
+                "vbios: no VP profile array in any image (P100-style ladder-only                  variant is not covered by this lane)",
+            )
+        })?;
+    if table.generation != crate::vbios::legacy::VpGeneration::Pascal {
+        return Err(Error::from(
+            "vbios: Pascal profile lane requires a Pascal VP table; use --vp-profile",
+        ));
+    }
+    let profile = table
+        .profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: no profile 0x{profile_id:02X} in the Pascal VP table"
+            ))
+        })?;
+    let field_off = table.generation.profile_field_offsets();
+    Ok([field_off[0], field_off[1], field_off[4]]
+        .iter()
+        .map(|&fo| {
+            let off = profile.offset + fo;
+            (off, u16::from_le_bytes([image[off], image[off + 1]]))
+        })
+        .collect())
+}
+
+/// Pascal P0 定位——[`locate_pascal_profile_any_family`] 的 0x0F 特化。
+#[cfg(windows)]
+fn locate_pascal_p0_any_family(image: &[u8]) -> Result<Vec<(usize, u16)>, Error> {
+    locate_pascal_profile_any_family(image, 0x0F)
+}
+
+/// 风扇强制定位（fragment 车道）——(offset, current, new) 混排
+/// （levels 1B / rpms 2B，调用方按值域选字节宽度）。
+#[cfg(windows)]
+fn locate_fan_force_any_family(
+    image: &[u8],
+    channel: usize,
+    level: Option<u8>,
+) -> Result<Vec<(usize, u16, u32)>, Error> {
+    // 两族 row 类型不同——按族内联读取所需字节。
+    let fan = if let Ok(gb) = crate::vbios::gb20x::parse_layout(image) {
+        let rows = crate::vbios::gb20x_surfaces::fan_coolers(image, &gb)?;
+        rows.map(|rs| {
+            rs.iter()
+                .map(|r| {
+                    (
+                        r.index,
+                        r.offset,
+                        r.policy_offset,
+                        r.level_maximum,
+                        r.rpm_maximum,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    } else {
+        let Some((family, _)) = crate::vbios::tables_v3::detect_family(image) else {
+            return Err(Error::from(
+                "fan force: image family unrecognized (neither GB20x nor 3x)",
+            ));
+        };
+        let ctx = crate::vbios::tables_v3::TableContext::new(image, family)
+            .map_err(|e| Error::from(format!("fan force: 3x context ({e})")))?;
+        crate::vbios::tables_v3::fan_tables(image, &ctx)?.map(|rep| {
+            rep.rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.index,
+                        r.cooler_offset,
+                        r.policy_offset,
+                        r.level_maximum,
+                        r.rpm_maximum,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let fan = fan.ok_or_else(|| Error::from("vbios: fan tables not present"))?;
+    let (_, cooler_off, policy_off, level_max, rpm_max) = fan
+        .iter()
+        .find(|(i, ..)| *i == channel)
+        .copied()
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: fan channel {channel} not found (channels: {})",
+                fan.iter()
+                    .map(|(i, ..)| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        })?;
+    let level = level.unwrap_or(level_max);
+    let mut out = Vec::new();
+    for i in 0..3 {
+        let off = policy_off + 14 + i;
+        out.push((off, u16::from(image[off]), u32::from(level)));
+    }
+    for i in 0..3 {
+        let off = policy_off + 20 + 4 * i;
+        let cur = u16::from(image[off]) | (u16::from(image[off + 1]) << 8);
+        out.push((off, cur, u32::from(rpm_max)));
+    }
+    let rpm_off = cooler_off + 16;
+    let cur = u16::from(image[rpm_off]) | (u16::from(image[rpm_off + 1]) << 8);
+    if rpm_max > cur {
+        out.push((rpm_off, cur, u32::from(rpm_max)));
+    }
+    Ok(out)
+}
+
+/// 温度墙定位（fragment 车道：只定位不改写）——返回 (offset, current) ×3。
+#[cfg(windows)]
+fn locate_thermal_temps_any_family(
+    image: &[u8],
+    entry_index: usize,
+) -> Result<Vec<(usize, i16)>, Error> {
+    // 两族条目类型不同——分支内归一化成 (index, entry offset)。
+    let listing: Vec<(usize, usize)> = if let Ok(gb) = crate::vbios::gb20x::parse_layout(image) {
+        let es = crate::vbios::gb20x_surfaces::thermal_policies(image, &gb)?
+            .ok_or_else(|| Error::from("vbios: thermal policy table not present"))?;
+        es.iter().map(|e| (e.index, e.offset)).collect()
+    } else {
+        let Some((family, _)) = crate::vbios::tables_v3::detect_family(image) else {
+            return Err(Error::from(
+                "thermal wall: image family unrecognized (neither GB20x nor 3x)",
+            ));
+        };
+        let ctx = crate::vbios::tables_v3::TableContext::new(image, family)
+            .map_err(|e| Error::from(format!("thermal wall: 3x context ({e})")))?;
+        let es = crate::vbios::tables_v3::thermal_policies(image, &ctx)?
+            .ok_or_else(|| Error::from("vbios: thermal policy table not present"))?;
+        es.iter().map(|e| (e.index, e.offset)).collect()
+    };
+    let e_offset = listing
+        .iter()
+        .find(|(i, _)| *i == entry_index)
+        .map(|(_, o)| *o)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: thermal policy entry {entry_index} not found (populated: {})",
+                listing
+                    .iter()
+                    .map(|(i, _)| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        })?;
+    Ok((0..3)
+        .map(|i| {
+            let off = e_offset + 2 + 2 * i;
+            (off, i16::from_le_bytes([image[off], image[off + 1]]))
+        })
+        .collect())
+}
+
+/// 出厂时钟定位（fragment 车道）——返回 (value offset, current kHz)。
+#[cfg(windows)]
+fn locate_factory_clock_any_family(
+    image: &[u8],
+    is_clock: bool,
+    entry_index: usize,
+) -> Result<(usize, i64), Error> {
+    // 两族条目类型不同——分支内归一化成 (index, value offset, current kHz)。
+    let listing: Vec<(usize, usize, i64)> = if let Ok(gb) = crate::vbios::gb20x::parse_layout(image)
+    {
+        let (offs, cls) =
+            crate::vbios::gb20x_surfaces::factory_clocks(image, &gb)?.ok_or_else(|| {
+                Error::from("vbios: factory clock record not present or header unaudited")
+            })?;
+        let es = if is_clock { &cls } else { &offs };
+        es.iter().map(|e| (e.index, e.offset + 1, e.khz)).collect()
+    } else {
+        let Some((family, _)) = crate::vbios::tables_v3::detect_family(image) else {
+            return Err(Error::from(
+                "factory clock: image family unrecognized (neither GB20x nor 3x)",
+            ));
+        };
+        let ctx = crate::vbios::tables_v3::TableContext::new(image, family)
+            .map_err(|e| Error::from(format!("factory clock: 3x context ({e})")))?;
+        let (offs, cls) =
+            crate::vbios::tables_v3::factory_clocks(image, &ctx)?.ok_or_else(|| {
+                Error::from("vbios: factory clock record not present or header unaudited")
+            })?;
+        let es = if is_clock { &cls } else { &offs };
+        es.iter().map(|e| (e.index, e.offset + 1, e.khz)).collect()
+    };
+    let hit = listing
+        .iter()
+        .find(|(i, _, _)| *i == entry_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: factory clock entry {entry_index} not found (0..{})",
+                listing.len()
+            ))
+        })?;
+    Ok((hit.1, hit.2))
+}
+
+impl GpuOperation for SetVbiosOverride {
+    type Output = super::result::VbiosOverrideApply;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetVbiosOverride
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        #[cfg(windows)]
+        {
+            let (instance_id, description) = match_nvidia_adapter(target)?;
+            let (image, patched, thermal_patches, factory_clock_patches) = if let Some(bytes) =
+                &self.image
+            {
+                if bytes.len() < 512 || bytes[..2] != [0x55, 0xAA] {
+                    // vix 接受的是从 legacy image 起的镜像链；55 AA 不在 0
+                    // 处的（如带前置头的 dump）直接拒绝，避免写废值。
+                    return Err(Error::from(
+                        "set-vbios-override: --image must start with the 55 AA legacy image",
+                    ));
+                }
+                (bytes.clone(), Vec::new(), Vec::new(), Vec::new())
+            } else {
+                let mut img = target.nvapi()?.vbios_image().map_err(Error::from)?;
+                let mut patched = Vec::new();
+                if let Some(peak) = self.power_peak_mw {
+                    patched = crate::vbios::power_p2::patch_power_budget_peak_mw(&mut img, peak)?;
+                }
+                for (role, mv) in &self.voltage_walls_mv {
+                    patch_wall_any_family(&mut img, *role, *mv)?;
+                }
+                let mut thermal_patches = Vec::new();
+                for (entry_index, temps) in &self.thermal_temps {
+                    thermal_patches.extend(patch_thermal_temps_any_family(
+                        &mut img,
+                        *entry_index,
+                        *temps,
+                    )?);
+                }
+                let mut factory_clock_patches = Vec::new();
+                if self.power_minimum_mw.is_some() || self.power_default_mw.is_some() {
+                    for p in crate::vbios::power_p2::patch_power_budget_limits_mw(
+                        &mut img,
+                        self.power_minimum_mw,
+                        self.power_default_mw,
+                        self.power_peak_mw,
+                    )? {
+                        if let Some((old, new)) = p.minimum {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-min".to_string(),
+                                offset: p.minimum_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                        if let Some((old, new)) = p.default {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-default".to_string(),
+                                offset: p.default_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                        if let Some((old, new)) = p.peak {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-cap".to_string(),
+                                offset: p.peak_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                    }
+                }
+                if let Some(over) = &self.power_policy_override {
+                    for write in patch_power_policy_override_any_family(&mut img, over)? {
+                        factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                            source: format!("power-policy-{}", write.field),
+                            offset: write.offset,
+                            old_raw: i64::from(write.old_raw),
+                            new_raw: i64::from(write.new_raw),
+                        });
+                    }
+                }
+                for (entry_index, khz) in &self.factory_clock_khz {
+                    factory_clock_patches.push(patch_factory_clock_any_family(
+                        &mut img,
+                        true,
+                        *entry_index,
+                        *khz,
+                    )?);
+                }
+                for (entry_index, khz) in &self.factory_offset_khz {
+                    factory_clock_patches.push(patch_factory_clock_any_family(
+                        &mut img,
+                        false,
+                        *entry_index,
+                        *khz,
+                    )?);
+                }
+                for (is_clock, entry_index, flag) in &self.factory_flags {
+                    factory_clock_patches.push(patch_factory_clock_flag_any_family(
+                        &mut img,
+                        *is_clock,
+                        *entry_index,
+                        *flag,
+                    )?);
+                }
+                if let Some(limits) = &self.pascal_p0_limits {
+                    factory_clock_patches.extend(patch_pascal_p0_any_family(&mut img, *limits)?);
+                }
+                for (profile_id, limits) in &self.pascal_profile_limits {
+                    factory_clock_patches.extend(patch_pascal_profile_any_family(
+                        &mut img,
+                        *profile_id,
+                        *limits,
+                    )?);
+                }
+                if let Some(limits) = &self.vp_p0_limits {
+                    factory_clock_patches.extend(
+                        crate::vbios::legacy::patch_vp_p0_limits_turing(&mut img, *limits)?
+                            .into_iter()
+                            .map(|p| super::result::VbiosSurfacePatch {
+                                source: "vp-p0".to_string(),
+                                offset: p.field_offset,
+                                old_raw: i64::from(p.old_raw),
+                                new_raw: i64::from(p.new_raw),
+                            }),
+                    );
+                }
+                for (profile_id, limits) in &self.vp_profile_limits {
+                    factory_clock_patches.extend(
+                        crate::vbios::legacy::patch_vp_profile_limits_turing(
+                            &mut img,
+                            *profile_id,
+                            *limits,
+                        )?
+                        .into_iter()
+                        .map(|p| super::result::VbiosSurfacePatch {
+                            source: format!("vp-profile-{profile_id:02x}"),
+                            offset: p.field_offset,
+                            old_raw: i64::from(p.old_raw),
+                            new_raw: i64::from(p.new_raw),
+                        }),
+                    );
+                }
+                for (channel, level) in &self.fan_force {
+                    factory_clock_patches.extend(patch_fan_force_any_family(
+                        &mut img, *channel, *level, None,
+                    )?);
+                }
+                for (index, raw) in &self.perf_cf_targets {
+                    factory_clock_patches
+                        .push(patch_perf_cf_target_any_family(&mut img, *index, *raw)?);
+                }
+                for (index, active) in &self.perf_cf_policies {
+                    factory_clock_patches
+                        .push(patch_perf_cf_policy_any_family(&mut img, *index, *active)?);
+                }
+                if let Some(mhz) = &self.pascal_ladder_mhz {
+                    let ladder_patches =
+                        crate::vbios::legacy::patch_pascal_ladder_max(&mut img, *mhz)?;
+                    factory_clock_patches.extend(ladder_patches.into_iter().map(|p| {
+                        super::result::VbiosSurfacePatch {
+                            source: "pascal-ladder".to_string(),
+                            offset: p.entry_offset,
+                            old_raw: i64::from(p.old_raw),
+                            new_raw: i64::from(p.new_raw),
+                        }
+                    }));
+                }
+                if let Some(mhz) = &self.vp_ladder_mhz {
+                    let ladder_patches = crate::vbios::legacy::patch_vp_ladder_max(&mut img, *mhz)?;
+                    factory_clock_patches.extend(ladder_patches.into_iter().map(|p| {
+                        super::result::VbiosSurfacePatch {
+                            source: "vp-ladder".to_string(),
+                            offset: p.entry_offset,
+                            old_raw: i64::from(p.old_raw),
+                            new_raw: i64::from(p.new_raw),
+                        }
+                    }));
+                }
+                if let Some((min_mhz, max_mhz)) = self.vf_offset_range {
+                    let p = patch_vf_offset_range_any_family(
+                        &mut img,
+                        self.vf_domain,
+                        min_mhz,
+                        max_mhz,
+                    )?;
+                    factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                        source: "vf-offset-min".to_string(),
+                        offset: p.minimum_offset,
+                        old_raw: i64::from(p.old_min_mhz),
+                        new_raw: i64::from(p.new_min_mhz),
+                    });
+                    factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                        source: "vf-offset-max".to_string(),
+                        offset: p.maximum_offset,
+                        old_raw: i64::from(p.old_max_mhz),
+                        new_raw: i64::from(p.new_max_mhz),
+                    });
+                }
+                if self.power_peak_mw.is_none()
+                    && self.power_minimum_mw.is_none()
+                    && self.power_default_mw.is_none()
+                    && self.power_policy_override.is_none()
+                    && self.voltage_walls_mv.is_empty()
+                    && self.thermal_temps.is_empty()
+                    && self.factory_clock_khz.is_empty()
+                    && self.factory_offset_khz.is_empty()
+                    && self.factory_flags.is_empty()
+                    && self.pascal_p0_limits.is_none()
+                    && self.pascal_profile_limits.is_empty()
+                    && self.vp_p0_limits.is_none()
+                    && self.vp_profile_limits.is_empty()
+                    && self.fan_force.is_empty()
+                    && self.perf_cf_targets.is_empty()
+                    && self.perf_cf_policies.is_empty()
+                    && self.pascal_ladder_mhz.is_none()
+                    && self.vp_ladder_mhz.is_none()
+                    && self.vf_offset_range.is_none()
+                {
+                    return Err(Error::from(
+                        "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
+                    ));
+                }
+                let patched = patched
+                    .into_iter()
+                    .map(|p| super::result::VbiosOverridePowerPatch {
+                        index: p.index,
+                        offset: p.offset,
+                        tag: p.tag,
+                        old_peak_mw: p.old_peak_mw,
+                        new_peak_mw: p.new_peak_mw,
+                    })
+                    .collect();
+                (img, patched, thermal_patches, factory_clock_patches)
+            };
+            // 旧值回执（供回滚对照；读失败不阻断写入本体）。
+            let previous_len = if self.dry_run {
+                None
+            } else {
+                crate::vbios_override::read_override(&instance_id)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.len())
+            };
+            // 仿 vix load：整镜像车道写前清 romOverride 片段链——两车道叠
+            // 加时片段会 patch 到新镜像基线上，基线必须干净。报告清除数。
+            let cleared_romoverride = if self.dry_run {
+                0
+            } else {
+                crate::vbios_override::clear_romoverride_all(&instance_id).unwrap_or(0)
+            };
+            if !self.dry_run {
+                crate::vbios_override::write_override(&instance_id, &image)?;
+            }
+            let restart_hint = if self.dry_run {
+                "dry run: no registry write; diff this image against get-vbios --out (live) / get-vbios-override --dump-dir (registry) with diff-vbios".to_string()
+            } else {
+                "restart Windows (default driver mode) OR disable/enable the GPU in Device Manager (GSP firmware mode) to load; rollback = reset-vbios-override + same restart".to_string()
+            };
+            Ok(super::result::VbiosOverrideApply {
+                instance_id: instance_id.clone(),
+                description,
+                image_len: image.len(),
+                cleared_romoverride,
+                patched_entries: patched,
+                thermal_patches,
+                factory_clock_patches,
+                previous_len,
+                image: self.dry_run.then_some(image),
+                restart_hint,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                target,
+                &self.power_peak_mw,
+                &self.image,
+                &self.voltage_walls_mv,
+                &self.thermal_temps,
+                &self.factory_clock_khz,
+                &self.factory_offset_khz,
+                &self.pascal_p0_limits,
+                &self.fan_force,
+                &self.perf_cf_targets,
+                &self.perf_cf_policies,
+                &self.pascal_ladder_mhz,
+            );
+            Err(Error::from(
+                "vbios override is Windows-only (vix loader registry lane)",
+            ))
+        }
+    }
+}
+
+/// 写 mVolt 车道 direct patch：`romOverride00..` 片段链（nvlddmkm
+/// sub_140185660 消费格式：[u32 BE 版本指纹A][u8 指纹B][u32 LE 偏移]
+/// [u8 len][数据]，指纹全 0=通配）。驱动 init 后对内存 VBIOS 影像就地
+/// 改写，patch 后免校验——与整镜像 `vbios` 车道（SetVbiosOverride）互为
+/// 两级粒度。HIGH RISK：需要管理员 + 设备重启生效。
+#[derive(Clone, Debug)]
+pub struct SetVbiosDirectPatch {
+    /// 目标功率上限（mW）：live 镜像定位 P+0x2C cap 条目 peak 域
+    /// （与整镜像车道同一字节），构造通配指纹片段写入。
+    pub power_peak_mw: Option<u32>,
+    /// TGP/board cap 条目的 min 域（entry+2，mW）。
+    pub power_minimum_mw: Option<u32>,
+    /// TGP/board cap 条目的 default/avg 域（entry+6，mW）。
+    pub power_default_mw: Option<u32>,
+    /// 任意 Policies 行的 min/default/max（fragment 车道）。
+    pub power_policy_override: Option<PowerPolicyOverride>,
+    /// NVVDD OCP 电流上限（mA）：live 镜像定位功率策略表 kind==10 行
+    /// （文档化 NVVDD OCP；无 kind-10 行时报错并列出全部行供 raw 片段
+    /// 手动打点）。
+    pub ocp_milliamps: Option<u32>,
+    /// NVVDD OCP default 电流（mA）：同 kind==10 行的 default 域。
+    /// 驱动要求 min<=default<=max 一致性——与 --ocp-amps 同跑或 max 先行。
+    pub ocp_default_milliamps: Option<u32>,
+    /// 电压墙目标（role, 毫伏）——GB20x rail×VFE 方程墙（fragment 车道）。
+    pub voltage_walls_mv: Vec<(crate::vbios::tables_v3::RailRole, f64)>,
+    /// 温度墙目标（策略条目 index, 三温度 1/32 ℃ i16）——fragment 车道。
+    pub thermal_temps: Vec<(usize, [i16; 3])>,
+    /// 出厂时钟目标（clocks 表条目 index, kHz）——fragment 车道。
+    pub factory_clock_khz: Vec<(usize, i64)>,
+    /// 出厂时钟偏移目标（offsets 表条目 index, kHz，可负）——fragment 车道。
+    pub factory_offset_khz: Vec<(usize, i64)>,
+    /// 出厂时钟旗标目标（`is_clock`, 条目 index, flag 字节）——fragment 车道。
+    pub factory_flags: Vec<(bool, usize, u8)>,
+    /// Pascal 任意 VP profile 上限（profile id, 三档 MHz）——fragment 车道。
+    pub pascal_profile_limits: Vec<(u8, [f64; 3])>,
+    /// Pascal VPState P0 上限（三档 MHz）——fragment 车道。
+    pub pascal_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）——fragment 车道。
+    pub vp_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada 任意 VP profile 上限（profile id, 三档 MHz）——
+    /// fragment 车道。
+    pub vp_profile_limits: Vec<(u8, [f64; 3])>,
+    /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
+    pub fan_force: Vec<(usize, Option<u8>)>,
+    /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
+    pub perf_cf_targets: Vec<(usize, u32)>,
+    /// PERF_CF 策略激活位（index, true=置 0x80/false=清）。
+    pub perf_cf_policies: Vec<(usize, bool)>,
+    /// Pascal GP100 ladder 顶部抬升（MHz）——P100 专用车道。
+    pub pascal_ladder_mhz: Option<f64>,
+    /// Turing+/Ampere/Ada VP ladder 顶部抬升（MHz）——最高频阶梯条目
+    /// （两份 14 位 MHz 副本）整体抬到该值；服务器卡 P0 上限的 offset-free
+    /// 参数（T10 1590→1600）。Pascal 走 `pascal_ladder_mhz`。
+    pub vp_ladder_mhz: Option<f64>,
+    /// GPC/V/F offset 全局门（CLK_DOMAIN delta range，i16 MHz）；fragment
+    /// 车道写两个 2 字节片段（min@row+3 / max@row+5）。
+    pub vf_offset_range: Option<(i16, i16)>,
+    /// `vf_offset_range` 的 domain 索引（0=GPC）。
+    pub vf_domain: usize,
+    /// 原始片段（offset, data LE bytes）——绕过一切自动定位。
+    pub raw_patches: Vec<(u32, Vec<u8>)>,
+    /// true = --overwrite：清空既有 romOverride 链只写新片段；
+    /// false = --append（默认）：按 offset 合并，保留其它既有片段。
+    pub overwrite_chain: bool,
+}
+
+impl GpuOperation for SetVbiosDirectPatch {
+    type Output = super::result::VbiosDirectPatchApply;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::SetVbiosDirectPatch
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        #[cfg(windows)]
+        {
+            if self.power_peak_mw.is_none()
+                && self.power_minimum_mw.is_none()
+                && self.power_default_mw.is_none()
+                && self.power_policy_override.is_none()
+                && self.ocp_milliamps.is_none()
+                && self.ocp_default_milliamps.is_none()
+                && self.voltage_walls_mv.is_empty()
+                && self.thermal_temps.is_empty()
+                && self.factory_clock_khz.is_empty()
+                && self.factory_offset_khz.is_empty()
+                && self.factory_flags.is_empty()
+                && self.pascal_p0_limits.is_none()
+                && self.pascal_profile_limits.is_empty()
+                && self.vp_p0_limits.is_none()
+                && self.vp_profile_limits.is_empty()
+                && self.fan_force.is_empty()
+                && self.perf_cf_targets.is_empty()
+                && self.perf_cf_policies.is_empty()
+                && self.pascal_ladder_mhz.is_none()
+                && self.vp_ladder_mhz.is_none()
+                && self.vf_offset_range.is_none()
+                && self.raw_patches.is_empty()
+            {
+                return Err(Error::from(
+                    "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
+                ));
+            }
+            let (instance_id, description) = match_nvidia_adapter(target)?;
+            // live 镜像定位（与整镜像 patch 车道共用目标选择器=同字节）。
+            let image = target.nvapi()?.vbios_image().map_err(Error::from)?;
+            let mut new_pairs: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut patches: Vec<super::result::VbiosDirectPatchEntry> = Vec::new();
+            if let Some(peak) = self.power_peak_mw {
+                let points = crate::vbios::power_p2::locate_power_budget_cap_peak(&image)?;
+                for p in points {
+                    new_pairs.push((p.peak_offset as u32, peak.to_le_bytes().to_vec()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.peak_offset as u32,
+                        data_hex: peak
+                            .to_le_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect(),
+                        old_peak_mw: p.old_peak_mw.map(i64::from),
+                        source: "board-power-cap".to_string(),
+                    });
+                }
+            }
+            if self.power_minimum_mw.is_some() || self.power_default_mw.is_some() {
+                for p in crate::vbios::power_p2::locate_power_budget_cap_peak(&image)? {
+                    let final_minimum = self.power_minimum_mw.or(p.old_minimum_mw);
+                    let final_default = self.power_default_mw.or(p.old_default_mw);
+                    let final_peak = self.power_peak_mw.or(p.old_peak_mw);
+                    if let (Some(minimum), Some(default), Some(peak)) =
+                        (final_minimum, final_default, final_peak)
+                        && (minimum > default || default > peak)
+                    {
+                        return Err(Error::from(format!(
+                            "power cap entry {} would become min/default/max = \
+                             {minimum}/{default}/{peak} mW (driver requires min<=default<=max); \
+                             raise --power-max-w too",
+                            p.index
+                        )));
+                    }
+                    for (offset, value, old, source) in [
+                        (
+                            p.minimum_offset,
+                            self.power_minimum_mw,
+                            p.old_minimum_mw,
+                            "board-power-min",
+                        ),
+                        (
+                            p.default_offset,
+                            self.power_default_mw,
+                            p.old_default_mw,
+                            "board-power-default",
+                        ),
+                    ] {
+                        let Some(value) = value else { continue };
+                        new_pairs.push((offset as u32, value.to_le_bytes().to_vec()));
+                        patches.push(super::result::VbiosDirectPatchEntry {
+                            offset: offset as u32,
+                            data_hex: value
+                                .to_le_bytes()
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect(),
+                            old_peak_mw: old.map(i64::from),
+                            source: source.to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(over) = &self.power_policy_override {
+                for write in locate_power_policy_override_any_family(&image, over)? {
+                    new_pairs.push((write.offset as u32, write.new_raw.to_le_bytes().to_vec()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: write.offset as u32,
+                        data_hex: write
+                            .new_raw
+                            .to_le_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect(),
+                        old_peak_mw: Some(i64::from(write.old_raw)),
+                        source: format!("power-policy-{}", write.field),
+                    });
+                }
+            }
+            if self.ocp_milliamps.is_some() || self.ocp_default_milliamps.is_some() {
+                let points = crate::vbios::power_p2::locate_ocp_policy_peaks(&image)?;
+                for p in points {
+                    if let Some(ocp) = self.ocp_milliamps {
+                        new_pairs.push((p.maximum_offset as u32, ocp.to_le_bytes().to_vec()));
+                        patches.push(super::result::VbiosDirectPatchEntry {
+                            offset: p.maximum_offset as u32,
+                            data_hex: ocp
+                                .to_le_bytes()
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect(),
+                            old_peak_mw: Some(i64::from(p.old_maximum_raw)),
+                            source: "nvvdd-ocp".to_string(),
+                        });
+                    }
+                    if let Some(def) = self.ocp_default_milliamps {
+                        new_pairs.push((p.default_offset as u32, def.to_le_bytes().to_vec()));
+                        patches.push(super::result::VbiosDirectPatchEntry {
+                            offset: p.default_offset as u32,
+                            data_hex: def
+                                .to_le_bytes()
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect(),
+                            old_peak_mw: Some(i64::from(p.old_default_raw)),
+                            source: "nvvdd-ocp-default".to_string(),
+                        });
+                    }
+                }
+            }
+            for (role, mv) in &self.voltage_walls_mv {
+                for (off, uv) in locate_wall_writes_any_family(&image, *role, *mv)? {
+                    let bytes = uv.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: None,
+                        source: format!("volt-wall-{}", mv),
+                    });
+                }
+            }
+            for (entry_index, temps) in &self.thermal_temps {
+                for (i, (off, current)) in locate_thermal_temps_any_family(&image, *entry_index)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let raw = temps[i];
+                    let bytes = raw.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(current)),
+                        source: "thermal-wall".to_string(),
+                    });
+                }
+            }
+            for (is_clock, targets, source) in [
+                (true, &self.factory_clock_khz, "factory-clock"),
+                (false, &self.factory_offset_khz, "factory-offset"),
+            ] {
+                for (entry_index, khz) in targets {
+                    let (off, current) =
+                        locate_factory_clock_any_family(&image, is_clock, *entry_index)?;
+                    let bytes = (*khz as u32).to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(current),
+                        source: source.to_string(),
+                    });
+                }
+            }
+            for (is_clock, entry_index, flag) in &self.factory_flags {
+                let (off, current) =
+                    locate_factory_clock_flag_any_family(&image, *is_clock, *entry_index)?;
+                new_pairs.push((off as u32, vec![*flag]));
+                patches.push(super::result::VbiosDirectPatchEntry {
+                    offset: off as u32,
+                    data_hex: format!("{flag:02x}"),
+                    old_peak_mw: Some(i64::from(current)),
+                    source: if *is_clock {
+                        "factory-clock-flag"
+                    } else {
+                        "factory-offset-flag"
+                    }
+                    .to_string(),
+                });
+            }
+            if let Some(limits) = &self.pascal_p0_limits {
+                for (i, (off, current)) in
+                    locate_pascal_p0_any_family(&image)?.into_iter().enumerate()
+                {
+                    let raw = (limits[i] * 2.0).round() as u16;
+                    let bytes = raw.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(current)),
+                        source: "pascal-p0".to_string(),
+                    });
+                }
+            }
+            for (profile_id, limits) in &self.pascal_profile_limits {
+                for (i, (off, current)) in locate_pascal_profile_any_family(&image, *profile_id)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let raw = (limits[i] * 2.0).round() as u16;
+                    let bytes = raw.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(current)),
+                        source: format!("pascal-profile-{profile_id:02x}"),
+                    });
+                }
+            }
+            if let Some(limits) = &self.vp_p0_limits {
+                for p in crate::vbios::legacy::plan_vp_p0_limits(&image, *limits)? {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.field_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.field_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: "vp-p0".to_string(),
+                    });
+                }
+            }
+            for (profile_id, limits) in &self.vp_profile_limits {
+                for p in crate::vbios::legacy::plan_vp_profile_limits(&image, *profile_id, *limits)?
+                {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.field_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.field_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: format!("vp-profile-{profile_id:02x}"),
+                    });
+                }
+            }
+            if let Some(mhz) = &self.pascal_ladder_mhz {
+                let tables = crate::vbios::legacy::find_vp_tables(&image);
+                let table = tables
+                    .iter()
+                    .find(|t| !t.entries.is_empty())
+                    .ok_or_else(|| Error::from("vbios: no VP ladder table in any image"))?;
+                let max_mhz = table
+                    .entries
+                    .iter()
+                    .map(|e| e.freq_mhz())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                for e in &table.entries {
+                    if (e.freq_mhz() - max_mhz).abs() < 0.01 {
+                        let new_raw = (mhz * 32768.0).round() as u32;
+                        let bytes = new_raw.to_le_bytes().to_vec();
+                        new_pairs.push((e.offset as u32, bytes.clone()));
+                        patches.push(super::result::VbiosDirectPatchEntry {
+                            offset: e.offset as u32,
+                            data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                            old_peak_mw: Some(i64::from(e.raw)),
+                            source: "pascal-ladder".to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(mhz) = &self.vp_ladder_mhz {
+                for p in crate::vbios::legacy::plan_vp_ladder_max(&image, *mhz)? {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.entry_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.entry_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: "vp-ladder".to_string(),
+                    });
+                }
+            }
+            if let Some((min_mhz, max_mhz)) = self.vf_offset_range {
+                let p = locate_vf_offset_range_any_family(&image, self.vf_domain)?;
+                for (off, value, old, source) in [
+                    (p.minimum_offset, min_mhz, p.old_min_mhz, "vf-offset-min"),
+                    (p.maximum_offset, max_mhz, p.old_max_mhz, "vf-offset-max"),
+                ] {
+                    let bytes = value.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(old)),
+                        source: source.to_string(),
+                    });
+                }
+            }
+            for (channel, level) in &self.fan_force {
+                for (off, current, new) in locate_fan_force_any_family(&image, *channel, *level)? {
+                    let bytes = if new > 0xFF {
+                        (new as u16).to_le_bytes().to_vec()
+                    } else {
+                        vec![new as u8]
+                    };
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(current)),
+                        source: "fan-force".to_string(),
+                    });
+                }
+            }
+            for (off, bytes) in &self.raw_patches {
+                let old = (*off as usize)
+                    .checked_add(4)
+                    .filter(|&end| end <= image.len())
+                    .map(|end| u32::from_le_bytes(image[*off as usize..end].try_into().unwrap()));
+                patches.push(super::result::VbiosDirectPatchEntry {
+                    offset: *off,
+                    data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                    old_peak_mw: old.map(i64::from),
+                    source: if old.is_some() {
+                        "raw".to_string()
+                    } else {
+                        "raw(offset beyond live image)".to_string()
+                    },
+                });
+                new_pairs.push((*off, bytes.clone()));
+            }
+            // 同一 offset 可能被 shortcut（--power-max-w/--power-default）与
+            // --power-policy 同时点名：后写者胜，避免重复片段。
+            let mut deduped: Vec<(u32, Vec<u8>)> = Vec::new();
+            for (offset, data) in new_pairs {
+                if let Some(existing) = deduped.iter_mut().find(|(off, _)| *off == offset) {
+                    existing.1 = data;
+                } else {
+                    deduped.push((offset, data));
+                }
+            }
+            let new_pairs = deduped;
+            let (chain, kept_existing, replaced_existing) = if self.overwrite_chain {
+                let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)
+                    .unwrap_or_default();
+                // --overwrite：抹掉既有链（write 函数自身先清再写），只写新片段。
+                let _ = existing.len();
+                (
+                    new_pairs
+                        .iter()
+                        .map(|(off, data)| {
+                            crate::vbios_override::build_romoverride_fragment(
+                                [0, 0, 0, 0],
+                                0,
+                                *off,
+                                data,
+                            )
+                        })
+                        .collect(),
+                    0usize,
+                    0usize,
+                )
+            } else {
+                let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)
+                    .unwrap_or_default();
+                let r = crate::vbios_override::merge_romoverride_chain(&existing, &new_pairs);
+                (r.chain, r.kept, r.replaced)
+            };
+            let fragments_written =
+                crate::vbios_override::write_romoverride_fragments(&instance_id, &chain)?;
+            Ok(super::result::VbiosDirectPatchApply {
+                instance_id: instance_id.clone(),
+                description,
+                fragments_written,
+                kept_existing,
+                replaced_existing,
+                patches,
+                restart_hint: "disable/enable the GPU (or restart Windows) to apply; rollback = reset-vbios-override (clears the romOverride chain too)".to_string(),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                target,
+                &self.power_peak_mw,
+                &self.ocp_milliamps,
+                &self.ocp_default_milliamps,
+                &self.raw_patches,
+            );
+            Err(Error::from(
+                "vbios direct patch is Windows-only (romOverride registry lane)",
+            ))
+        }
+    }
+}
+
+/// 删除 `vbios` override 值（回退到板载 VBIOS）。幂等；需要管理员。
+#[derive(Clone, Copy, Debug)]
+pub struct ClearVbiosOverride;
+
+impl GpuOperation for ClearVbiosOverride {
+    type Output = super::result::VbiosOverrideClear;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::ClearVbiosOverride
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        #[cfg(windows)]
+        {
+            let (instance_id, description) = match_nvidia_adapter(target)?;
+            let _rom = crate::vbios_override::clear_romoverride_all(&instance_id);
+            let cleared = crate::vbios_override::clear_override(&instance_id)?;
+            Ok(super::result::VbiosOverrideClear {
+                instance_id: instance_id.clone(),
+                description,
+                cleared,
+                restart_hint: "the removed override keeps running until the next driver init — restart Windows (default mode) or disable/enable the GPU (GSP mode) to fall back to the on-flash VBIOS".to_string(),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            Err(Error::from(
+                "vbios override is Windows-only (vix loader registry lane)",
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod pair_plan_tests {
     use super::PrivateVfPairPlane::{Oc, PreOc};
@@ -5801,6 +7962,55 @@ mod pair_plan_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pascal GP100/P100：`--vf-offset-range` 走 legacy 的 v0x10 门，
+    /// 不要求 `tables_v3` 的 3x family。
+    #[cfg(windows)]
+    #[test]
+    fn pascal_vf_offset_range_dispatch_when_present() {
+        const P100: &str = "../../nvoc/reverse/VBIOS/P100_GP100_86.00.3b.00.05_10DE_15FA.rom";
+        let Ok(d) = std::fs::read(P100) else {
+            eprintln!("skip: {P100} not present");
+            return;
+        };
+        let mut img = d.clone();
+        let p = patch_vf_offset_range_any_family(&mut img, 0, -300, 300)
+            .expect("P100 vf-offset-range dispatch");
+        assert_eq!(p.domain, "GPC");
+        assert_eq!((p.old_min_mhz, p.old_max_mhz), (0, 0));
+        assert_eq!((p.new_min_mhz, p.new_max_mhz), (-300, 300));
+        assert_eq!(p.minimum_offset, 0x80C9);
+        assert_eq!(p.maximum_offset, 0x80CB);
+        // domain != 0 在 Pascal 上 fail closed。
+        assert!(patch_vf_offset_range_any_family(&mut img, 1, 0, 100).is_err());
+    }
+
+    /// 出厂时钟旗标写面：TU106 的 clocks[1]/offsets[0] 原值 1；改 0 只动
+    /// 旗标字节（值域 4B 不动），改回 1 后整镜像与 stock 一致（校验可逆）。
+    #[test]
+    fn factory_flag_patch_roundtrip_when_present() {
+        let Ok(d0) = std::fs::read("../1.rom") else {
+            eprintln!("skip: 1.rom not present");
+            return;
+        };
+        let mut img = d0.clone();
+        for (is_clock, index) in [(true, 1usize), (false, 0usize)] {
+            let p = patch_factory_clock_flag_any_family(&mut img, is_clock, index, 0)
+                .expect("factory flag write");
+            assert_eq!(p.old_raw, 1);
+            assert_eq!(p.new_raw, 0);
+            assert_eq!(img[p.offset], 0);
+            assert_eq!(
+                &img[p.offset + 1..p.offset + 5],
+                &d0[p.offset + 1..p.offset + 5]
+            );
+            let restored = patch_factory_clock_flag_any_family(&mut img, is_clock, index, 1)
+                .expect("factory flag restore");
+            assert_eq!(restored.old_raw, 0);
+            assert_eq!(restored.new_raw, 1);
+        }
+        assert_eq!(img, d0, "flag roundtrip must restore the stock image");
+    }
 
     #[test]
     fn violation_report_uses_first_nonzero_reference_time() {

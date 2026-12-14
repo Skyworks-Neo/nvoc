@@ -101,6 +101,168 @@ pub(super) fn render_command_output(command: Command, output: &Value) -> Vec<Str
     }
 }
 
+/// Human output for `diff-vbios`: side-by-side header (size/SHA256/prefix/
+/// suffix), each side's PCIR/NPDS image chain with checksum verdict, then
+/// every byte-diff run (`-`/`+` hex, image index, CHECKSUM-BYTE marker).
+/// The debug view for the whole-image `vbios` lane: a run that lands on a
+/// checksum byte or leaves an image BAD is immediately visible.
+pub(super) fn format_vbios_diff(output: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let text = |key: &str| output.get(key).and_then(Value::as_str).unwrap_or("-");
+    let num = |key: &str| output.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let left_path = text("left_path");
+    let right_path = text("right_path");
+    let left_len = num("left_len");
+    let right_len = num("right_len");
+    lines.push(format!(
+        "Left : {left_path} ({left_len} bytes, sha256 {})",
+        text("left_sha256")
+    ));
+    lines.push(format!(
+        "Right: {right_path} ({right_len} bytes, sha256 {})",
+        text("right_sha256")
+    ));
+    if left_len != right_len {
+        lines.push(format!(
+            "Size delta: {:+} bytes (left {} / right {})",
+            right_len as i64 - left_len as i64,
+            left_len,
+            right_len
+        ));
+    }
+    lines.push(format!(
+        "Common prefix: {} bytes; common suffix: {} bytes",
+        num("common_prefix_len"),
+        num("common_suffix_len")
+    ));
+
+    for (label, key) in [("Left", "left_images"), ("Right", "right_images")] {
+        let Some(images) = output.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if images.is_empty() {
+            continue;
+        }
+        lines.push(format!("{label} image chain:"));
+        for im in images {
+            let index = im.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let kind = im.get("kind").and_then(Value::as_str).unwrap_or("?");
+            let image_type = im.get("image_type").and_then(Value::as_u64).unwrap_or(0);
+            let start = im.get("start").and_then(Value::as_u64).unwrap_or(0);
+            let end = im.get("end").and_then(Value::as_u64).unwrap_or(0);
+            let ok = im
+                .get("checksum_ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            lines.push(format!(
+                "  #{index} {kind} type {image_type:#04x} {start:#x}..{end:#x}  checksum {}",
+                if ok { "ok" } else { "BAD" }
+            ));
+        }
+    }
+
+    let runs = output
+        .get("runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let runs_total = num("runs_total") as usize;
+    if runs.is_empty() {
+        lines.push("Result: IDENTICAL".to_string());
+        return lines;
+    }
+    let truncated = runs_total > runs.len();
+    lines.push(format!(
+        "Differences: {runs_total} run(s){}",
+        if truncated {
+            format!(" (showing first {})", runs.len())
+        } else {
+            String::new()
+        }
+    ));
+    for run in &runs {
+        let offset = run.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let len = run.get("len").and_then(Value::as_u64).unwrap_or(0);
+        let mut notes = Vec::new();
+        match (
+            run.get("left_image").and_then(Value::as_u64),
+            run.get("right_image").and_then(Value::as_u64),
+        ) {
+            (Some(l), Some(r)) if l == r => notes.push(format!("image #{l}")),
+            (Some(l), Some(r)) => notes.push(format!("left image #{l} / right image #{r}")),
+            (Some(l), None) => notes.push(format!("left image #{l} only")),
+            (None, Some(r)) => notes.push(format!("right image #{r} only")),
+            (None, None) => {}
+        }
+        if run
+            .get("left_checksum_byte")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || run
+                .get("right_checksum_byte")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            notes.push("CHECKSUM-BYTE".to_string());
+        }
+        lines.push(format!(
+            "  {offset:#x}..{:#x} ({len} B){}",
+            offset + len,
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", notes.join(", "))
+            }
+        ));
+        let left_hex = run.get("left_hex").and_then(Value::as_str).unwrap_or("");
+        let right_hex = run.get("right_hex").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!(
+            "    - {}",
+            if left_hex.is_empty() {
+                "(absent)"
+            } else {
+                left_hex
+            }
+        ));
+        lines.push(format!(
+            "    + {}",
+            if right_hex.is_empty() {
+                "(absent)"
+            } else {
+                right_hex
+            }
+        ));
+        if len == 4 && left_hex.len() == 8 && right_hex.len() == 8 {
+            let le = |hex: &str| {
+                let byte = |i: usize| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+                u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)])
+            };
+            lines.push(format!(
+                "    u32 LE: {:#010x} -> {:#010x}",
+                le(left_hex),
+                le(right_hex)
+            ));
+        }
+        if run
+            .get("hex_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            lines.push(
+                "    (hex truncated; use --json for offsets and re-diff a narrowed range)"
+                    .to_string(),
+            );
+        }
+    }
+    if truncated {
+        lines.push(format!(
+            "  ... {} more run(s); raise --max-runs or use --json",
+            runs_total - runs.len()
+        ));
+    }
+    lines
+}
+
 /// Human output for `get-info`: promotes the NVAPI interface version
 /// (`NvAPI_GetInterfaceVersionString`, e.g. "R580") to a banner directly
 /// under the per-GPU "ok" marker — it marks which API generation the
@@ -842,16 +1004,20 @@ fn format_vp_ladder_table(output: &Value) -> Vec<String> {
             .map(|p| {
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("?");
                 let l1 = p.get("limit1_mhz").and_then(Value::as_f64).unwrap_or(0.0);
+                let l2 = p.get("limit2_mhz").and_then(Value::as_f64).unwrap_or(0.0);
                 let l3 = p.get("limit3_mhz").and_then(Value::as_f64).unwrap_or(0.0);
                 match p.get("pstate").and_then(Value::as_str) {
-                    Some(ps) => format!("{id}({ps}) {l1:.0}/{l3:.0}"),
-                    None => format!("{id} {l1:.0}/{l3:.0}"),
+                    Some(ps) => format!("{id}({ps}) {l1:.0}/{l2:.0}/{l3:.0}"),
+                    None => format!("{id} {l1:.0}/{l2:.0}/{l3:.0}"),
                 }
             })
             .collect();
         if !items.is_empty() {
             lines.push(nvoc_cli_common::color::stylize(
-                &format!("    profiles (limit1/limit3 MHz): {}", items.join(", ")),
+                &format!(
+                    "    profiles (limit1/limit2/limit3 MHz): {}",
+                    items.join(", ")
+                ),
                 false,
             ));
         }
@@ -1010,6 +1176,42 @@ fn push_structural_sections(output: &Value, lines: &mut Vec<String>) {
             false,
         ));
     }
+    // BIT_C[2] CLK_DOMAIN 全局 V/F offset 范围门。
+    if let Some(g) = st.get("clock_domain_gate") {
+        let ver = g.get("version").and_then(Value::as_str).unwrap_or("?");
+        let hdr = g.get("header_size").and_then(Value::as_u64).unwrap_or(0);
+        let esz = g.get("entry_size").and_then(Value::as_u64).unwrap_or(0);
+        let cnt = g.get("entry_count").and_then(Value::as_u64).unwrap_or(0);
+        let min = g.get("minimum_mhz").and_then(Value::as_i64).unwrap_or(0);
+        let max = g.get("maximum_mhz").and_then(Value::as_i64).unwrap_or(0);
+        let min_off = g.get("minimum_offset").and_then(Value::as_u64).unwrap_or(0);
+        let closed = if min == 0 && max == 0 {
+            " — range closed (runtime offsets disabled)"
+        } else {
+            ""
+        };
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!(
+                "    clock-domain gate: BIT_C[2] {ver} hdr={hdr} row={esz}B n={cnt} | GPCCLK[0] deltaMin/Max = {min}/{max} MHz @ 0x{min_off:X}{closed}"
+            ),
+            false,
+        ));
+        if let Some(rows) = g.get("rows").and_then(Value::as_array) {
+            for row in rows {
+                if row.get("master").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let index = row.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let entry = row.get("entry_offset").and_then(Value::as_u64).unwrap_or(0);
+                let rmin = row.get("minimum_mhz").and_then(Value::as_i64).unwrap_or(0);
+                let rmax = row.get("maximum_mhz").and_then(Value::as_i64).unwrap_or(0);
+                lines.push(nvoc_cli_common::color::stylize(
+                    &format!("      row {index} master [{rmin},{rmax}] MHz @ 0x{entry:X}"),
+                    false,
+                ));
+            }
+        }
+    }
     // 3x 世代表（Turing/Ampere/Ada）。
     if let Some(t) = st.get("tables_v3") {
         if let Some(reason) = t.get("reason").and_then(Value::as_str) {
@@ -1127,8 +1329,10 @@ fn push_structural_sections(output: &Value, lines: &mut Vec<String>) {
                 }
             }
             render_rails(t, lines);
-            render_rel_limits(t.get("rel_limits"), lines);
+            render_voltage_walls(t.get("voltage_walls"), lines);
             render_vmin(t.get("vmin"), lines);
+            render_thermal_factory_perf(t, lines);
+            render_gb20x_clock_extras(t, lines);
             render_clocks(t.get("clocks"), true, lines);
             render_memory_nvml_scale(t.get("clocks"), lines);
             render_fans_v3(t, lines);
@@ -1165,29 +1369,13 @@ fn push_structural_sections(output: &Value, lines: &mut Vec<String>) {
                 lines.push(nvoc_cli_common::color::stylize_warning(&text));
             }
         }
-        if let Some(p) = g.get("power_policy").and_then(Value::as_object)
-            && let Some(rows) = p.get("rows").and_then(Value::as_array)
-        {
-            let notebook = p.get("notebook").and_then(Value::as_bool) == Some(true);
-            let tgp_row_idx = if notebook { 2 } else { 8 };
-            if let Some(r) = rows.get(tgp_row_idx) {
-                let ver = p.get("version").and_then(Value::as_str).unwrap_or("?");
-                let nb = if notebook { " notebook" } else { "" };
-                let fmt = |v: u64| format!("{:.0} W", v as f64 / 1000.0);
-                lines.push(nvoc_cli_common::color::stylize(
-                    &format!(
-                        "    power policy (gb20x {ver}{nb}): TGP row{tgp_row_idx} {}/{}/{}, {} rows",
-                        fmt(r.get("minimum_raw").and_then(Value::as_u64).unwrap_or(0)),
-                        fmt(r.get("default_raw").and_then(Value::as_u64).unwrap_or(0)),
-                        fmt(r.get("maximum_raw").and_then(Value::as_u64).unwrap_or(0)),
-                        rows.len()
-                    ),
-                    false,
-                ));
-            }
-        }
-        render_rel_limits(g.get("rel_limits"), lines);
+        render_voltage_walls(g.get("voltage_walls"), lines);
         render_vmin(g.get("vmin"), lines);
+        render_power_rows_gb20x(g.get("power_rows"), lines);
+        render_thermal_factory_perf(g, lines);
+        render_gb20x_clock_extras(g, lines);
+        render_fan_channels(g.get("fan_channels"), lines);
+        render_runtime_hooks(g.get("runtime_hooks"), lines);
         render_clocks(g.get("clocks"), false, lines);
         render_memory_nvml_scale(g.get("clocks"), lines);
         if let Some(profiles) = g.get("profiles").and_then(Value::as_array)
@@ -1333,24 +1521,36 @@ fn render_rails(t: &Value, lines: &mut Vec<String>) {
     }
 }
 
-fn render_rel_limits(limits: Option<&Value>, lines: &mut Vec<String>) {
-    let Some(limits) = limits.and_then(Value::as_array) else {
+/// GB20x 功率策略 20 行逐行渲染（用户裁定与 3x power rows 同格式：
+/// `#N role/kind min..def..max unit`；TGP 行加 `*`）。
+fn render_power_rows_gb20x(rows: Option<&Value>, lines: &mut Vec<String>) {
+    let Some(rows) = rows.and_then(Value::as_array) else {
         return;
     };
-    let items: Vec<String> = limits
+    let items: Vec<String> = rows
         .iter()
-        .map(|l| {
-            let rail = l.get("rail").and_then(Value::as_str).unwrap_or("?");
-            let mv = l.get("max_mv").and_then(Value::as_f64).unwrap_or(0.0);
-            match l.get("kind").and_then(Value::as_str) {
-                Some(kind) => format!("{rail} REL max {mv:.1} mV ({kind})"),
-                None => format!("{rail} REL max {mv:.1} mV"),
-            }
+        .map(|r| {
+            let row = r.get("row").and_then(Value::as_u64).unwrap_or(0);
+            let kind_name = r.get("kind_name").and_then(Value::as_str).unwrap_or("?");
+            let role = r.get("role").and_then(Value::as_str);
+            let label = role.unwrap_or(kind_name);
+            let unit = r.get("unit").and_then(Value::as_str).unwrap_or("mW");
+            let tgp = kind_name == "board-power" && (row == 2 || row == 8);
+            format!(
+                "#{}{} {} {}..{}..{} {}",
+                row,
+                if tgp { "*" } else { "" },
+                label,
+                r.get("min_raw").and_then(Value::as_u64).unwrap_or(0),
+                r.get("default_raw").and_then(Value::as_u64).unwrap_or(0),
+                r.get("max_raw").and_then(Value::as_u64).unwrap_or(0),
+                unit
+            )
         })
         .collect();
     if !items.is_empty() {
         lines.push(nvoc_cli_common::color::stylize(
-            &format!("    rel limits: {}", items.join(" | ")),
+            &format!("    power rows (* = TGP): {}", items.join(" | ")),
             false,
         ));
     }
@@ -1380,6 +1580,288 @@ fn render_vmin(vmins: Option<&Value>, lines: &mut Vec<String>) {
             false,
         ));
     }
+}
+
+/// 电压墙（全 role；REL/ALT/OV/VMIN——vix Voltage 面板同源）。
+fn render_voltage_walls(walls: Option<&Value>, lines: &mut Vec<String>) {
+    let Some(walls) = walls.and_then(Value::as_array) else {
+        return;
+    };
+    let items: Vec<String> = walls
+        .iter()
+        .filter(|w| w.get("absent").and_then(Value::as_bool) != Some(true))
+        .map(|w| {
+            let rail = w.get("rail").and_then(Value::as_str).unwrap_or("?");
+            let role = w
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_uppercase();
+            let clamp = w.get("clamp_mv").and_then(Value::as_array);
+            let (lo, hi) = match clamp {
+                Some(a) if a.len() == 2 => {
+                    (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))
+                }
+                _ => (0.0, 0.0),
+            };
+            let constant = w.get("constant_mv").and_then(Value::as_f64);
+            let tree = w.get("tree_state").and_then(Value::as_str);
+            let pinned = w.get("pinned_mv").and_then(Value::as_f64);
+            let value = if let Some(v) = constant {
+                format!("const {v} mV")
+            } else if let (Some("pinned"), Some(v)) = (tree, pinned) {
+                format!("pinned {v} mV")
+            } else if tree == Some("stock") {
+                "tree (stock, computed)".to_string()
+            } else if (lo, hi) == (0.0, 0.0) {
+                "non-voltage".to_string()
+            } else {
+                format!("curve {lo}..{hi} mV")
+            };
+            format!("{rail} {role}: {value}")
+        })
+        .collect();
+    if !items.is_empty() {
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!("    voltage walls: {}", items.join(" | ")),
+            false,
+        ));
+    }
+}
+
+/// 热策略 / 出厂时钟 / PERF_CF（GB20x）。
+fn render_thermal_factory_perf(g: &Value, lines: &mut Vec<String>) {
+    if let Some(entries) = g.get("thermal_policies").and_then(Value::as_array)
+        && !entries.is_empty()
+    {
+        let items: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                let temps = e
+                    .get("temperatures_raw_1_32c")
+                    .and_then(Value::as_array)
+                    .map(|t| {
+                        t.iter()
+                            .map(|x| format!("{:.1}C", x.as_i64().unwrap_or(0) as f64 / 32.0))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "#{} class{} [{}]",
+                    e.get("index").and_then(Value::as_u64).unwrap_or(0),
+                    e.get("policy_class").and_then(Value::as_u64).unwrap_or(0),
+                    temps.join("/")
+                )
+            })
+            .collect();
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!(
+                "    thermal policies ({}): {}",
+                entries.len(),
+                items.join(" ")
+            ),
+            false,
+        ));
+    }
+    if let Some(fc) = g.get("factory_clocks")
+        && !fc.is_null()
+    {
+        let entries = |key: &str| -> Vec<String> {
+            fc.get(key)
+                .and_then(Value::as_array)
+                .map(|e| {
+                    e.iter()
+                        .map(|x| {
+                            format!(
+                                "{}:{}kHz",
+                                x.get("flag").and_then(Value::as_u64).unwrap_or(0),
+                                x.get("khz").and_then(Value::as_i64).unwrap_or(0)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!(
+                "    factory clocks: offsets[{}] clocks[{}]",
+                entries("offsets").join(","),
+                entries("clocks").join(",")
+            ),
+            false,
+        ));
+    }
+    if let Some(pc) = g.get("perf_cf")
+        && !pc.is_null()
+    {
+        let n_c = pc
+            .get("controllers")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let n_p = pc
+            .get("policies")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|p| p.get("active").and_then(Value::as_bool) == Some(true))
+                    .count()
+            })
+            .unwrap_or(0);
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!("    perf_cf: {n_c} controllers, {n_p} active policies"),
+            false,
+        ));
+    }
+}
+
+/// GPC 曲线偏移槽 / DRAM 点 / LPWR（GB20x）。
+fn render_gb20x_clock_extras(g: &Value, lines: &mut Vec<String>) {
+    if let Some(gc) = g.get("gpc_curve")
+        && !gc.is_null()
+    {
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!(
+                "    gpc curve offset: root {} (var {}), slot {:?} @{:?}, current {} MHz",
+                gc.get("root").and_then(Value::as_u64).unwrap_or(0),
+                gc.get("variable").and_then(Value::as_u64).unwrap_or(0),
+                gc.get("slot").and_then(Value::as_u64),
+                gc.get("slot_offset").and_then(Value::as_u64),
+                gc.get("current_offset_mhz")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            ),
+            false,
+        ));
+    }
+    if let Some(dp) = g.get("dram_points").and_then(Value::as_array)
+        && !dp.is_empty()
+    {
+        let items: Vec<String> = dp
+            .iter()
+            .map(|x| {
+                format!(
+                    "{}{} {}",
+                    x.get("index").and_then(Value::as_u64).unwrap_or(0),
+                    if x.get("flags").and_then(Value::as_str) == Some("0x13") {
+                        "*"
+                    } else {
+                        ""
+                    },
+                    x.get("mhz").and_then(Value::as_u64).unwrap_or(0),
+                )
+            })
+            .collect();
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!("    dram points: {}", items.join(" ")),
+            false,
+        ));
+    }
+    if let Some(t) = g.get("lpwr").and_then(Value::as_array)
+        && !t.is_empty()
+    {
+        let items: Vec<String> = t
+            .iter()
+            .map(|x| {
+                format!(
+                    "{} {} entries",
+                    x.get("name").and_then(Value::as_str).unwrap_or("?"),
+                    x.get("entries")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                )
+            })
+            .collect();
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!("    lpwr: {}", items.join(", ")),
+            false,
+        ));
+    }
+}
+
+/// 风扇五表通道（GB20x）。
+fn render_fan_channels(channels: Option<&Value>, lines: &mut Vec<String>) {
+    let Some(channels) = channels.and_then(Value::as_array) else {
+        return;
+    };
+    let items: Vec<String> = channels
+        .iter()
+        .filter(|c| c.get("active").and_then(Value::as_bool) == Some(true))
+        .map(|c| {
+            let points = c
+                .get("curve_points_temp_rpm")
+                .and_then(Value::as_array)
+                .map(|pts| {
+                    pts.iter()
+                        .map(|p| {
+                            let pair = p.as_array().cloned().unwrap_or_default();
+                            format!(
+                                "{:.0}C/{}RPM",
+                                pair.first().and_then(Value::as_u64).unwrap_or(0) as f64 / 32.0,
+                                pair.get(1).and_then(Value::as_u64).unwrap_or(0)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            format!(
+                "#{} {}Hz {}..{}% {}..{}RPM [{}]",
+                c.get("index").and_then(Value::as_u64).unwrap_or(0),
+                c.get("pwm_frequency_hz")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                c.get("level_min").and_then(Value::as_u64).unwrap_or(0),
+                c.get("level_max").and_then(Value::as_u64).unwrap_or(0),
+                c.get("rpm_min").and_then(Value::as_u64).unwrap_or(0),
+                c.get("rpm_max").and_then(Value::as_u64).unwrap_or(0),
+                points.join(" ")
+            )
+        })
+        .collect();
+    if !items.is_empty() {
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!("    fans: {}", items.join(" | ")),
+            false,
+        ));
+    }
+}
+
+/// 运行时电压 offset 钩子状态（GB20x；mVolt+ 安装形态）。
+fn render_runtime_hooks(hooks: Option<&Value>, lines: &mut Vec<String>) {
+    let Some(h) = hooks else {
+        return;
+    };
+    let state = h.get("state").and_then(Value::as_str).unwrap_or("?");
+    let slots: Vec<String> = h
+        .get("slots")
+        .and_then(Value::as_array)
+        .map(|ss| {
+            ss.iter()
+                .map(|s| {
+                    format!(
+                        "{} {} -> eq {}{}",
+                        s.get("rail").and_then(Value::as_str).unwrap_or("?"),
+                        s.get("role").and_then(Value::as_str).unwrap_or("?"),
+                        s.get("word").and_then(Value::as_u64).unwrap_or(0),
+                        if s.get("hooked").and_then(Value::as_bool) == Some(true) {
+                            " (hooked)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut line = format!("    runtime hooks: {state}");
+    if !slots.is_empty() {
+        line.push_str(&format!(" [{}]", slots.join(", ")));
+    }
+    if let Some(blocked) = h.get("blocked").and_then(Value::as_str) {
+        line.push_str(&format!("; blocked: {blocked}"));
+    }
+    lines.push(nvoc_cli_common::color::stylize(&line, false));
 }
 
 fn render_clocks(clocks: Option<&Value>, filter_stored: bool, lines: &mut Vec<String>) {
@@ -3126,6 +3608,13 @@ fn format_object_array(output: &Value, fields: &[(&str, &str)]) -> Vec<String> {
 ///   min/max range is appended when GetInfo exposed it. An entry is treated as
 ///   NVAPI when it carries a `policy_index` field.
 pub(super) fn format_temperature_thresholds_output(output: &Value) -> Vec<String> {
+    // Combined (auto) shape: {"nvml": ..., "nvapi": {target_temp_policies,
+    // thermal_policies_status}} — one section per view.
+    if let Some(obj) = output.as_object()
+        && (obj.contains_key("nvml") || obj.contains_key("nvapi"))
+    {
+        return format_combined_thresholds(obj);
+    }
     let Some(items) = output.as_array() else {
         return format_value_block(output, 1);
     };
@@ -3135,57 +3624,318 @@ pub(super) fn format_temperature_thresholds_output(output: &Value) -> Vec<String
             nvoc_cli_common::color::stylize("No entries", false)
         )];
     }
-    items
-        .iter()
-        .map(|item| {
-            let obj = item.as_object();
-            let name = obj
-                .and_then(|o| o.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let render_temp = |key: &str| -> String {
-                obj.and_then(|o| o.get(key))
-                    .map(|v| format_scalar(key, v))
-                    .unwrap_or_else(|| "---".into())
-            };
-            let label = nvoc_cli_common::color::stylize_title("Threshold");
-            let row = if obj.is_some_and(|o| o.contains_key("policy_index")) {
-                // NVAPI row: Current + Min/Max range. format_scalar already
-                // appends the ` C` unit (key ends in _celsius/_c), so don't
-                // add it again here.
-                let cur = nvoc_cli_common::color::stylize(
-                    &format!("Current {}", render_temp("celsius")),
-                    false,
-                );
-                let min = obj
-                    .and_then(|o| o.get("min_c"))
-                    .map(|v| format_scalar("min_c", v));
-                let max = obj
-                    .and_then(|o| o.get("max_c"))
-                    .map(|v| format_scalar("max_c", v));
-                match (min, max) {
-                    (Some(mn), Some(mx)) => {
-                        let range = nvoc_cli_common::color::stylize(
-                            &format!("Min {} / Max {}", mn, mx),
-                            false,
-                        );
-                        format!("{} {} | {} | {}", label, name, cur, range)
-                    }
-                    _ => format!("{} {} | {}", label, name, cur),
-                }
-            } else {
-                // NVML row: single Limit value. celsius is a u32 (no _c key),
-                // so render it bare and add the unit once.
-                let raw = obj
-                    .and_then(|o| o.get("celsius"))
-                    .map(|v| format_scalar("celsius", v))
-                    .unwrap_or_else(|| "N/A".into());
-                let limit = nvoc_cli_common::color::stylize(&format!("Limit {}", raw), false);
-                format!("{} {} | {}", label, name, limit)
-            };
-            format!("  {}", row)
-        })
+    threshold_entry_lines(items)
+        .into_iter()
+        .map(|row| format!("  {row}"))
         .collect()
+}
+
+/// Sectioned render of the combined (auto) readout: NVML classic table +
+/// both NVAPI views.
+fn format_combined_thresholds(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(nvoc_cli_common::color::stylize_title(
+        "NVML thresholds (Shutdown/Slowdown/...)",
+    ));
+    lines.extend(threshold_view_lines(obj.get("nvml"), threshold_entry_row));
+    if let Some(nvapi) = obj.get("nvapi").and_then(Value::as_object) {
+        lines.push(nvoc_cli_common::color::stylize_title(
+            "NVAPI target-temp policies (read-back of set-temp-limit --nvapi --slot)",
+        ));
+        lines.extend(threshold_view_lines(
+            nvapi.get("target_temp_policies"),
+            threshold_entry_row,
+        ));
+        lines.push(nvoc_cli_common::color::stylize_title(
+            "NVAPI thermal policies (bRemoveTdpLimit + PFF curve; read-back of set-temp-limit --nvapi)",
+        ));
+        lines.extend(threshold_view_lines(
+            nvapi.get("thermal_policies_status"),
+            policy_status_row,
+        ));
+        lines.push(nvoc_cli_common::color::stylize_title(
+            "NVAPI RM-lane policies (mVolt thermal-limits readout; alive on RTX 50)",
+        ));
+        lines.extend(threshold_view_lines(
+            nvapi.get("rm_lane_policies"),
+            compact_policy_row,
+        ));
+        // The three views read different, NOT synchronized lanes; when they
+        // disagree about the same physical wall the divergence itself is the
+        // finding (each lane caches its own snapshot). Surface it instead of
+        // letting the reader reconcile three numbers by hand.
+        lines.extend(cross_view_divergence_lines(nvapi));
+    }
+    lines
+}
+
+/// Compare the NVAPI views pairwise per slot and emit a warning line for
+/// every disagreement (remove-TDP flag, temp wall). Known live case: the
+/// TARGET d14 mirror and the RM-lane C byte(+84) can diverge after a quad
+/// write (the driver recomputes d14, the C snapshot is per-request), and
+/// the documented STATUS family is its own third cache.
+fn cross_view_divergence_lines(nvapi: &serde_json::Map<String, Value>) -> Vec<String> {
+    let slot_flag = |view: &str, key: &str| -> Option<bool> {
+        let arr = nvapi.get(view)?.as_array()?;
+        arr.iter()
+            .filter_map(|e| {
+                let slot = e.get(key)?.as_u64()? as usize;
+                let flag = e.get("remove_tdp_limit")?.as_bool()?;
+                Some((slot, flag))
+            })
+            .find(|(slot, _)| *slot == 2)
+            .map(|(_, flag)| flag)
+    };
+    let target_flag = nvapi
+        .get("target_temp_policies")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("policy_index").and_then(Value::as_u64) == Some(2))
+                .and_then(|e| e.get("remove_tdp_limit"))
+                .and_then(Value::as_bool)
+        });
+    let doc_flag = slot_flag("thermal_policies_status", "policy_id");
+    let rm_flag = slot_flag("rm_lane_policies", "slot");
+    let mut lines = Vec::new();
+    let collected: [Option<bool>; 3] = [target_flag, doc_flag, rm_flag];
+    let known: Vec<bool> = collected.iter().filter_map(|f| *f).collect();
+    if known.len() >= 2 && known.iter().any(|f| *f != known[0]) {
+        let body = format!(
+            "  ⚠ remove-TDP flag DIVERGES across views (target-temp/d14 mirror: {:?}, documented STATUS: {:?}, RM-lane C(+84): {:?}) — the lanes cache independently; the RM-lane C byte is the live truth, refresh happens on the next lane write",
+            collected[0], collected[1], collected[2]
+        );
+        lines.push(nvoc_cli_common::color::stylize_warning(&body));
+    }
+    // Temp walls: documented vs RM-lane slot-2 celsius (target-temp slot 2 is
+    // the same wall's static readback).
+    let temp_of = |view: &str, key: &str| -> Option<f64> {
+        nvapi
+            .get(view)?
+            .as_array()?
+            .iter()
+            .find(|e| e.get(key).and_then(Value::as_u64) == Some(2))
+            .and_then(|e| e.get("celsius"))
+            .and_then(Value::as_f64)
+    };
+    match (
+        temp_of("thermal_policies_status", "policy_id"),
+        temp_of("rm_lane_policies", "slot"),
+    ) {
+        (Some(a), Some(b)) if (a - b).abs() >= 1.0 => {
+            let body = format!(
+                "  ⚠ temp wall DIVERGES across views (documented: {a} C, RM-lane: {b} C) — per-lane cached snapshots; the RM-lane value is the armed truth"
+            );
+            lines.push(nvoc_cli_common::color::stylize_warning(&body));
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// Render one view of the combined readout: an entry array → indented rows,
+/// a degraded `{"supported": false, "error": ...}` → `(unavailable: ...)`,
+/// a missing key or empty array → `(no entries)`. `row_fn` picks the row
+/// style (NVML/target-temp entries vs documented-policy entries).
+fn threshold_view_lines(view: Option<&Value>, row_fn: fn(&Value) -> String) -> Vec<String> {
+    match view {
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| format!("  {}", row_fn(item)))
+            .collect(),
+        Some(Value::Object(o)) => {
+            let err = o
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unsupported");
+            vec![format!("  (unavailable: {err})")]
+        }
+        _ => vec!["  (no entries)".to_string()],
+    }
+}
+
+/// Per-entry rows for the flat NVML / NVAPI target-temp arrays (the legacy
+/// `--nvml`/`--nvapi` output and the matching combined-view sections).
+fn threshold_entry_lines(items: &[Value]) -> Vec<String> {
+    items.iter().map(threshold_entry_row).collect()
+}
+
+/// One row of [`threshold_entry_lines`]: NVML entries render a single Limit,
+/// NVAPI target-temp entries render Current + Min/Max.
+fn threshold_entry_row(item: &Value) -> String {
+    let obj = item.as_object();
+    let name = obj
+        .and_then(|o| o.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let render_temp = |key: &str| -> String {
+        obj.and_then(|o| o.get(key))
+            .map(|v| format_scalar(key, v))
+            .unwrap_or_else(|| "---".into())
+    };
+    let label = nvoc_cli_common::color::stylize_title("Threshold");
+    if obj.is_some_and(|o| o.contains_key("policy_index")) {
+        // NVAPI row: Current + Min/Max range. format_scalar already
+        // appends the ` C` unit (key ends in _celsius/_c), so don't
+        // add it again here.
+        let cur =
+            nvoc_cli_common::color::stylize(&format!("Current {}", render_temp("celsius")), false);
+        let min = obj
+            .and_then(|o| o.get("min_c"))
+            .map(|v| format_scalar("min_c", v));
+        let max = obj
+            .and_then(|o| o.get("max_c"))
+            .map(|v| format_scalar("max_c", v));
+        let tdp = obj
+            .and_then(|o| o.get("remove_tdp_limit"))
+            .map(|v| format_scalar("remove_tdp_limit", v));
+        let range = match (min, max) {
+            (Some(mn), Some(mx)) => {
+                let range =
+                    nvoc_cli_common::color::stylize(&format!("Min {} / Max {}", mn, mx), false);
+                format!(" | {range}")
+            }
+            _ => String::new(),
+        };
+        let tdp_part = tdp
+            .map(|v| format!(" | RemoveTdpLimit {v}"))
+            .unwrap_or_default();
+        let note = obj
+            .and_then(|o| o.get("note"))
+            .and_then(Value::as_str)
+            .map(|v| format!(" | {v}"))
+            .unwrap_or_default();
+        format!("{} {} | {}{}{}{}", label, name, cur, range, tdp_part, note)
+    } else {
+        // NVML row: single Limit value. celsius is a u32 (no _c key),
+        // so render it bare and add the unit once.
+        let raw = obj
+            .and_then(|o| o.get("celsius"))
+            .map(|v| format_scalar("celsius", v))
+            .unwrap_or_else(|| "N/A".into());
+        let limit = nvoc_cli_common::color::stylize(&format!("Limit {}", raw), false);
+        format!("{} {} | {}", label, name, limit)
+    }
+}
+
+/// One row of the documented ClientThermalPoliciesGetStatus entries:
+/// `Policy 1 | Limit 81 C | RemoveTdpLimit no | PFF 50C:600MHz, 80C:1500MHz`.
+fn policy_status_row(item: &Value) -> String {
+    let obj = item.as_object();
+    let id = obj
+        .and_then(|o| o.get("policy_id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let name = match id {
+        1 => "GPU".to_string(),
+        other => format!("{other}"),
+    };
+    let limit = obj
+        .and_then(|o| o.get("celsius"))
+        .map(|v| format_scalar("celsius", v))
+        .unwrap_or_else(|| "N/A".into());
+    let tdp = obj
+        .and_then(|o| o.get("remove_tdp_limit"))
+        .map(|v| format_scalar("remove_tdp_limit", v))
+        .unwrap_or_else(|| "no".into());
+    let label = nvoc_cli_common::color::stylize_title("Policy");
+    let mut row = format!(
+        "{} {} | Limit {} | RemoveTdpLimit {}",
+        label,
+        name,
+        nvoc_cli_common::color::stylize(&limit, false),
+        tdp
+    );
+    if let Some(points) = obj
+        .and_then(|o| o.get("pff_curve"))
+        .and_then(Value::as_array)
+        && !points.is_empty()
+    {
+        let pts = points
+            .iter()
+            .filter_map(|p| {
+                let temp = p.get("temp_c")?.as_f64()?;
+                let khz = p.get("freq_khz")?.as_f64()?;
+                let mhz = khz / 1000.0;
+                let mhz = if (mhz - mhz.round()).abs() < 1e-9 {
+                    format!("{}", mhz.round() as i64)
+                } else {
+                    format!("{mhz:.1}")
+                };
+                Some(format!("{}C:{}MHz", temp, mhz))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        row.push_str(&format!(" | PFF {pts}"));
+    }
+    row
+}
+
+/// One row of the RM-lane compact readout:
+/// `Slot 0 | Limit 87.0 C | RemoveTdpLimit no | Throttle 88/87/86/84 C | PFF ...`.
+fn compact_policy_row(item: &Value) -> String {
+    let obj = item.as_object();
+    let slot = obj
+        .and_then(|o| o.get("slot"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let name = match slot {
+        0 => "0 (GPU)".to_string(),
+        1 => "1 (Hotspot)".to_string(),
+        4 => "4 (Memory)".to_string(),
+        other => other.to_string(),
+    };
+    let limit = obj
+        .and_then(|o| o.get("celsius"))
+        .map(|v| format_scalar("celsius", v))
+        .unwrap_or_else(|| "N/A".into());
+    let tdp = obj
+        .and_then(|o| o.get("remove_tdp_limit"))
+        .map(|v| format_scalar("remove_tdp_limit", v))
+        .unwrap_or_else(|| "no".into());
+    let quad = obj
+        .and_then(|o| o.get("throttle_quad_c"))
+        .and_then(Value::as_array)
+        .map(|q| {
+            q.iter()
+                .filter_map(|v| v.as_f64())
+                .map(|v| format!("{}", v.round() as i64))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(|| "---".into());
+    let label = nvoc_cli_common::color::stylize_title("Slot");
+    let mut row = format!(
+        "{} {} | Limit {} | RemoveTdpLimit {} | Throttle {} C",
+        label,
+        name,
+        nvoc_cli_common::color::stylize(&limit, false),
+        tdp,
+        nvoc_cli_common::color::stylize(&quad, false)
+    );
+    if let Some(points) = obj
+        .and_then(|o| o.get("pff_curve"))
+        .and_then(Value::as_array)
+        && !points.is_empty()
+    {
+        let pts = points
+            .iter()
+            .filter_map(|p| {
+                let temp = p.get("temp_c")?.as_f64()?;
+                let khz = p.get("freq_khz")?.as_f64()?;
+                let mhz = khz / 1000.0;
+                let mhz = if (mhz - mhz.round()).abs() < 1e-9 {
+                    format!("{}", mhz.round() as i64)
+                } else {
+                    format!("{mhz:.1}")
+                };
+                Some(format!("{}C:{}MHz", temp, mhz))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        row.push_str(&format!(" | PFF {pts}"));
+    }
+    row
 }
 
 pub(super) fn format_pstate_native_output(output: &Value) -> Vec<String> {
@@ -4643,6 +5393,63 @@ pub(super) fn format_thermal_channels(output: &Value) -> Vec<String> {
         }
         None => {}
     }
+    // Temperature-sim input state (the ThermChannel CONTROL half — the
+    // mVolt+ "Thermal inputs" surface): only renders when the CONTROL view
+    // answered; an N/A line otherwise so the absence stays visible.
+    if let Some(inputs) = output.get("inputs") {
+        lines.extend(render_thermal_inputs(inputs));
+    }
+    lines
+}
+
+/// Render the temperature-sim input state (get-thermal-channels `inputs`
+/// section): per settable channel (0..5) the role (joined from the primary
+/// mapping), applied flag and simulated reading — the mVolt+ "Thermal
+/// inputs" panel.
+fn render_thermal_inputs(output: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if output.get("supported").and_then(Value::as_bool) == Some(false) {
+        let reason = output
+            .get("hint")
+            .or_else(|| output.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("ThermChannel CONTROL refused");
+        lines.push(format!(
+            "  {} {}",
+            nvoc_cli_common::color::stylize_title("Thermal inputs:"),
+            nvoc_cli_common::color::stylize(&format!("N/A ({reason})"), false)
+        ));
+        return lines;
+    }
+    lines.push(nvoc_cli_common::color::stylize_title("Thermal inputs").to_string());
+    if let Some(mask) = output.get("channel_mask").and_then(Value::as_str) {
+        lines.push(format!(
+            "  {}: {}",
+            nvoc_cli_common::color::stylize_title("settable"),
+            nvoc_cli_common::color::stylize(mask, false)
+        ));
+    }
+    if let Some(channels) = output.get("channels").and_then(Value::as_array) {
+        for c in channels {
+            let ch = c.get("channel").and_then(Value::as_u64).unwrap_or(0);
+            let role = c
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("unclassified");
+            let state = match c.get("applied").and_then(Value::as_bool) {
+                Some(true) => {
+                    format_measurement(c.get("sim_c").and_then(Value::as_f64).unwrap_or(0.0), "C")
+                }
+                _ => "follows sensor".to_string(),
+            };
+            lines.push(format!(
+                "  ch{} ({}): {}",
+                nvoc_cli_common::color::stylize(&ch.to_string(), false),
+                nvoc_cli_common::color::stylize(role, false),
+                nvoc_cli_common::color::stylize(&state, false)
+            ));
+        }
+    }
     lines
 }
 
@@ -5152,8 +5959,8 @@ mod tests {
             "table_count": 1,
             "mem_clock_ddr_mhz": 4004,
             "profiles": [
-                {"id": "0x07", "pstate": "P8", "limit1_mhz": 1320.0, "limit3_mhz": 1240.0},
-                {"id": "0x0f", "pstate": "P0", "limit1_mhz": 1911.0, "limit3_mhz": 1811.0}
+                {"id": "0x07", "pstate": "P8", "limit1_mhz": 1320.0, "limit2_mhz": 1280.0, "limit3_mhz": 1240.0},
+                {"id": "0x0f", "pstate": "P0", "limit1_mhz": 1911.0, "limit2_mhz": 1861.0, "limit3_mhz": 1811.0}
             ],
             "footers": [
                 {"id": "0x0f", "pstate": "P0", "mem_clock_mhz": 2002, "mem_clock_ddr_mhz": 4004}
@@ -5186,8 +5993,11 @@ mod tests {
         assert!(text.contains("Freq"), "{text}");
         assert!(!text.contains("V_min"), "{text}");
         assert!(text.contains("1911.0"), "{text}");
-        assert!(text.contains("profiles (limit1/limit3 MHz)"), "{text}");
-        assert!(text.contains("0x0f(P0) 1911/1811"), "{text}");
+        assert!(
+            text.contains("profiles (limit1/limit2/limit3 MHz)"),
+            "{text}"
+        );
+        assert!(text.contains("0x0f(P0) 1911/1861/1811"), "{text}");
         assert!(text.contains("mem clock (DDR): 4004 MHz"), "{text}");
         assert!(
             text.contains("footers (DRAM/DDR MHz): 0x0f(P0) 2002/4004"),
@@ -6048,7 +6858,7 @@ mod tests {
                 json!([{"memory_mhz": 10500, "graphics_mhz": 1800}])
             }
             Command::GetFanInfo => json!({"count": 2, "min_percent": 30, "max_percent": 100}),
-            Command::GetTemperatureThresholds => {
+            Command::GetTempLimit => {
                 json!([{"name": "shutdown", "celsius": 95}])
             }
             Command::GetLegacyTempSensor => json!([
@@ -6347,5 +7157,82 @@ mod tests {
         assert!(!text.contains("(SYS)"), "{text}");
         assert!(!text.contains("(HOST)"), "{text}");
         assert!(!text.contains("MSD"), "{text}");
+    }
+
+    #[test]
+    fn vbios_diff_renders_checksum_bad_and_checksum_byte() {
+        nvoc_cli_common::color::init(true);
+        let value = json!({
+            "left_path": "stock.rom",
+            "right_path": "patched.rom",
+            "left_len": 16,
+            "right_len": 16,
+            "left_sha256": "aa",
+            "right_sha256": "bb",
+            "common_prefix_len": 4,
+            "common_suffix_len": 0,
+            "left_images": [{
+                "index": 0, "start": 0, "end": 16, "kind": "PCIR",
+                "image_type": 0, "checksum_ok": true
+            }],
+            "right_images": [{
+                "index": 0, "start": 0, "end": 16, "kind": "PCIR",
+                "image_type": 0, "checksum_ok": false
+            }],
+            "runs": [
+                {
+                    "offset": 8, "len": 1, "left_hex": "36", "right_hex": "4a",
+                    "hex_truncated": false, "left_image": 0, "right_image": 0,
+                    "left_checksum_byte": false, "right_checksum_byte": false
+                },
+                {
+                    "offset": 15, "len": 1, "left_hex": "03", "right_hex": "ea",
+                    "hex_truncated": false, "left_image": 0, "right_image": 0,
+                    "left_checksum_byte": true, "right_checksum_byte": true
+                }
+            ],
+            "runs_total": 2,
+        });
+        let text = format_vbios_diff(&value).join("\n");
+        assert!(text.contains("checksum BAD"), "{text}");
+        assert!(text.contains("CHECKSUM-BYTE"), "{text}");
+        assert!(text.contains("0x8..0x9"), "{text}");
+        assert!(text.contains("- 36"), "{text}");
+        assert!(text.contains("+ 4a"), "{text}");
+    }
+
+    #[test]
+    fn surface_patches_render_decoded_mhz_not_raw_khz() {
+        nvoc_cli_common::color::init(true);
+        let value = json!({
+            "mode": "file",
+            "surface_patches": [
+                {
+                    "source": "vp-p0",
+                    "offset": 175598,
+                    "offset_hex": "0x2ae2e",
+                    "old_raw": 397,
+                    "new_raw": 425,
+                    "old_mhz": 1588.0,
+                    "new_mhz": 1700.0,
+                },
+                {
+                    "source": "vp-ladder",
+                    "offset": 175715,
+                    "offset_hex": "0x2ae63",
+                    "old_raw": 26052150,
+                    "new_raw": 36866250,
+                    "old_mhz": 1590.0,
+                    "new_mhz": 2250.0,
+                },
+            ],
+        });
+        let text = super::render_command_output(Command::SetVbiosOverride, &value).join("\n");
+        assert!(text.contains("Surface Patches"), "{text}");
+        assert!(text.contains("Old MHz: 1588.0 MHz"), "{text}");
+        assert!(text.contains("New MHz: 1700.0 MHz"), "{text}");
+        assert!(text.contains("New MHz: 2250.0 MHz"), "{text}");
+        assert!(!text.contains("8.4 MHz"), "{text}");
+        assert!(!text.contains("36866.25 MHz"), "{text}");
     }
 }

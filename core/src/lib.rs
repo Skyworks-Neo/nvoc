@@ -5,8 +5,13 @@ mod error;
 mod gpu;
 mod gpu_type;
 pub mod kmd;
+/// Linux B′ 车道：GSP vBIOS override 的 conf/firmware/apply/status/reset
+/// （runtime 平台门，双 target 可编译）。
+pub mod linux_vbios;
 
 pub use gpu::nvapi_init_attempted;
+/// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等）。
+pub mod module_patch;
 mod nvapi;
 pub mod nvml;
 pub mod operation;
@@ -16,12 +21,16 @@ pub mod rm;
 pub mod target;
 mod types;
 pub mod vbios;
+/// vix loader 车道（`vbios` REG_BINARY 注册表 override）——Windows-only，
+/// 内容已 cfg 门控。
+pub mod vbios_override;
 
 pub use self::nvapi::{
     CoolerTarget, GpuTdpTempLimits, VfpLockRequest, nvapi_overvolt_reported, set_nvapi_overvolt,
 };
 pub use ::nvapi::framerate_limit_supported;
 pub use ::nvapi::sys::gpu::power::undocumented::Wm2AcousticMode;
+pub use ::nvapi::{CelsiusShifted, PffCurve, PffPoint};
 pub use ::nvapi::{ClockDomainControl, P0VoltageBounds, VoltRails};
 pub use ::nvapi::{
     POWER_COMMAND_ENVELOPE_FLOOR_MW, POWER_COMMAND_ENVELOPE_MULTIPLE, power_command_envelope_max_mw,
@@ -35,31 +44,36 @@ pub use gpu_type::{
     GpuVoltageLockParams, OcPriorPoint,
 };
 pub use operation::{
-    CheckVoltageFrequency, ClearEdid, DisableNvapiThermalSim, GetFanCurves, GetPowerMode,
-    GpuOperation, NvapiI2cTransaction, OemOcScanner, OemOcScannerAction, PmgrArbiterProbe,
-    PrivateVfPairPlane, PrivateVfPairReport, PrivateVfPairWrite, ProbeVoltageLimits,
-    QueryApiRestriction, QueryAutoBoost, QueryClockOffset, QueryDisplays, QueryDomainVfpIndices,
-    QueryDomainVfpPoints, QueryEdid, QueryFanInfo, QueryGpuInfo, QueryGpuSettings, QueryGpuStatus,
-    QueryLegacyCoreOvervoltRanges, QueryLegacyP0CoreMaxVoltageDelta, QueryNvapiAdcDevices,
-    QueryNvapiBarInfo, QueryNvapiBoostLocks, QueryNvapiClkDomainFreq,
-    QueryNvapiClkDomainFreqDetail, QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch,
-    QueryNvapiClkDomainFreqsEnum, QueryNvapiClkDomains, QueryNvapiClkVfControl,
-    QueryNvapiClkVfPoints, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
+    CheckVoltageFrequency, ClearEdid, ClearVbiosOverride, DisableNvapiThermalSim, GetFanCurves,
+    GetPowerMode, GpuOperation, NvapiI2cTransaction, NvapiThermalChannelSnapshot,
+    NvapiThermalInputChannel, NvapiThermalInputState, OemOcScanner, OemOcScannerAction,
+    PmgrArbiterProbe, PrivateVfPairPlane, PrivateVfPairReport, PrivateVfPairWrite,
+    ProbeVoltageLimits, QueryApiRestriction, QueryAutoBoost, QueryClockOffset, QueryDisplays,
+    QueryDomainVfpIndices, QueryDomainVfpPoints, QueryEdid, QueryFanInfo, QueryGpuInfo,
+    QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
+    QueryLegacyP0CoreMaxVoltageDelta, QueryNvapiAdcDevices, QueryNvapiBarInfo,
+    QueryNvapiBoostLocks, QueryNvapiClkDomainFreq, QueryNvapiClkDomainFreqDetail,
+    QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum,
+    QueryNvapiClkDomains, QueryNvapiClkVfControl, QueryNvapiClkVfPoints,
+    QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
     QueryNvapiCoreVoltageControl, QueryNvapiDNotifier, QueryNvapiFanPolicyInfo,
     QueryNvapiFramerateLimit, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
     QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
     QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
     QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
-    QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange,
-    QueryNvapiThermalChannels, QueryNvapiThermalSettings, QueryNvapiThermalSim,
-    QueryNvapiTopRelsRatio, QueryNvapiVoltDevices, QueryNvapiVoltRails, QueryPowerLimits,
-    QueryPstateBaseVoltage, QueryPstates, QuerySupportedApplicationsClocks, QueryTdpTempLimits,
-    QueryTemperatureThresholds, QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage,
+    QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex,
+    QueryNvapiTgpWattRange, QueryNvapiThermalChannels, QueryNvapiThermalInputs,
+    QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings, QueryNvapiThermalSim,
+    QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
+    QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
+    QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
+    QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosOverrideStatus,
     QueryVbiosSecurityInfo, QueryVbiosStatusString, QueryVbiosVersion, QueryVfpPointVoltage,
     QueryViolationStatus, QueryVoltageBoost, ResetAutoboostStatus, ResetCoolerLevels,
     ResetFanCurve, ResetFanSpeed, ResetForcePstate, ResetFreqLock, ResetLegacyApplicationFreqLock,
     ResetLegacyGpcRailOvervoltLimit, ResetNvapiFanControl, ResetNvapiPowerLimits,
-    ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
+    ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiThermalInputs,
+    ResetNvapiThermalPolicyCurve, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
     ResetPstateGlobalFreqOffset, ResetPublicVftableGpcLock, ResetPublicVftableOffset,
     ResetSubdomainFreqRatio, ResetTopRelsRatioToDefault, ResetVfpFrequencyLock,
     RestartDisplayDriver, SetApplicationsClocks, SetAutoboostStatus, SetAutoboostSupport,
@@ -71,16 +85,17 @@ pub use operation::{
     SetNvapiPStateNative, SetNvapiPerfFreqCap, SetNvapiPerfLevelLock, SetNvapiPmgrVoltageArbiter,
     SetNvapiPowerChannelValue, SetNvapiPowerCommand, SetNvapiPowerLimits, SetNvapiPstateLock,
     SetNvapiPstates20PrivateDelta, SetNvapiSensorLimits, SetNvapiTargetTemp, SetNvapiTgpWatt,
-    SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfpPointPrivate,
+    SetNvapiThermalInput, SetNvapiThermalPolicyCurve, SetNvapiThermalPolicyRemoveTdp,
+    SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfeVarEntry, SetNvapiVfpPointPrivate,
     SetNvapiVfpRangePerPointPrivate, SetNvapiVfpRangePrivate, SetNvapiVoltRailOffset,
     SetNvapiVoltRailSlot, SetNvapiVoltRailTarget, SetNvmlAcousticTemp, SetNvmlPstateLock,
-    SetPowerLimit, SetPowerMode, SetPstateBaseVoltage, SetPstateClockOffset,
+    SetPowerControlRow, SetPowerLimit, SetPowerMode, SetPstateBaseVoltage, SetPstateClockOffset,
     SetPublicVftablePointOffset, SetPublicVftableRangeOffset, SetSubdomainFreqRatio,
-    SetTemperatureLimit, SetVfpFrequencyLock, SetVfpLockEntries, SetVoltageBoost, SetWm2Active,
-    SetWm2Mode, TOPRELS_MIN_TESTED_RAW, TgpWattRangeInfo, TopRelsRelationRow, detect_gpu_type,
-    fetch_gpu_type, find_matching_vfp_point, is_server_pascal_dual_plane,
-    legacy_core_overvolt_ranges, legacy_p0_core_max_voltage_delta, nvapi_status_name,
-    nvml_pstate_to_index, nvml_pstate_to_str, parse_nvapi_locked_voltage_target,
+    SetTemperatureLimit, SetVbiosDirectPatch, SetVbiosOverride, SetVfpFrequencyLock,
+    SetVfpLockEntries, SetVoltageBoost, SetWm2Active, SetWm2Mode, TOPRELS_MIN_TESTED_RAW,
+    TgpWattRangeInfo, TopRelsRelationRow, detect_gpu_type, fetch_gpu_type, find_matching_vfp_point,
+    is_server_pascal_dual_plane, legacy_core_overvolt_ranges, legacy_p0_core_max_voltage_delta,
+    nvapi_status_name, nvml_pstate_to_index, nvml_pstate_to_str, parse_nvapi_locked_voltage_target,
     parse_nvml_fan_control_policy, parse_nvml_pstate, plan_private_vf_oc_order,
     plan_private_vf_pair_order, query_domain_vf_points_indexed, query_domain_vfp_indices,
     resolve_toprels_relation, run, run_many, set_nvapi_cooler_settings,
@@ -89,14 +104,17 @@ pub use operation::{
     sync_memory_pstate_as_p0, try_parse_nvml_pstate,
 };
 pub use result::{
-    ApiRestrictionState, AppliedValue, AutoBoostState, BatchReport, ClockOffset, DNotifierInfo,
-    DNotifierLevel, DisplayInfo, EdidData, FanCurvePointReadout, FanCurveReadout, FanInfo,
-    NvapiCoolerInfoEntry, NvapiFanPolicyEntry, NvapiFanPolicyInfo, NvapiFanRpmResult,
-    NvapiPStateNativeLock, NvapiPerfFreqCap, OperationKind, OperationReport, OperationWarning,
-    PStateLevelEntry, PStateLevelsInfo, PowerLimits, PowerModeStatus, PstateBaseVoltage,
-    PstateClockRange, SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
-    TemperatureThreshold, ThermalSensorReading, ThrottleReason, ViolationEntry,
-    ViolationStatusReport, VoltageBoostState, VoltageFrequencyCheck, VoltageLimits,
+    ApiRestrictionState, AppliedValue, AutoBoostState, BatchReport, ClockOffset,
+    CompactPolicyStatusEntry, DNotifierInfo, DNotifierLevel, DisplayInfo, EdidData,
+    FanCurvePointReadout, FanCurveReadout, FanInfo, NvapiCoolerInfoEntry, NvapiFanPolicyEntry,
+    NvapiFanPolicyInfo, NvapiFanRpmResult, NvapiPStateNativeLock, NvapiPerfFreqCap, OperationKind,
+    OperationReport, OperationWarning, PStateLevelEntry, PStateLevelsInfo, PowerLimits,
+    PowerModeStatus, PstateBaseVoltage, PstateClockRange, SupportedApplicationClocks,
+    TargetOutcome, TargetTempPolicy, TdpTempLimits, TemperatureThreshold, ThermalPolicyStatusEntry,
+    ThermalSensorReading, ThrottleReason, VbiosDirectPatchApply, VbiosDirectPatchEntry,
+    VbiosOverrideAdapterStatus, VbiosOverrideApply, VbiosOverrideClear, VbiosOverridePowerPatch,
+    VbiosRomOverrideFragment, VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport,
+    VoltageBoostState, VoltageFrequencyCheck, VoltageLimits,
 };
 pub use target::{
     BackendSet, GpuId, GpuTarget, PciAddress, TargetInventory, discover_targets,
@@ -129,3 +147,6 @@ pub fn last_status_error() -> Option<String> {
 pub fn clear_status_error() {
     ::nvapi::clear_status_error()
 }
+
+#[cfg(windows)]
+pub use operation::match_nvidia_adapter;

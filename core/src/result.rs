@@ -55,12 +55,16 @@ pub enum OperationKind {
     SetNvapiOvervolt,
     QueryVoltageBoost,
     SetVoltageBoost,
+    QueryNvapiVfeTables,
+    SetNvapiVfeVarEntry,
     SetNvapiPowerLimits,
     SetNvapiSensorLimits,
     SetNvapiDynamicBoost,
     SetNvapiTgpWatt,
     ResetNvapiTgpWatt,
     QueryNvapiTgpWattRange,
+    QueryPowerControl,
+    SetPowerControlRow,
     QueryNvapiTargetTempPolicies,
     QueryNvapiTargetTempPolicyIndex,
     SetNvapiTargetTemp,
@@ -109,6 +113,38 @@ pub enum OperationKind {
     /// temperatures (0x65FE3AAD v2, 8.8 fixed point ÷256 °C; index
     /// semantics 0=GPU/1=hotspot/VRAM=2(RTX50)/7(RTX40)/9(older)).
     QueryNvapiThermalChannels,
+    /// ThermChannel per-channel temperature-sim input state (CONTROL half,
+    /// 0xa933ce98 v3): applied flag + simulated reading, channels 0..=5.
+    QueryNvapiThermalInputs,
+    /// Arm one channel's temperature-sim input (0x8df19fa2, mVolt-exact
+    /// recipe; standalone verified on 5060 Ti / 621.24).
+    SetNvapiThermalInput,
+    /// Restore temperature-sim inputs to "follow the real sensor".
+    ResetNvapiThermalInputs,
+    /// Write one slot's thermal-policy throttle curve (mVolt Thermal limits
+    /// write face; the working policy-write path on RTX50/621.24).
+    SetNvapiThermalPolicyCurve,
+    /// Restore a slot's throttle curve to stock.
+    ResetNvapiThermalPolicyCurve,
+    /// Documented ClientThermalPoliciesGetStatus family: per-armed thermal
+    /// policy — temp wall, bRemoveTdpLimit, PFF throttle curve. The read-back
+    /// of `set-temp-limit --nvapi --pff-curve/--remove-tdp-limit` (10/40-series
+    /// lane; RTX 50 desktop arms no policies).
+    QueryNvapiThermalPoliciesStatus,
+    /// Raw field-level RMW flipping bRemoveTdpLimit on every armed policy
+    /// (the only TRUE-write recipe that retains on desktop — full-struct
+    /// writes with touched/cleared pff bits are accepted-but-dropped).
+    SetNvapiThermalPolicyRemoveTdp,
+    /// Per-slot bRemoveTdpLimit mirror from the raw TARGET v2|984 buffer
+    /// (entry dword14, active-low). The readout lane for GPUs where the
+    /// documented STATUS family arms nothing (RTX 50 desktop).
+    QueryNvapiTargetRemoveTdpFlags,
+    /// Compact per-slot thermal-policy STATUS via the RM lane (impl method
+    /// 0x0700018F + RM control 0x2080852C, the mVolt+ "Thermal limits"
+    /// readout): temp wall + bRemoveTdpLimit + PFF curve + live throttle
+    /// quad per armed slot. Stays alive where the documented family arms
+    /// nothing (RTX 50 desktop).
+    QueryNvapiCompactThermalPolicies,
     /// Raw-register thermal views (NvAPI_GPU_RegisterOp 0x2EB3C140, read
     /// flag): per-chip GDDR6x/GDDR7 sensor temperatures (0x9024C0 family,
     /// LACT-parity) plus the Blackwell+ aggregated hotspot register
@@ -193,6 +229,20 @@ pub enum OperationKind {
     QueryVbiosSecurityInfo,
     QueryVbiosStatusString,
     QueryVbiosVersion,
+    /// Read the vix-lane `vbios` registry override status (presence / size /
+    /// prefix) across display adapters via SetupDi enumeration. Read-only.
+    QueryVbiosOverrideStatus,
+    /// Write the `vbios` REG_BINARY override (vix loader lane) into the GPU's
+    /// display-class driver key. HIGH RISK: consumed at driver init — takes
+    /// effect after a Windows restart (default mode) or a GPU restart in GSP
+    /// firmware mode; `ClearVbiosOverride` restores the on-flash image.
+    SetVbiosOverride,
+    /// Write mVolt-lane `romOverride00..` direct-patch fragments (in-place
+    /// byte patches the driver applies to the in-memory VBIOS shadow at init —
+    /// no checksum/signature validation afterwards). HIGH RISK.
+    SetVbiosDirectPatch,
+    /// Delete the `vbios` override value (fall back to the on-flash VBIOS).
+    ClearVbiosOverride,
     /// Write one V/F curve point via the private V/F-POINTS SetControl
     /// (ID 0xFEC00D04, mode 0 absolute / mode 1 delta). DANGEROUS:
     /// snapshots, patches, SETs, readbacks, restores on mismatch.
@@ -396,6 +446,7 @@ impl OperationKind {
                 | SetPublicVftableRangeOffset
                 | SetDomainVfpDeltas
                 | SetVoltageBoost
+                | SetNvapiVfeVarEntry
                 | SetNvapiPowerLimits
                 | SetNvapiSensorLimits
                 | SetNvapiDynamicBoost
@@ -435,6 +486,7 @@ impl OperationKind {
                 | SetNvapiPstates20PrivateDelta
                 | SetNvapiPowerChannelValue
                 | SetNvapiPowerCommand
+                | SetPowerControlRow
                 | SetNvapiTopRelsRatio
                 | SetNvapiVoltRailSlot
                 | ResetNvapiVoltRailLimit
@@ -558,6 +610,45 @@ pub struct TargetTempPolicy {
     pub default: Option<f32>,
     /// VBIOS maximum (writable ceiling), if known.
     pub max: Option<f32>,
+}
+
+/// One armed thermal policy from the documented ClientThermalPoliciesGetStatus
+/// family: the temp wall (°C), the `bRemoveTdpLimit` arm, and the PFF throttle
+/// curve as `(temp_c, freq_khz)` pairs (curve-x temps joined with the per-point
+/// OCY frequencies). The read-back of `set-temp-limit --nvapi
+/// --pff-curve/--remove-tdp-limit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalPolicyStatusEntry {
+    /// Raw policy id (`NV_GPU_CLIENT_THERMAL_POLICIES_POLICY_ID`; 1 = GPU).
+    pub policy_id: i32,
+    /// Armed temp wall (celsius).
+    pub celsius: f32,
+    /// `bRemoveTdpLimit`: skip the TDP-derived clamp while this policy is armed.
+    pub remove_tdp_limit: bool,
+    /// PFF throttle curve points (temp °C, freq kHz); empty when the policy
+    /// carries no curve.
+    pub pff_points: Vec<(f32, u32)>,
+}
+
+/// One armed slot of the RM-lane compact thermal-policy STATUS (mVolt+
+/// "Thermal limits" readout): the read face that stays alive on RTX 50
+/// desktop where the documented ClientThermalPoliciesGetStatus family arms
+/// nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactPolicyStatusEntry {
+    /// Target-policy slot (RTX 50: 0=GPU / 1=Hotspot / 4=Memory).
+    pub slot: usize,
+    /// Armed temp wall (celsius).
+    pub celsius: f32,
+    /// `bRemoveTdpLimit`.
+    pub remove_tdp_limit: bool,
+    /// PFF throttle-curve points (temp °C, freq kHz); empty when the policy
+    /// carries no curve.
+    pub pff_points: Vec<(f32, u32)>,
+    /// Live throttle-curve quad (°C) — the wall the driver enforces
+    /// (`[c+1,c,c-1,c-3]` after a set-thermal-limit write; may carry stale
+    /// writes, e.g. the f(20 C) residue after mVolt experiments).
+    pub quad: [f32; 4],
 }
 
 /// One D-Notifier (D0-notify / "extern power state") level: the D level number
@@ -750,6 +841,26 @@ pub struct VoltageBoostState {
     pub voltage_boost: Option<::nvapi::hi::Percentage>,
 }
 
+/// PerfVFE table snapshot (the "BIOS override" surface, mVolt+ lane):
+/// variable directory + variable control + equation directory + equation
+/// control, each degrading to None where the family is absent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VfeTablesState {
+    pub var_info: Option<::nvapi::VfeVarInfo>,
+    pub var_control: Option<::nvapi::VfeVarControl>,
+    pub equ_info: Option<::nvapi::VfeEquInfo>,
+    pub equ_control: Option<::nvapi::VfeEquControl>,
+}
+
+/// One typed PerfVfeVar write outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfeVarWrite {
+    pub index: usize,
+    pub dword: usize,
+    pub old_value: u32,
+    pub new_value: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoBoostState {
     pub enabled: bool,
@@ -876,4 +987,129 @@ pub struct ViolationEntry {
 pub struct ViolationStatusReport {
     pub entries: Vec<ViolationEntry>,
     pub reference_time_us: u64,
+}
+
+// ── vBIOS 注册表 override（vix loader 车道）───────────────────────────────
+
+/// 一块显示适配器的 `vbios` override 状态（读取面）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosOverrideAdapterStatus {
+    /// 设备实例路径（SetupDi）。
+    pub instance_id: String,
+    pub description: String,
+    pub is_nvidia: bool,
+    pub bus: u16,
+    pub device: u16,
+    pub func: u16,
+    /// 值存在时的字节数。
+    pub override_len: Option<usize>,
+    /// 值前 32B 的 hex（人工比对镜像用）。
+    pub override_prefix_hex: Option<String>,
+    /// 读取失败原因（权限等）；None = 读取成功。
+    pub read_error: Option<String>,
+    /// 驱动运行层 SessionbiosSource（VBIOS 来源标记；实查 2070/flash=07、
+    /// 5060 Ti/override 生效=00）。
+    pub session_vbios_source: Option<u32>,
+    /// Sessionbios 长度（当前实际加载镜像的回显）。
+    pub session_vbios_len: Option<usize>,
+    /// 根部 romOverride00 是否存在（mVolt 分块 override 车道是否在写）。
+    pub mvolt_romoverride_present: Option<bool>,
+    /// 解码后的 romOverride 片段（驱动 init 消费的 direct patch 链）。
+    pub romoverride_fragments: Vec<VbiosRomOverrideFragment>,
+}
+
+/// 一个 romOverride 片段的解码视图（见 nvlddmkm sub_140185660）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosRomOverrideFragment {
+    pub name: String,
+    /// 版本指纹 A（BE u32，0=通配）。
+    pub version_gate_a: u32,
+    /// 版本指纹 B（0=通配）。
+    pub version_gate_b: u8,
+    pub offset: u32,
+    pub len: u8,
+    pub data_hex: String,
+}
+
+/// `set-vbios-override` 的本地功率 patch 回执条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosOverridePowerPatch {
+    pub index: usize,
+    pub offset: usize,
+    pub tag: u8,
+    pub old_peak_mw: Option<u32>,
+    pub new_peak_mw: Option<u32>,
+}
+
+/// 通用表面 patch 回执行（温度墙/出厂时钟等非功率面）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosSurfacePatch {
+    /// 来源（thermal-wall / factory-clock / factory-offset）。
+    pub source: String,
+    /// 值域的镜像内偏移。
+    pub offset: usize,
+    pub old_raw: i64,
+    pub new_raw: i64,
+}
+
+/// `set-vbios-override` 回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosOverrideApply {
+    pub instance_id: String,
+    pub description: String,
+    pub image_len: usize,
+    /// 本地 patch 的功率条目（--image 外部镜像直写时为空）。
+    pub patched_entries: Vec<VbiosOverridePowerPatch>,
+    /// 温度墙 patch 回执（--image 直写时为空）。
+    pub thermal_patches: Vec<VbiosSurfacePatch>,
+    /// 出厂时钟 patch 回执（--image 直写时为空）。
+    pub factory_clock_patches: Vec<VbiosSurfacePatch>,
+    /// 写入前的旧 override 长度（None = 原本没有）。
+    pub previous_len: Option<usize>,
+    /// 写入 `vbios` 前清掉的 romOverride 片段数（仿 vix：整镜像车道与
+    /// 片段车道不能叠加以免片段 patch 污染新镜像基线）。
+    pub cleared_romoverride: usize,
+    /// `--dry-run` 时回传构建好的完整镜像（不写注册表）；正常写入为 None。
+    pub image: Option<Vec<u8>>,
+    pub restart_hint: String,
+}
+
+/// `set-vbios-direct-patch` 回执（mVolt direct patch 车道）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosDirectPatchApply {
+    pub instance_id: String,
+    pub description: String,
+    /// 最终写入的链长（保留+新）。
+    pub fragments_written: usize,
+    /// --append 合并时原样保留的既有片段数。
+    pub kept_existing: usize,
+    /// 同 offset 被新片段覆盖的既有片段数。
+    pub replaced_existing: usize,
+    /// 每片段：镜像内偏移 + 数据 hex + 旧 peak（自动 power patch 时）。
+    pub patches: Vec<VbiosDirectPatchEntry>,
+    pub restart_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosDirectPatchEntry {
+    /// 镜像内偏移（u32 LE @片段+5）。
+    pub offset: u32,
+    /// 数据 hex。
+    pub data_hex: String,
+    /// 写入前的旧值（board-power= mW、OCP= mA、thermal= 1/32℃ i16、
+    /// factory= kHz i32、raw= 原始 u32——统一 i64 容纳各面符号域）。
+    pub old_peak_mw: Option<i64>,
+    /// 片段来源：board-power-cap / nvvdd-ocp / thermal-wall /
+    /// factory-clock / factory-offset / raw。
+    pub source: String,
+}
+
+/// `reset-vbios-override`（clear）回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosOverrideClear {
+    pub instance_id: String,
+    pub description: String,
+    /// 是否真的删除了值（false = 本来就不存在，幂等）。
+    pub cleared: bool,
+    pub restart_hint: String,
 }

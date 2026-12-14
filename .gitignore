@@ -61,6 +61,14 @@ nvppe.dll
 GPU-Z.exe
 GPU-Z_unpacked.exe
 
+/kmd-volt-policy-*.json
+/vfe_*.json
+/kmd-volt-ramscan.json
+
+# Reverse-engineering workspace: binaries, captures, notes — local analysis
+# only, never enters the repository (user ruling 2026-11-14)
+/reverse/
+
 # RE scratch tables / probe output
 *_unknown_ids.txt
 gpuz_ids_observed.txt

@@ -13,10 +13,13 @@
 pub mod bitsubs;
 pub mod dcb;
 pub mod dcb_ext;
+pub mod diff;
 pub mod families;
 pub mod gb20x;
+pub mod gb20x_surfaces;
 pub mod image_chain;
 pub mod legacy;
+pub mod payload;
 pub mod power_p2;
 pub mod tables_v3;
 pub mod vfe;
