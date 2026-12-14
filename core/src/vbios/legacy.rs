@@ -563,9 +563,11 @@ pub struct VpProfile {
     /// profile ID（观测 0x07..0x0F，同 pstate_raw 编码 → 0x07=P8 … 0x0F=P0；
     /// 0xFF = 空槽）。
     pub id: u8,
+    /// 布局族（决定 limit_raw 的 MHz 比例）。
+    pub generation: VpGeneration,
     /// 绝对文件偏移（profile 起点，诊断/将来编辑用）。
     pub offset: usize,
-    /// 三档 boost 上限原始 u16（Pascal：半 MHz 直存，×2 = MHz）。
+    /// 三档 boost 上限原始 u16（Pascal：raw = MHz/2；Turing+：raw = MHz/4）。
     pub limit_raw: [u16; 3],
     /// mem clock 短副本原始 u16（MHz 直存）。
     pub mem_short_raw: u16,
@@ -579,10 +581,19 @@ impl VpProfile {
         self.id == 0xFF
     }
 
-    /// Pascal 语义的三档上限（MHz = raw × 2；单位经 CPR 保存路径
-    /// `custom/2` 回写验证）。非 Pascal 布局未校准，返回 raw×2 仅供参考。
+    /// 三档 boost 上限（MHz）。Pascal = raw × 2（raw = MHz/2，单位经 CPR
+    /// 保存路径 `custom/2` 回写验证）；**Turing+ = raw × 4**（raw = MHz/4，
+    /// T10 实测校准：P8 limit1 raw 161 → 644 ≈ NVML P8 Core Max 645；
+    /// P0 raw 397 → 1588 ≈ NVML P0 Core Max 1590）。写入时必须做
+    /// `MHz / scale`——旧 `MHz × scale` 会把 1700 MHz 写成 raw 6800
+    /// （解码 27200 MHz），驱动直接 code 43。
     pub fn limit_mhz(&self) -> [f64; 3] {
-        self.limit_raw.map(|r| f64::from(r) * 2.0)
+        let scale = if self.generation == VpGeneration::Pascal {
+            2.0
+        } else {
+            4.0
+        };
+        self.limit_raw.map(|r| f64::from(r) * scale)
     }
 
     /// DRAM 频率（MHz）= (`mem_long_raw & 0x3FFF`) × 2（CPR "Mem clock"
@@ -673,6 +684,13 @@ pub struct VpLadderPatch {
     pub new_mhz: f64,
 }
 
+/// 写后兜底：修复链上每个 PCIR/NPDS 镜像的加性校验（末字节）。VP 表
+/// 可能位于中间的 NPDS 数据镜像（T10 在 0x2AC00 起的镜像里），只修最后
+/// 一个镜像会让驱动加载时该镜像校验失败 → code 43。
+fn repair_first_legacy_checksum(img: &mut [u8]) -> Result<(), Error> {
+    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
+}
+
 /// Pascal GP100（P100）ladder-only 变体：把 ladder 中频率 == 当前最大值
 /// 的全部条目改写为 `mhz`（Pascal 编码 = MHz × 2^15 u32 LE）——曲线顶部
 /// 整体抬升，形状其余部分不动。**GP100 服务器卡 P0 频率上限的 vBIOS
@@ -719,23 +737,83 @@ pub fn patch_pascal_ladder_max(img: &mut [u8], mhz: f64) -> Result<Vec<VpLadderP
     if patches.is_empty() {
         return Err(Error::from("vbios: ladder max-frequency entries not found"));
     }
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_first_legacy_checksum(img)?;
     Ok(patches)
 }
 
-/// Pascal VPState P0 上限写：P0 profile（id 0x0F）三档 limit_raw（半 MHz
-/// 直存 ×2，字段偏移 = 世代 profile_field_offsets 的 [0]/[1]/[4]）。定位
-/// 复用 [`find_vp_tables`]（首张带 profiles 的表）。**Pascal-only fail
-/// closed**——Turing+ 布局未经逐位校准（CPR 观测值），拒绝盲写；GP100
-/// 服务器卡 P100 仅 ladder 无 profiles（该变体走 ladder 车道，另行）。
-/// 写后修复首个 legacy 镜像加性校验。**服务器卡 P0 频率上限的 vBIOS 源头
-/// 之一**（矿卡 P104-100 = GP104 profiles 变体，实测样本在册）。
+/// Turing+（Turing/Ampere/Ada）VP ladder 顶部抬升**计划**（不写字节）：
+/// 把频率 == 当前最大值的全部条目改写成 `mhz`。Turing+ 编码 =
+/// bits[13:0] 与 bits[27:14] 两份 14 位 MHz 副本；副本外的 bits[28:31]
+/// 保留。**bit15 属于高副本的 bit1，不是独立旗标**——`raw & 0x8000_8000`
+/// 会把高副本写成 +2（T10 1590→1600 的实测教训）；正确掩码是
+/// `raw & 0xF000_0000`。Pascal 走 [`patch_pascal_ladder_max`]（定点编码）。
+pub fn plan_vp_ladder_max(img: &[u8], mhz: f64) -> Result<Vec<VpLadderPatch>, Error> {
+    let mhz14 = mhz.round();
+    if !(1.0..=0x3FFF as f64).contains(&mhz14) {
+        return Err(Error::from(format!(
+            "vbios: ladder {mhz} MHz out of the Turing+ 14-bit MHz domain (1..=16383)"
+        )));
+    }
+    let mhz14 = mhz14 as u32;
+    let mut patches = Vec::new();
+    let mut saw_turing = false;
+    // 双镜像 ROM 会解析出两份 VP 表（内容应一致）；只改一份、驱动读另一份
+    // 时，range 不动或 profile/ladder 交叉校验 code 43。两份都写同一个
+    // 14-bit MHz 顶点。
+    for table in find_vp_tables(img).iter().filter(|t| !t.entries.is_empty()) {
+        if table.generation != VpGeneration::TuringPlus {
+            continue;
+        }
+        saw_turing = true;
+        let max_mhz = table
+            .entries
+            .iter()
+            .map(|e| e.freq_mhz())
+            .fold(f64::NEG_INFINITY, f64::max);
+        for e in &table.entries {
+            if (e.freq_mhz() - max_mhz).abs() < 0.01 {
+                let flags = e.raw & 0xF000_0000;
+                let new_raw = flags | mhz14 | (mhz14 << 14);
+                patches.push(VpLadderPatch {
+                    entry_offset: e.offset,
+                    old_raw: e.raw,
+                    new_raw,
+                    old_mhz: e.freq_mhz(),
+                    new_mhz: f64::from(mhz14),
+                });
+            }
+        }
+    }
+    if !saw_turing {
+        return Err(Error::from(
+            "vbios: ladder freq encoding for this generation is Pascal fixed-point; use --pascal-ladder",
+        ));
+    }
+    if patches.is_empty() {
+        return Err(Error::from("vbios: ladder max-frequency entries not found"));
+    }
+    Ok(patches)
+}
+
+/// Turing+ ladder 顶部抬升**写**：计划 + 写回 + 首个 legacy 镜像校验修复。
+pub fn patch_vp_ladder_max(img: &mut [u8], mhz: f64) -> Result<Vec<VpLadderPatch>, Error> {
+    let patches = plan_vp_ladder_max(img, mhz)?;
+    for p in &patches {
+        let off = p.entry_offset;
+        img[off..off + 4].copy_from_slice(&p.new_raw.to_le_bytes());
+    }
+    repair_first_legacy_checksum(img)?;
+    Ok(patches)
+}
+
+/// Pascal VPState P0 上限写：P0 profile（id 0x0F）三档 limit_raw
+/// （**raw = MHz / 2**，显示 = raw × 2；字段偏移 = 世代
+/// profile_field_offsets 的 [0]/[1]/[4]）。定位复用 [`find_vp_tables`]
+/// （首张带 profiles 的表）。**Pascal-only fail closed**——Turing+ 布局
+/// 未经逐位校准（CPR 观测值），拒绝盲写；GP100 服务器卡 P100 仅 ladder
+/// 无 profiles（该变体走 ladder 车道，另行）。写后修复首个 legacy 镜像
+/// 加性校验。**服务器卡 P0 频率上限的 vBIOS 源头之一**（矿卡 P104-100 =
+/// GP104 profiles 变体，实测样本在册）。
 pub fn patch_vp_p0_limits(
     img: &mut [u8],
     limits_mhz: [f64; 3],
@@ -766,11 +844,11 @@ pub fn patch_vp_p0_limits(
         .enumerate()
     {
         let off = p0.offset + fo;
-        let raw = (limits_mhz[i] * 2.0).round() as i64;
+        let raw = (limits_mhz[i] / 2.0).round() as i64;
         if !(0..=0xFFFF).contains(&raw) {
             let want = limits_mhz[i];
             return Err(Error::from(format!(
-                "vbios: P0 limit {want} MHz out of the u16 half-MHz domain"
+                "vbios: P0 limit {want} MHz out of the u16 (raw = MHz/2) domain"
             )));
         }
         let old_raw = u16::from_le_bytes([img[off], img[off + 1]]);
@@ -784,13 +862,77 @@ pub fn patch_vp_p0_limits(
         img[off..off + 2].copy_from_slice(&new_raw.to_le_bytes());
     }
     // 修复首个 legacy 镜像加性校验（VP 表位于 legacy 镜像内）。
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_first_legacy_checksum(img)?;
+    Ok(patches)
+}
+
+/// Turing+（Turing/Ampere/Ada）P0 profile 三档 limit 的**计划**：
+/// P0 profile（id 0x0F）的 limit_raw[3] 以 **`raw = MHz / 4`** 编码
+/// （解码 = raw × 4）。定位复用 [`find_vp_tables`]，**所有**带 profiles
+/// 的表都写（双镜像 ROM 的两份必须一致，否则驱动交叉校验 code 43）。
+/// T10 实测校准：P8 raw 161 → 644（NVML 645），P0 raw 397 → 1588
+/// （NVML 1590）；解码器旧的 `raw×2` 显示（322/794）是错的。
+/// **Pascal 走 `--pascal-p0`**（raw = MHz/2）。
+pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0LimitPatch>, Error> {
+    let tables = find_vp_tables(img);
+    let mut patches = Vec::new();
+    let mut saw_profiles = false;
+    let mut saw_turing = false;
+    for table in tables.iter().filter(|t| !t.profiles.is_empty()) {
+        saw_profiles = true;
+        if table.generation != VpGeneration::TuringPlus {
+            continue;
+        }
+        saw_turing = true;
+        let Some(p0) = table.profiles.iter().find(|p| p.id == 0x0F) else {
+            continue;
+        };
+        let field_off = table.generation.profile_field_offsets();
+        for (i, &fo) in [field_off[0], field_off[1], field_off[4]]
+            .iter()
+            .enumerate()
+        {
+            let off = p0.offset + fo;
+            let raw = (limits_mhz[i] / 4.0).round() as i64;
+            if !(0..=0xFFFF).contains(&raw) {
+                let want = limits_mhz[i];
+                return Err(Error::from(format!(
+                    "vbios: P0 limit {want} MHz out of the u16 (raw = MHz/4) domain"
+                )));
+            }
+            let old_raw = u16::from_le_bytes([img[off], img[off + 1]]);
+            patches.push(VpP0LimitPatch {
+                profile_offset: p0.offset,
+                field_offset: off,
+                old_raw,
+                new_raw: raw as u16,
+            });
+        }
+    }
+    if !saw_profiles {
+        return Err(Error::from("vbios: no VP profile array in any image"));
+    }
+    if !saw_turing {
+        return Err(Error::from(
+            "vbios: VP profile layout for this generation is Pascal; use --pascal-p0",
+        ));
+    }
+    if patches.is_empty() {
+        return Err(Error::from("vbios: no P0 (0x0F) profile in any VP table"));
+    }
+    Ok(patches)
+}
+
+/// Turing+ P0 profile 上限写：计划 + 写回 + 首个 legacy 镜像校验修复。
+pub fn patch_vp_p0_limits_turing(
+    img: &mut [u8],
+    limits_mhz: [f64; 3],
+) -> Result<Vec<VpP0LimitPatch>, Error> {
+    let patches = plan_vp_p0_limits(img, limits_mhz)?;
+    for p in &patches {
+        img[p.field_offset..p.field_offset + 2].copy_from_slice(&p.new_raw.to_le_bytes());
+    }
+    repair_first_legacy_checksum(img)?;
     Ok(patches)
 }
 
@@ -894,6 +1036,7 @@ fn parse_vp_table(
         };
         walked.push(VpProfile {
             id,
+            generation,
             offset,
             limit_raw: [
                 fields(field_off[0]),
@@ -1364,6 +1507,221 @@ pub fn find_perf_ptr_map(data: &[u8]) -> Result<PerfPtrMap, Error> {
         p_len,
         slots,
     })
+}
+
+// ── BIT C[2] CLK_DOMAIN 全局 V/F offset 范围门（Pascal/Turing/Ampere/Ada）──
+//
+// GV100 Tuner Studio v0.4 的 Plan A 解锁点：`c_ptrs[2]` 指向 Clock Domain
+// 表，entry[0] = GPCCLK MASTER，`entry+3/+5` = signed i16 MHz 的
+// freqDeltaMin/Max。stock `[0,0]` 时驱动不暴露运行时 V/F offset；改成
+// ±500 只打开范围，不改变频率本身（运行时仍由 SetPstates20 写 delta）。
+// Pascal 表头 v0x10/7B、行 9B；Turing v0x35/9B、行 11B。两者 delta
+// 字段偏移相同。
+
+/// CLK_DOMAIN 表的一行。非 master 行不存 delta 范围（`None`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockDomainGateRow {
+    pub index: usize,
+    pub entry_offset: usize,
+    /// entry+0 bit0：master 行（GPCCLK/XBAR/DRAM/... 各域的主行）。
+    pub master: bool,
+    pub flags: u8,
+    pub minimum_mhz: Option<i16>,
+    pub maximum_mhz: Option<i16>,
+}
+
+/// `BIT_C[2]` Clock Domain 表 + entry[0]（GPCCLK MASTER）的 offset 范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockDomainGate {
+    /// 表绝对偏移。
+    pub table_offset: usize,
+    /// legacy 镜像基址（slot 指针的 rebase 基）。
+    pub image_offset: usize,
+    pub version: u8,
+    pub header_size: usize,
+    pub entry_size: usize,
+    pub entry_count: usize,
+    /// entry[0] 的 flags 字节（GV100 工具要求 == 1）。
+    pub master_flags: u8,
+    /// entry[0] `freqDeltaMin` / `freqDeltaMax` 绝对偏移。
+    pub minimum_offset: usize,
+    pub maximum_offset: usize,
+    pub minimum_mhz: i16,
+    pub maximum_mhz: i16,
+    pub rows: Vec<ClockDomainGateRow>,
+}
+
+/// 定位 `BIT_C[2]` CLK_DOMAIN 表（只读）。表不存在/形状不认识返回
+/// `Ok(None)`；指针越界或头部自相矛盾返回错误（fail closed）。
+pub fn find_clock_domain_gate(data: &[u8]) -> Result<Option<ClockDomainGate>, Error> {
+    let Some(img) = find_image_base(data) else {
+        return Ok(None);
+    };
+    let Some(sig) = find_bit_signature(data, img) else {
+        return Ok(None);
+    };
+    let entries = bit_entries(data, sig, img)?;
+    let Some(c) = entries.iter().find(|e| e.id == b'C') else {
+        return Ok(None);
+    };
+    if usize::from(c.len) < 12 {
+        return Ok(None);
+    }
+    let r = Reader { data };
+    let ctab = img + usize::from(c.offset);
+    let target = r.u32(ctab + 8)?;
+    if target == 0 {
+        return Ok(None);
+    }
+    let (pc_end, gap) = efi_gap_after_pc(data, img);
+    let raw = img + usize::try_from(target).map_err(|_| Error::from("clock gate: bad pointer"))?;
+    let table_offset = if raw > pc_end.saturating_sub(1) {
+        raw.checked_add(gap)
+            .ok_or_else(|| Error::from("clock gate: pointer overflow"))
+    } else {
+        Ok(raw)
+    }?;
+    let header = data
+        .get(table_offset..table_offset + 4)
+        .ok_or_else(|| Error::from("clock gate: table header outside image"))?;
+    let (version, header_size, entry_size, entry_count) = (
+        header[0],
+        usize::from(header[1]),
+        usize::from(header[2]),
+        usize::from(header[3]),
+    );
+    // Pascal v0x10 / Turing v0x35 / Ampere-Ada v0x40；entry 至少覆盖
+    // flags+2×i16（+3/+5）。
+    if !matches!(version, 0x10 | 0x35 | 0x40)
+        || header_size < 4
+        || entry_size < 9
+        || entry_count == 0
+    {
+        return Ok(None);
+    }
+    let end = table_offset
+        .checked_add(header_size)
+        .and_then(|v| v.checked_add(entry_size.checked_mul(entry_count)?))
+        .ok_or_else(|| Error::from("clock gate: table size overflow"))?;
+    if end > data.len() {
+        return Ok(None);
+    }
+    let entry0 = table_offset + header_size;
+    let master_flags = data[entry0];
+    if master_flags & 1 == 0 {
+        return Ok(None);
+    }
+    let minimum_offset = entry0 + 3;
+    let maximum_offset = entry0 + 5;
+    let minimum_mhz = i16::from_le_bytes(
+        data[minimum_offset..minimum_offset + 2]
+            .try_into()
+            .map_err(|_| Error::from("clock gate: truncated minimum"))?,
+    );
+    let maximum_mhz = i16::from_le_bytes(
+        data[maximum_offset..maximum_offset + 2]
+            .try_into()
+            .map_err(|_| Error::from("clock gate: truncated maximum"))?,
+    );
+    let mut rows = Vec::with_capacity(entry_count);
+    for index in 0..entry_count {
+        let entry_offset = entry0 + index * entry_size;
+        let flags = data[entry_offset];
+        let master = flags & 1 != 0;
+        let (minimum_mhz, maximum_mhz) = if master {
+            (
+                Some(i16::from_le_bytes(
+                    data[entry_offset + 3..entry_offset + 5]
+                        .try_into()
+                        .map_err(|_| Error::from("clock gate: truncated minimum"))?,
+                )),
+                Some(i16::from_le_bytes(
+                    data[entry_offset + 5..entry_offset + 7]
+                        .try_into()
+                        .map_err(|_| Error::from("clock gate: truncated maximum"))?,
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        rows.push(ClockDomainGateRow {
+            index,
+            entry_offset,
+            master,
+            flags,
+            minimum_mhz,
+            maximum_mhz,
+        });
+    }
+    Ok(Some(ClockDomainGate {
+        table_offset,
+        image_offset: img,
+        version,
+        header_size,
+        entry_size,
+        entry_count,
+        master_flags,
+        minimum_offset,
+        maximum_offset,
+        minimum_mhz,
+        maximum_mhz,
+        rows,
+    }))
+}
+
+/// `BIT_C[2]` GPCCLK delta range 的写入计划（Pascal v0x10 / Turing
+/// v0x35 / Ampere-Ada v0x40 共用 entry+3/+5 的 i16 MHz 字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockDomainGatePatch {
+    pub table_offset: usize,
+    pub row: usize,
+    pub flags: u8,
+    pub minimum_offset: usize,
+    pub maximum_offset: usize,
+    pub old_min_mhz: i16,
+    pub old_max_mhz: i16,
+    pub new_min_mhz: i16,
+    pub new_max_mhz: i16,
+}
+
+/// 定位并校验写入计划（不写字节）。
+pub fn plan_clock_domain_gate(
+    data: &[u8],
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockDomainGatePatch, Error> {
+    let gate = find_clock_domain_gate(data)?.ok_or_else(|| {
+        Error::from("vbios: BIT_C[2] CLK_DOMAIN GPCCLK gate not found (v0x10/v0x35/v0x40)")
+    })?;
+    if min_mhz > max_mhz {
+        return Err(Error::from(format!(
+            "vbios: vf-offset-range MIN ({min_mhz}) > MAX ({max_mhz})"
+        )));
+    }
+    Ok(ClockDomainGatePatch {
+        table_offset: gate.table_offset,
+        row: 0,
+        flags: gate.master_flags,
+        minimum_offset: gate.minimum_offset,
+        maximum_offset: gate.maximum_offset,
+        old_min_mhz: gate.minimum_mhz,
+        old_max_mhz: gate.maximum_mhz,
+        new_min_mhz: min_mhz,
+        new_max_mhz: max_mhz,
+    })
+}
+
+/// 写 `freqDeltaMin/Max` 两个 i16，只修包含该字段的那一个镜像的校验。
+pub fn patch_clock_domain_gate(
+    img: &mut [u8],
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockDomainGatePatch, Error> {
+    let p = plan_clock_domain_gate(img, min_mhz, max_mhz)?;
+    img[p.minimum_offset..p.minimum_offset + 2].copy_from_slice(&min_mhz.to_le_bytes());
+    img[p.maximum_offset..p.maximum_offset + 2].copy_from_slice(&max_mhz.to_le_bytes());
+    crate::vbios::image_chain::repair_checksum_containing(img, p.minimum_offset)?;
+    Ok(p)
 }
 
 // ── Falcon ucode 表（BIT 'p' v2/len4；kepler-ada hexpat 完整布局）────────
@@ -3823,9 +4181,10 @@ mod tests {
             .expect("P0 profile");
         let before = p0.limit_raw;
 
-        // P0 三档 → 1910.5 MHz（半 MHz = 3821）。
+        // P0 三档 → 1910 MHz（raw = MHz/2 = 955；旧 ×2 编码会写 3820，
+        // 解码成 7640 MHz）。
         let mut img = d0.clone();
-        let patches = patch_vp_p0_limits(&mut img, [1910.5, 1910.5, 1910.5]).expect("patch");
+        let patches = patch_vp_p0_limits(&mut img, [1910.0, 1910.0, 1910.0]).expect("patch");
         assert_eq!(patches.len(), 3);
 
         let after_tables = find_vp_tables(&img);
@@ -3839,9 +4198,10 @@ mod tests {
             .expect("P0 after");
         for (b, p) in before.iter().zip(patches.iter()) {
             assert_eq!(p.old_raw, *b);
-            assert_eq!(p.new_raw, 3821);
+            assert_eq!(p.new_raw, 955);
         }
-        assert_eq!(after.limit_raw, [3821; 3]);
+        assert_eq!(after.limit_raw, [955; 3]);
+        assert_eq!(after.limit_mhz(), [1910.0; 3]);
         assert_eq!(after.mem_short_raw, p0.mem_short_raw);
         assert_eq!(after.mem_long_raw, p0.mem_long_raw);
 
@@ -3852,6 +4212,94 @@ mod tests {
         let end = (base + size).min(img.len());
         let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
         assert_eq!(sum, 0, "image checksum must stay zero after patch");
+    }
+
+    /// P100/GP100 真 ROM：`BIT_C[2]` CLK_DOMAIN 门与 GV100 工具同构
+    /// （v0x10、header 7、entry 9、10 行、entry[0]=GPCCLK MASTER），
+    /// stock `freqDeltaMin/Max = [0,0]`。
+    #[test]
+    fn p100_clock_domain_gate_when_present() {
+        const P100: &str = "../../nvoc/reverse/VBIOS/P100_GP100_86.00.3b.00.05_10DE_15FA.rom";
+        let Ok(d) = std::fs::read(P100) else {
+            eprintln!("skip: {P100} not present");
+            return;
+        };
+        let gate = find_clock_domain_gate(&d)
+            .expect("P100 clock gate parse")
+            .expect("P100 clock gate present");
+        assert_eq!(gate.version, 0x10);
+        assert_eq!(gate.header_size, 7);
+        assert_eq!(gate.entry_size, 9);
+        assert_eq!(gate.entry_count, 10);
+        assert_eq!(gate.master_flags & 1, 1);
+        assert_eq!((gate.minimum_mhz, gate.maximum_mhz), (0, 0));
+        assert_eq!(gate.table_offset, 0x80BF);
+        assert_eq!(gate.minimum_offset, 0x80C9);
+        assert_eq!(gate.maximum_offset, 0x80CB);
+        assert_eq!(gate.rows.len(), 10);
+        assert!(gate.rows[0].master);
+        assert_eq!(
+            (gate.rows[0].minimum_mhz, gate.rows[0].maximum_mhz),
+            (Some(0), Some(0))
+        );
+        // T10（TU102 v0x35）也走同一只读定位器。
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        if let Ok(t10) = std::fs::read(T10) {
+            let g = find_clock_domain_gate(&t10)
+                .expect("T10 clock gate parse")
+                .expect("T10 clock gate present");
+            assert_eq!(g.version, 0x35);
+            assert_eq!((g.entry_size, g.entry_count), (11, 10));
+            assert_eq!((g.minimum_mhz, g.maximum_mhz), (0, 0));
+        }
+    }
+
+    /// P100 门控写入：只改 GPC 的 4 个值字节 + legacy 镜像校验；不碰
+    /// 链尾 0x70 镜像（其二级校验在 0x3DDFF，末字节不是校验）。
+    #[test]
+    fn p100_clock_domain_gate_patch_when_present() {
+        const P100: &str = "../../nvoc/reverse/VBIOS/P100_GP100_86.00.3b.00.05_10DE_15FA.rom";
+        let Ok(d) = std::fs::read(P100) else {
+            eprintln!("skip: {P100} not present");
+            return;
+        };
+        let mut img = d.clone();
+        let p = patch_clock_domain_gate(&mut img, -300, 300).expect("P100 gate patch");
+        assert_eq!(p.table_offset, 0x80BF);
+        assert_eq!(p.minimum_offset, 0x80C9);
+        assert_eq!(p.maximum_offset, 0x80CB);
+        assert_eq!((p.old_min_mhz, p.old_max_mhz), (0, 0));
+        assert_eq!((p.new_min_mhz, p.new_max_mhz), (-300, 300));
+        assert_eq!(
+            i16::from_le_bytes(img[0x80C9..0x80CB].try_into().unwrap()),
+            -300
+        );
+        assert_eq!(
+            i16::from_le_bytes(img[0x80CB..0x80CD].try_into().unwrap()),
+            300
+        );
+        let g = find_clock_domain_gate(&img)
+            .expect("reparse")
+            .expect("gate still present");
+        assert_eq!((g.minimum_mhz, g.maximum_mhz), (-300, 300));
+        // legacy 镜像 0xA00..0xFE00：sum 归零，只多改 0xFDFF 校验字节。
+        assert_eq!(
+            img[0xA00..0xFE00]
+                .iter()
+                .fold(0u8, |a, &x| a.wrapping_add(x)),
+            0
+        );
+        let changed: Vec<usize> = d
+            .iter()
+            .zip(img.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(changed, vec![0x80C9, 0x80CA, 0x80CB, 0x80CC, 0xFDFF]);
+        // 链尾 0x70 镜像的二级校验与末字节保持 stock。
+        assert_eq!(img[0x3DDFF], d[0x3DDFF]);
+        assert_eq!(img[0x41A00 - 1], d[0x41A00 - 1]);
     }
 
     /// 构造一个最小合成 vBIOS：BIT 目录 + P 表 + perf/boost/vmap，
@@ -4097,6 +4545,48 @@ mod tests {
     }
 
     #[test]
+    fn vp_turing_plus_ladder_plan() {
+        let d = synthetic_vp_h(0x13);
+        let table = &find_vp_tables(&d)[0];
+        assert_eq!(table.generation, VpGeneration::TuringPlus);
+        let max = table
+            .entries
+            .iter()
+            .map(|e| e.freq_mhz())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(max, 1911.0);
+
+        let patches = plan_vp_ladder_max(&d, 2000.0).expect("plan");
+        assert_eq!(patches.len(), 1);
+        let p = &patches[0];
+        assert_eq!(p.entry_offset, table.entries[2].offset);
+        assert_eq!(p.old_raw, table.entries[2].raw);
+        assert_eq!(p.old_mhz, 1911.0);
+        assert_eq!(p.new_mhz, 2000.0);
+        // 两份 14 位 MHz 副本必须相等；bit15 属于高副本，不是旗标。
+        assert_eq!(p.new_raw & 0x3FFF, 2000);
+        assert_eq!((p.new_raw >> 14) & 0x3FFF, 2000);
+        assert_eq!(p.new_raw, 2000 | (2000 << 14));
+        assert_eq!(p.new_raw & 0xF000_0000, 0);
+
+        // 副本外的 bits[28:31] 保留（bit31 旗标模拟）。
+        let mut flagged = d.clone();
+        let off = table.entries[2].offset;
+        let raw = u32::from_le_bytes(flagged[off..off + 4].try_into().unwrap());
+        flagged[off..off + 4].copy_from_slice(&(raw | 0x8000_0000).to_le_bytes());
+        let p = &plan_vp_ladder_max(&flagged, 2000.0).expect("plan")[0];
+        assert_eq!(p.new_raw & 0xF000_0000, 0x8000_0000);
+        assert_eq!(p.new_raw & 0x3FFF, 2000);
+        assert_eq!((p.new_raw >> 14) & 0x3FFF, 2000);
+
+        // Pascal 走定点车道；0/16384 在 14 位域外。
+        let pascal = synthetic_vp_h(0x10);
+        assert!(plan_vp_ladder_max(&pascal, 2000.0).is_err());
+        assert!(plan_vp_ladder_max(&d, 0.0).is_err());
+        assert!(plan_vp_ladder_max(&d, 16384.0).is_err());
+    }
+
+    #[test]
     fn vp_rejects_random_bytes() {
         // 全 0xFF / 全 0x00 / 随机小文件均不伪命中
         assert!(find_vp_tables(&[0xFF; 0x1000]).is_empty());
@@ -4282,6 +4772,174 @@ mod tests {
             (by_name("L2C").min_mhz_x2, by_name("L2C").max_mhz_x2),
             (1152, 1702)
         );
+    }
+
+    /// T10（TU102，本仓语料）真实 ladder：1590 顶点 → 1600 的双副本
+    /// 编码回归。**bit15 是高副本 bit1，不是旗标**：旧掩码
+    /// `raw & 0x8000_8000` 会得 0x01908640（高副本 1602）；正确值是
+    /// 0x01900640（两份 14 位都 1600）。
+    #[test]
+    fn vp_t10_real_ladder_plan_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let table = find_vp_tables(&d)
+            .into_iter()
+            .find(|t| t.generation == VpGeneration::TuringPlus && !t.entries.is_empty())
+            .expect("T10 Turing+ VP table");
+        let freqs: Vec<f64> = table.entries.iter().map(|e| e.freq_mhz()).collect();
+        assert_eq!(freqs, vec![1065.0, 1590.0, 1065.0, 1395.0]);
+
+        let ladder_plan = plan_vp_ladder_max(&d, 1600.0).expect("plan");
+        // 双镜像两份 VP ladder 都写（只写一份会 range 不动/交叉校验 code 43）。
+        assert_eq!(ladder_plan.len(), 2);
+        let p = &ladder_plan[0];
+        assert_eq!(p.old_raw, 0x018d_8636);
+        assert_eq!(p.new_raw, 0x0190_0640);
+        assert_ne!(p.new_raw, 0x0190_8640); // the bit15-preserving bug
+        assert_eq!(ladder_plan[1].old_raw, 0x018d_8636);
+        assert_eq!(ladder_plan[1].new_raw, 0x0190_0640);
+        assert_ne!(ladder_plan[1].entry_offset, p.entry_offset);
+
+        // Profile limits: Turing+ ×4 (T10 P8 161→644 ≈ NVML 645,
+        // P0 397→1588 ≈ NVML 1590). The decoder's old ×2 was half.
+        let p0 = table
+            .profiles
+            .iter()
+            .find(|p| p.id == 0x0F)
+            .expect("P0 profile");
+        assert_eq!(p0.limit_raw, [397, 378, 367]);
+        assert_eq!(p0.limit_mhz(), [1588.0, 1512.0, 1468.0]);
+        let p8 = table
+            .profiles
+            .iter()
+            .find(|p| p.id == 0x07)
+            .expect("P8 profile");
+        assert_eq!(p8.limit_raw, [161, 150, 146]);
+        assert_eq!(p8.limit_mhz(), [644.0, 600.0, 584.0]);
+
+        let plan = plan_vp_p0_limits(&d, [1700.0, 1650.0, 1600.0]).expect("p0 plan");
+        // 双镜像两份 profile 都写（3 档 × 2 份）。
+        assert_eq!(plan.len(), 6);
+        let chosen: Vec<_> = plan
+            .iter()
+            .filter(|p| p.profile_offset == p0.offset)
+            .collect();
+        assert_eq!(chosen.len(), 3);
+        assert_eq!(chosen[0].field_offset, p0.offset + 9);
+        assert_eq!(chosen[1].field_offset, p0.offset + 15);
+        assert_eq!(chosen[2].field_offset, p0.offset + 39);
+        // raw = MHz / 4（旧 ×4 编码写 6800/6600/6400 = 解码 27200/26400/25600）。
+        assert_eq!(
+            chosen.iter().map(|p| p.new_raw).collect::<Vec<_>>(),
+            vec![425, 413, 400]
+        );
+        assert_eq!(
+            chosen.iter().map(|p| p.old_raw).collect::<Vec<_>>(),
+            vec![397, 378, 367]
+        );
+
+        let mut ladder_copy = d.clone();
+        let patches = patch_vp_ladder_max(&mut ladder_copy, 1600.0).expect("write");
+        assert_eq!(patches.len(), 2);
+        for p in &patches {
+            let off = p.entry_offset;
+            assert_eq!(
+                u32::from_le_bytes(ladder_copy[off..off + 4].try_into().unwrap()),
+                0x0190_0640
+            );
+        }
+        // 关键回归：VP 表在中间 NPDS 镜像里，patch 后必须修**每个**镜像的
+        // 校验，而不是只修最后字节（旧实现只修最后一个镜像 → code 43）。
+        assert_all_image_checksums_zero(&ladder_copy);
+
+        // 现场 `vbios` 值 = 单 bank 切片（完整 dump 的 0x4600..0x51400）：
+        // 只含一份 VP 表；整镜像车道写入的就是这个形态。
+        let live = &d[0x4600..0x51400];
+        let mut live_copy = live.to_vec();
+        let live_patches = patch_vp_ladder_max(&mut live_copy, 1610.0).expect("live write");
+        assert_eq!(live_patches.len(), 1);
+        assert_eq!(live_patches[0].new_raw, 0x0192_864a);
+        assert_eq!(
+            u32::from_le_bytes(
+                live_copy[live_patches[0].entry_offset..live_patches[0].entry_offset + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x0192_864a
+        );
+        assert_all_image_checksums_zero(&live_copy);
+        // 旧实现把末尾镜像检查字节改成 0xEA、中间 NPDS 仍坏；正确实现只动
+        // 中间镜像自己的校验字节（0x50→0x37），末尾镜像保持 0x03。
+        assert_eq!(live_copy[0x4B3FF], 0x37);
+        assert_eq!(live_copy[0x4CDFF], 0x03);
+        // 整文件指纹：与逐镜像修复的参考输出一致（防止修错镜像/多改字节）。
+        assert_eq!(
+            crate::vbios::diff::sha256_hex(&live_copy),
+            "4e6dcb7a0b4a4907a65e16da7c69ea2ca3225e9909d02b487012159623102af3"
+        );
+
+        // 现场失败组合：2250 ladder + 2200/2100/2000 P0（旧编码 ×4 写坏，
+        // 且双表/校验坏）。新管线必须全镜像校验干净。
+        let mut combo = live.to_vec();
+        patch_vp_ladder_max(&mut combo, 2250.0).expect("combo ladder");
+        let combo_p0 =
+            patch_vp_p0_limits_turing(&mut combo, [2200.0, 2100.0, 2000.0]).expect("combo p0");
+        assert_eq!(
+            combo_p0.iter().map(|p| p.new_raw).collect::<Vec<_>>(),
+            vec![550, 525, 500]
+        );
+        assert_all_image_checksums_zero(&combo);
+
+        // P0 写入要配 ladder ≥ 1700（这里 1710），否则 profile 上限高于
+        // V/F 顶点；raw 425/413/400 解码 = 1700/1652/1600（4 MHz 粒度）。
+        let mut p0_copy = d.clone();
+        patch_vp_ladder_max(&mut p0_copy, 1710.0).expect("ladder first");
+        let written =
+            patch_vp_p0_limits_turing(&mut p0_copy, [1700.0, 1650.0, 1600.0]).expect("p0 write");
+        assert_eq!(written.len(), 6);
+        for p in &written {
+            assert_eq!(
+                u16::from_le_bytes(
+                    p0_copy[p.field_offset..p.field_offset + 2]
+                        .try_into()
+                        .unwrap()
+                ),
+                p.new_raw
+            );
+        }
+        let after_tables = find_vp_tables(&p0_copy);
+        for t in after_tables.iter().filter(|t| !t.profiles.is_empty()) {
+            if let Some(after_p0) = t.profiles.iter().find(|p| p.id == 0x0F) {
+                assert_eq!(after_p0.limit_mhz(), [1700.0, 1652.0, 1600.0]);
+            }
+        }
+        assert_all_image_checksums_zero(&p0_copy);
+        assert!(plan_vp_ladder_max(&d, 16384.0).is_err());
+    }
+
+    /// 链上每个 PCIR/NPDS 镜像都必须满足加性和 ≡ 0。用 `checksum_images`
+    /// 而不是裸 `scan_images`：完整 dump 末尾可能有游离 NPDS（T10
+    /// `0xf2e00`），其末字节不是校验。
+    fn assert_all_image_checksums_zero(img: &[u8]) {
+        let (_, _, issues) = crate::vbios::image_chain::scan_images(img);
+        assert!(issues.is_empty(), "image chain issues: {issues:?}");
+        let images = crate::vbios::image_chain::checksum_images(img);
+        let mut n = 0usize;
+        for im in &images {
+            let sum = img[im.start..im.end]
+                .iter()
+                .fold(0u8, |a, &x| a.wrapping_add(x));
+            assert_eq!(
+                sum, 0,
+                "image {:#x}..{:#x} (type {:#x}) checksum broken",
+                im.start, im.end, im.image_type
+            );
+            n += 1;
+        }
+        assert!(n >= 2, "expected a full image chain, got {n} images");
     }
 
     /// Turing+ 阶梯解码 = 低 14 位直存 MHz（&0x3FFF）：2070 点值

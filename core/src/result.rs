@@ -1069,6 +1069,8 @@ pub struct VbiosOverrideApply {
     /// 写入 `vbios` 前清掉的 romOverride 片段数（仿 vix：整镜像车道与
     /// 片段车道不能叠加以免片段 patch 污染新镜像基线）。
     pub cleared_romoverride: usize,
+    /// `--dry-run` 时回传构建好的完整镜像（不写注册表）；正常写入为 None。
+    pub image: Option<Vec<u8>>,
     pub restart_hint: String,
 }
 

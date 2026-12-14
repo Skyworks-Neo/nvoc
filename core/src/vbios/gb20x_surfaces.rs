@@ -579,16 +579,9 @@ pub struct ThermalTempPatch {
     pub writes: Vec<(usize, i16, i16)>,
 }
 
-/// 修复首个 legacy 镜像加性校验（patch 车道共用收尾）。
+/// 修复链上每个 PCIR/NPDS 镜像的加性校验（patch 车道共用收尾）。
 fn repair_legacy_image_checksum(img: &mut [u8]) -> Result<(), Error> {
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
-    Ok(())
+    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
 }
 
 /// GB20x 热策略温度墙写：条目 `entry_index` 的三温度（1/32 ℃ i16 LE，
@@ -1770,12 +1763,21 @@ mod tests {
         let (_, cls_after) = factory_clocks(&img, &layout).expect("ok").expect("present");
         assert_eq!(cls_after[ci].khz, 2_100_000);
 
-        // 镜像加性校验归零。
-        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
-        let size =
-            (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-        let end = (base + size).min(img.len());
-        let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-        assert_eq!(sum, 0, "image checksum must stay zero after patch");
+        // 链上每个 PCIR/NPDS 镜像的加性校验归零（GB20x 完整 dump 带前缀，
+        // 不能拿 base..文件尾的整段和来判）。
+        let (_, _, issues) = crate::vbios::image_chain::scan_images(&img);
+        assert!(issues.is_empty(), "image chain issues: {issues:?}");
+        let images = crate::vbios::image_chain::checksum_images(&img);
+        assert!(!images.is_empty());
+        for im in &images {
+            let sum = img[im.start..im.end]
+                .iter()
+                .fold(0u8, |a, &x| a.wrapping_add(x));
+            assert_eq!(
+                sum, 0,
+                "image {:#x}..{:#x} checksum must stay zero after patch",
+                im.start, im.end
+            );
+        }
     }
 }

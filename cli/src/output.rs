@@ -101,6 +101,168 @@ pub(super) fn render_command_output(command: Command, output: &Value) -> Vec<Str
     }
 }
 
+/// Human output for `diff-vbios`: side-by-side header (size/SHA256/prefix/
+/// suffix), each side's PCIR/NPDS image chain with checksum verdict, then
+/// every byte-diff run (`-`/`+` hex, image index, CHECKSUM-BYTE marker).
+/// The debug view for the whole-image `vbios` lane: a run that lands on a
+/// checksum byte or leaves an image BAD is immediately visible.
+pub(super) fn format_vbios_diff(output: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let text = |key: &str| output.get(key).and_then(Value::as_str).unwrap_or("-");
+    let num = |key: &str| output.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let left_path = text("left_path");
+    let right_path = text("right_path");
+    let left_len = num("left_len");
+    let right_len = num("right_len");
+    lines.push(format!(
+        "Left : {left_path} ({left_len} bytes, sha256 {})",
+        text("left_sha256")
+    ));
+    lines.push(format!(
+        "Right: {right_path} ({right_len} bytes, sha256 {})",
+        text("right_sha256")
+    ));
+    if left_len != right_len {
+        lines.push(format!(
+            "Size delta: {:+} bytes (left {} / right {})",
+            right_len as i64 - left_len as i64,
+            left_len,
+            right_len
+        ));
+    }
+    lines.push(format!(
+        "Common prefix: {} bytes; common suffix: {} bytes",
+        num("common_prefix_len"),
+        num("common_suffix_len")
+    ));
+
+    for (label, key) in [("Left", "left_images"), ("Right", "right_images")] {
+        let Some(images) = output.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if images.is_empty() {
+            continue;
+        }
+        lines.push(format!("{label} image chain:"));
+        for im in images {
+            let index = im.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let kind = im.get("kind").and_then(Value::as_str).unwrap_or("?");
+            let image_type = im.get("image_type").and_then(Value::as_u64).unwrap_or(0);
+            let start = im.get("start").and_then(Value::as_u64).unwrap_or(0);
+            let end = im.get("end").and_then(Value::as_u64).unwrap_or(0);
+            let ok = im
+                .get("checksum_ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            lines.push(format!(
+                "  #{index} {kind} type {image_type:#04x} {start:#x}..{end:#x}  checksum {}",
+                if ok { "ok" } else { "BAD" }
+            ));
+        }
+    }
+
+    let runs = output
+        .get("runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let runs_total = num("runs_total") as usize;
+    if runs.is_empty() {
+        lines.push("Result: IDENTICAL".to_string());
+        return lines;
+    }
+    let truncated = runs_total > runs.len();
+    lines.push(format!(
+        "Differences: {runs_total} run(s){}",
+        if truncated {
+            format!(" (showing first {})", runs.len())
+        } else {
+            String::new()
+        }
+    ));
+    for run in &runs {
+        let offset = run.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let len = run.get("len").and_then(Value::as_u64).unwrap_or(0);
+        let mut notes = Vec::new();
+        match (
+            run.get("left_image").and_then(Value::as_u64),
+            run.get("right_image").and_then(Value::as_u64),
+        ) {
+            (Some(l), Some(r)) if l == r => notes.push(format!("image #{l}")),
+            (Some(l), Some(r)) => notes.push(format!("left image #{l} / right image #{r}")),
+            (Some(l), None) => notes.push(format!("left image #{l} only")),
+            (None, Some(r)) => notes.push(format!("right image #{r} only")),
+            (None, None) => {}
+        }
+        if run
+            .get("left_checksum_byte")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || run
+                .get("right_checksum_byte")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            notes.push("CHECKSUM-BYTE".to_string());
+        }
+        lines.push(format!(
+            "  {offset:#x}..{:#x} ({len} B){}",
+            offset + len,
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", notes.join(", "))
+            }
+        ));
+        let left_hex = run.get("left_hex").and_then(Value::as_str).unwrap_or("");
+        let right_hex = run.get("right_hex").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!(
+            "    - {}",
+            if left_hex.is_empty() {
+                "(absent)"
+            } else {
+                left_hex
+            }
+        ));
+        lines.push(format!(
+            "    + {}",
+            if right_hex.is_empty() {
+                "(absent)"
+            } else {
+                right_hex
+            }
+        ));
+        if len == 4 && left_hex.len() == 8 && right_hex.len() == 8 {
+            let le = |hex: &str| {
+                let byte = |i: usize| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+                u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)])
+            };
+            lines.push(format!(
+                "    u32 LE: {:#010x} -> {:#010x}",
+                le(left_hex),
+                le(right_hex)
+            ));
+        }
+        if run
+            .get("hex_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            lines.push(
+                "    (hex truncated; use --json for offsets and re-diff a narrowed range)"
+                    .to_string(),
+            );
+        }
+    }
+    if truncated {
+        lines.push(format!(
+            "  ... {} more run(s); raise --max-runs or use --json",
+            runs_total - runs.len()
+        ));
+    }
+    lines
+}
+
 /// Human output for `get-info`: promotes the NVAPI interface version
 /// (`NvAPI_GetInterfaceVersionString`, e.g. "R580") to a banner directly
 /// under the per-GPU "ok" marker — it marks which API generation the
@@ -842,16 +1004,20 @@ fn format_vp_ladder_table(output: &Value) -> Vec<String> {
             .map(|p| {
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("?");
                 let l1 = p.get("limit1_mhz").and_then(Value::as_f64).unwrap_or(0.0);
+                let l2 = p.get("limit2_mhz").and_then(Value::as_f64).unwrap_or(0.0);
                 let l3 = p.get("limit3_mhz").and_then(Value::as_f64).unwrap_or(0.0);
                 match p.get("pstate").and_then(Value::as_str) {
-                    Some(ps) => format!("{id}({ps}) {l1:.0}/{l3:.0}"),
-                    None => format!("{id} {l1:.0}/{l3:.0}"),
+                    Some(ps) => format!("{id}({ps}) {l1:.0}/{l2:.0}/{l3:.0}"),
+                    None => format!("{id} {l1:.0}/{l2:.0}/{l3:.0}"),
                 }
             })
             .collect();
         if !items.is_empty() {
             lines.push(nvoc_cli_common::color::stylize(
-                &format!("    profiles (limit1/limit3 MHz): {}", items.join(", ")),
+                &format!(
+                    "    profiles (limit1/limit2/limit3 MHz): {}",
+                    items.join(", ")
+                ),
                 false,
             ));
         }
@@ -1009,6 +1175,42 @@ fn push_structural_sections(output: &Value, lines: &mut Vec<String>) {
             &format!("    structural: {status}"),
             false,
         ));
+    }
+    // BIT_C[2] CLK_DOMAIN 全局 V/F offset 范围门。
+    if let Some(g) = st.get("clock_domain_gate") {
+        let ver = g.get("version").and_then(Value::as_str).unwrap_or("?");
+        let hdr = g.get("header_size").and_then(Value::as_u64).unwrap_or(0);
+        let esz = g.get("entry_size").and_then(Value::as_u64).unwrap_or(0);
+        let cnt = g.get("entry_count").and_then(Value::as_u64).unwrap_or(0);
+        let min = g.get("minimum_mhz").and_then(Value::as_i64).unwrap_or(0);
+        let max = g.get("maximum_mhz").and_then(Value::as_i64).unwrap_or(0);
+        let min_off = g.get("minimum_offset").and_then(Value::as_u64).unwrap_or(0);
+        let closed = if min == 0 && max == 0 {
+            " — range closed (runtime offsets disabled)"
+        } else {
+            ""
+        };
+        lines.push(nvoc_cli_common::color::stylize(
+            &format!(
+                "    clock-domain gate: BIT_C[2] {ver} hdr={hdr} row={esz}B n={cnt} | GPCCLK[0] deltaMin/Max = {min}/{max} MHz @ 0x{min_off:X}{closed}"
+            ),
+            false,
+        ));
+        if let Some(rows) = g.get("rows").and_then(Value::as_array) {
+            for row in rows {
+                if row.get("master").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let index = row.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let entry = row.get("entry_offset").and_then(Value::as_u64).unwrap_or(0);
+                let rmin = row.get("minimum_mhz").and_then(Value::as_i64).unwrap_or(0);
+                let rmax = row.get("maximum_mhz").and_then(Value::as_i64).unwrap_or(0);
+                lines.push(nvoc_cli_common::color::stylize(
+                    &format!("      row {index} master [{rmin},{rmax}] MHz @ 0x{entry:X}"),
+                    false,
+                ));
+            }
+        }
     }
     // 3x 世代表（Turing/Ampere/Ada）。
     if let Some(t) = st.get("tables_v3") {
@@ -5757,8 +5959,8 @@ mod tests {
             "table_count": 1,
             "mem_clock_ddr_mhz": 4004,
             "profiles": [
-                {"id": "0x07", "pstate": "P8", "limit1_mhz": 1320.0, "limit3_mhz": 1240.0},
-                {"id": "0x0f", "pstate": "P0", "limit1_mhz": 1911.0, "limit3_mhz": 1811.0}
+                {"id": "0x07", "pstate": "P8", "limit1_mhz": 1320.0, "limit2_mhz": 1280.0, "limit3_mhz": 1240.0},
+                {"id": "0x0f", "pstate": "P0", "limit1_mhz": 1911.0, "limit2_mhz": 1861.0, "limit3_mhz": 1811.0}
             ],
             "footers": [
                 {"id": "0x0f", "pstate": "P0", "mem_clock_mhz": 2002, "mem_clock_ddr_mhz": 4004}
@@ -5791,8 +5993,11 @@ mod tests {
         assert!(text.contains("Freq"), "{text}");
         assert!(!text.contains("V_min"), "{text}");
         assert!(text.contains("1911.0"), "{text}");
-        assert!(text.contains("profiles (limit1/limit3 MHz)"), "{text}");
-        assert!(text.contains("0x0f(P0) 1911/1811"), "{text}");
+        assert!(
+            text.contains("profiles (limit1/limit2/limit3 MHz)"),
+            "{text}"
+        );
+        assert!(text.contains("0x0f(P0) 1911/1861/1811"), "{text}");
         assert!(text.contains("mem clock (DDR): 4004 MHz"), "{text}");
         assert!(
             text.contains("footers (DRAM/DDR MHz): 0x0f(P0) 2002/4004"),
@@ -6952,5 +7157,82 @@ mod tests {
         assert!(!text.contains("(SYS)"), "{text}");
         assert!(!text.contains("(HOST)"), "{text}");
         assert!(!text.contains("MSD"), "{text}");
+    }
+
+    #[test]
+    fn vbios_diff_renders_checksum_bad_and_checksum_byte() {
+        nvoc_cli_common::color::init(true);
+        let value = json!({
+            "left_path": "stock.rom",
+            "right_path": "patched.rom",
+            "left_len": 16,
+            "right_len": 16,
+            "left_sha256": "aa",
+            "right_sha256": "bb",
+            "common_prefix_len": 4,
+            "common_suffix_len": 0,
+            "left_images": [{
+                "index": 0, "start": 0, "end": 16, "kind": "PCIR",
+                "image_type": 0, "checksum_ok": true
+            }],
+            "right_images": [{
+                "index": 0, "start": 0, "end": 16, "kind": "PCIR",
+                "image_type": 0, "checksum_ok": false
+            }],
+            "runs": [
+                {
+                    "offset": 8, "len": 1, "left_hex": "36", "right_hex": "4a",
+                    "hex_truncated": false, "left_image": 0, "right_image": 0,
+                    "left_checksum_byte": false, "right_checksum_byte": false
+                },
+                {
+                    "offset": 15, "len": 1, "left_hex": "03", "right_hex": "ea",
+                    "hex_truncated": false, "left_image": 0, "right_image": 0,
+                    "left_checksum_byte": true, "right_checksum_byte": true
+                }
+            ],
+            "runs_total": 2,
+        });
+        let text = format_vbios_diff(&value).join("\n");
+        assert!(text.contains("checksum BAD"), "{text}");
+        assert!(text.contains("CHECKSUM-BYTE"), "{text}");
+        assert!(text.contains("0x8..0x9"), "{text}");
+        assert!(text.contains("- 36"), "{text}");
+        assert!(text.contains("+ 4a"), "{text}");
+    }
+
+    #[test]
+    fn surface_patches_render_decoded_mhz_not_raw_khz() {
+        nvoc_cli_common::color::init(true);
+        let value = json!({
+            "mode": "file",
+            "surface_patches": [
+                {
+                    "source": "vp-p0",
+                    "offset": 175598,
+                    "offset_hex": "0x2ae2e",
+                    "old_raw": 397,
+                    "new_raw": 425,
+                    "old_mhz": 1588.0,
+                    "new_mhz": 1700.0,
+                },
+                {
+                    "source": "vp-ladder",
+                    "offset": 175715,
+                    "offset_hex": "0x2ae63",
+                    "old_raw": 26052150,
+                    "new_raw": 36866250,
+                    "old_mhz": 1590.0,
+                    "new_mhz": 2250.0,
+                },
+            ],
+        });
+        let text = super::render_command_output(Command::SetVbiosOverride, &value).join("\n");
+        assert!(text.contains("Surface Patches"), "{text}");
+        assert!(text.contains("Old MHz: 1588.0 MHz"), "{text}");
+        assert!(text.contains("New MHz: 1700.0 MHz"), "{text}");
+        assert!(text.contains("New MHz: 2250.0 MHz"), "{text}");
+        assert!(!text.contains("8.4 MHz"), "{text}");
+        assert!(!text.contains("36866.25 MHz"), "{text}");
     }
 }

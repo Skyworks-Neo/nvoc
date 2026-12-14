@@ -1247,13 +1247,7 @@ pub fn patch_voltage_wall_millivolts(
             img[*off..*off + 4].copy_from_slice(&uv.to_le_bytes());
         }
     }
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    crate::vbios::image_chain::repair_image_checksums(img)?;
     Ok(patches)
 }
 

@@ -13,6 +13,7 @@
 pub mod bitsubs;
 pub mod dcb;
 pub mod dcb_ext;
+pub mod diff;
 pub mod families;
 pub mod gb20x;
 pub mod gb20x_surfaces;

@@ -6163,6 +6163,79 @@ pub(crate) fn patch_wall_any_family(
     crate::vbios::tables_v3::patch_voltage_wall_millivolts(img, &ctx, role, millivolts).map(|_| ())
 }
 
+/// CLK_DOMAIN delta range（BIT_C[2] / GV HAL row）的统一返回类型。
+/// 3x（Turing/Ampere/Ada）走 `tables_v3` 的 v0x35/v0x40 表；Pascal
+/// （GP100/P100 v0x10）走 `legacy::find_clock_domain_gate`。GB20x 的
+/// clock-range 写面尚未实装，fail closed。
+#[cfg(windows)]
+fn patch_vf_offset_range_any_family(
+    img: &mut [u8],
+    domain: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<crate::vbios::tables_v3::ClockRangeDeltaPatch, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "vf-offset-range: GB20x clock-range writer is not implemented (3x or Pascal only)",
+        ));
+    }
+    if let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) {
+        let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+        return crate::vbios::tables_v3::patch_clock_range_delta(
+            img, &ctx, domain, min_mhz, max_mhz,
+        );
+    }
+    if domain != 0 {
+        return Err(Error::from(
+            "vf-offset-range: Pascal v0x10 gate only exposes domain 0 (GPC)",
+        ));
+    }
+    let p = crate::vbios::legacy::patch_clock_domain_gate(img, min_mhz, max_mhz)?;
+    Ok(crate::vbios::tables_v3::ClockRangeDeltaPatch {
+        row: p.row,
+        domain: "GPC",
+        minimum_offset: p.minimum_offset,
+        maximum_offset: p.maximum_offset,
+        old_min_mhz: p.old_min_mhz,
+        old_max_mhz: p.old_max_mhz,
+        new_min_mhz: p.new_min_mhz,
+        new_max_mhz: p.new_max_mhz,
+    })
+}
+
+/// fragment 车道：只定位，不写（片段由驱动 apply）。
+#[cfg(windows)]
+fn locate_vf_offset_range_any_family(
+    img: &[u8],
+    domain: usize,
+) -> Result<crate::vbios::tables_v3::ClockRangeDeltaPatch, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "vf-offset-range: GB20x clock-range writer is not implemented (3x or Pascal only)",
+        ));
+    }
+    if let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) {
+        let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+        return crate::vbios::tables_v3::locate_clock_range_delta(img, &ctx, domain);
+    }
+    if domain != 0 {
+        return Err(Error::from(
+            "vf-offset-range: Pascal v0x10 gate only exposes domain 0 (GPC)",
+        ));
+    }
+    let p = crate::vbios::legacy::plan_clock_domain_gate(img, 0, 0)?;
+    Ok(crate::vbios::tables_v3::ClockRangeDeltaPatch {
+        row: p.row,
+        domain: "GPC",
+        minimum_offset: p.minimum_offset,
+        maximum_offset: p.maximum_offset,
+        old_min_mhz: p.old_min_mhz,
+        old_max_mhz: p.old_max_mhz,
+        new_min_mhz: p.new_min_mhz,
+        new_max_mhz: p.new_max_mhz,
+    })
+}
+
 /// 目标适配器解析结果（instance_id + 描述）。
 #[cfg(windows)]
 pub fn match_nvidia_adapter(target: &GpuTarget<'_>) -> Result<(String, String), Error> {
@@ -6302,6 +6375,10 @@ pub struct SetVbiosOverride {
     /// Pascal VPState P0 上限（三档 MHz）：VP profiles P0（id 0x0F）半
     /// MHz 直存改写——矿卡 P104-100/P102 与消费级 Pascal 的 P0 频率源头。
     pub pascal_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）：P0 profile 的
+    /// limit_raw（×4 四分之一 MHz）——`get-pstate-freq-range` P0 Core Max
+    /// 的源头（T10 raw 397 → 1588 ≈ NVML 1590）。Pascal 走 pascal_p0_limits。
+    pub vp_p0_limits: Option<[f64; 3]>,
     /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
     pub fan_force: Vec<(usize, Option<u8>)>,
     /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
@@ -6310,6 +6387,18 @@ pub struct SetVbiosOverride {
     pub perf_cf_policies: Vec<(usize, bool)>,
     /// Pascal GP100 ladder 顶部抬升（MHz）——P100 专用车道。
     pub pascal_ladder_mhz: Option<f64>,
+    /// Turing+/Ampere/Ada VP ladder 顶部抬升（MHz）——最高频阶梯条目
+    /// （两份 14 位 MHz 副本）整体抬到该值；服务器卡 P0 上限的 offset-free
+    /// 参数（T10 1590→1600）。Pascal 走 `pascal_ladder_mhz`。
+    pub vp_ladder_mhz: Option<f64>,
+    /// GPC/V/F offset 全局门（CLK_DOMAIN delta range，i16 MHz）：原厂常见
+    /// `[0,0]`，改宽后驱动才接受运行时 NVAPI/Afterburner offset。
+    pub vf_offset_range: Option<(i16, i16)>,
+    /// `vf_offset_range` 的 domain 索引（0=GPC）。
+    pub vf_domain: usize,
+    /// 只构建镜像并回传，不写注册表（`--dry-run`）：调试整镜像车道时
+    /// 用 `--out` 落盘后与 stock/注册表 dump 做全量差分。
+    pub dry_run: bool,
 }
 
 /// 温度墙 patch（按镜像族分派：GB20x → 3x；就地写 + 校验修复）。
@@ -6782,6 +6871,18 @@ impl GpuOperation for SetVbiosOverride {
                 if let Some(limits) = &self.pascal_p0_limits {
                     factory_clock_patches.extend(patch_pascal_p0_any_family(&mut img, *limits)?);
                 }
+                if let Some(limits) = &self.vp_p0_limits {
+                    factory_clock_patches.extend(
+                        crate::vbios::legacy::patch_vp_p0_limits_turing(&mut img, *limits)?
+                            .into_iter()
+                            .map(|p| super::result::VbiosSurfacePatch {
+                                source: "vp-p0".to_string(),
+                                offset: p.field_offset,
+                                old_raw: i64::from(p.old_raw),
+                                new_raw: i64::from(p.new_raw),
+                            }),
+                    );
+                }
                 for (channel, level) in &self.fan_force {
                     factory_clock_patches.extend(patch_fan_force_any_family(
                         &mut img, *channel, *level, None,
@@ -6807,19 +6908,53 @@ impl GpuOperation for SetVbiosOverride {
                         }
                     }));
                 }
+                if let Some(mhz) = &self.vp_ladder_mhz {
+                    let ladder_patches = crate::vbios::legacy::patch_vp_ladder_max(&mut img, *mhz)?;
+                    factory_clock_patches.extend(ladder_patches.into_iter().map(|p| {
+                        super::result::VbiosSurfacePatch {
+                            source: "vp-ladder".to_string(),
+                            offset: p.entry_offset,
+                            old_raw: i64::from(p.old_raw),
+                            new_raw: i64::from(p.new_raw),
+                        }
+                    }));
+                }
+                if let Some((min_mhz, max_mhz)) = self.vf_offset_range {
+                    let p = patch_vf_offset_range_any_family(
+                        &mut img,
+                        self.vf_domain,
+                        min_mhz,
+                        max_mhz,
+                    )?;
+                    factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                        source: "vf-offset-min".to_string(),
+                        offset: p.minimum_offset,
+                        old_raw: i64::from(p.old_min_mhz),
+                        new_raw: i64::from(p.new_min_mhz),
+                    });
+                    factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                        source: "vf-offset-max".to_string(),
+                        offset: p.maximum_offset,
+                        old_raw: i64::from(p.old_max_mhz),
+                        new_raw: i64::from(p.new_max_mhz),
+                    });
+                }
                 if self.power_peak_mw.is_none()
                     && self.voltage_walls_mv.is_empty()
                     && self.thermal_temps.is_empty()
                     && self.factory_clock_khz.is_empty()
                     && self.factory_offset_khz.is_empty()
                     && self.pascal_p0_limits.is_none()
+                    && self.vp_p0_limits.is_none()
                     && self.fan_force.is_empty()
                     && self.perf_cf_targets.is_empty()
                     && self.perf_cf_policies.is_empty()
                     && self.pascal_ladder_mhz.is_none()
+                    && self.vp_ladder_mhz.is_none()
+                    && self.vf_offset_range.is_none()
                 {
                     return Err(Error::from(
-                        "set-vbios-override: need --power-max-w / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder or --image",
+                        "set-vbios-override: need --power-max-w / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
                     ));
                 }
                 let patched = patched
@@ -6835,15 +6970,29 @@ impl GpuOperation for SetVbiosOverride {
                 (img, patched, thermal_patches, factory_clock_patches)
             };
             // 旧值回执（供回滚对照；读失败不阻断写入本体）。
-            let previous_len = crate::vbios_override::read_override(&instance_id)
-                .ok()
-                .flatten()
-                .map(|v| v.len());
+            let previous_len = if self.dry_run {
+                None
+            } else {
+                crate::vbios_override::read_override(&instance_id)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.len())
+            };
             // 仿 vix load：整镜像车道写前清 romOverride 片段链——两车道叠
             // 加时片段会 patch 到新镜像基线上，基线必须干净。报告清除数。
-            let cleared_romoverride =
-                crate::vbios_override::clear_romoverride_all(&instance_id).unwrap_or(0);
-            crate::vbios_override::write_override(&instance_id, &image)?;
+            let cleared_romoverride = if self.dry_run {
+                0
+            } else {
+                crate::vbios_override::clear_romoverride_all(&instance_id).unwrap_or(0)
+            };
+            if !self.dry_run {
+                crate::vbios_override::write_override(&instance_id, &image)?;
+            }
+            let restart_hint = if self.dry_run {
+                "dry run: no registry write; diff this image against get-vbios --out (live) / get-vbios-override --dump-dir (registry) with diff-vbios".to_string()
+            } else {
+                "restart Windows (default driver mode) OR disable/enable the GPU in Device Manager (GSP firmware mode) to load; rollback = reset-vbios-override + same restart".to_string()
+            };
             Ok(super::result::VbiosOverrideApply {
                 instance_id: instance_id.clone(),
                 description,
@@ -6853,7 +7002,8 @@ impl GpuOperation for SetVbiosOverride {
                 thermal_patches,
                 factory_clock_patches,
                 previous_len,
-                restart_hint: "restart Windows (default driver mode) OR disable/enable the GPU in Device Manager (GSP firmware mode) to load; rollback = reset-vbios-override + same restart".to_string(),
+                image: self.dry_run.then_some(image),
+                restart_hint,
             })
         }
         #[cfg(not(windows))]
@@ -6906,6 +7056,8 @@ pub struct SetVbiosDirectPatch {
     pub factory_offset_khz: Vec<(usize, i64)>,
     /// Pascal VPState P0 上限（三档 MHz）——fragment 车道。
     pub pascal_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）——fragment 车道。
+    pub vp_p0_limits: Option<[f64; 3]>,
     /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
     pub fan_force: Vec<(usize, Option<u8>)>,
     /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
@@ -6914,6 +7066,15 @@ pub struct SetVbiosDirectPatch {
     pub perf_cf_policies: Vec<(usize, bool)>,
     /// Pascal GP100 ladder 顶部抬升（MHz）——P100 专用车道。
     pub pascal_ladder_mhz: Option<f64>,
+    /// Turing+/Ampere/Ada VP ladder 顶部抬升（MHz）——最高频阶梯条目
+    /// （两份 14 位 MHz 副本）整体抬到该值；服务器卡 P0 上限的 offset-free
+    /// 参数（T10 1590→1600）。Pascal 走 `pascal_ladder_mhz`。
+    pub vp_ladder_mhz: Option<f64>,
+    /// GPC/V/F offset 全局门（CLK_DOMAIN delta range，i16 MHz）；fragment
+    /// 车道写两个 2 字节片段（min@row+3 / max@row+5）。
+    pub vf_offset_range: Option<(i16, i16)>,
+    /// `vf_offset_range` 的 domain 索引（0=GPC）。
+    pub vf_domain: usize,
     /// 原始片段（offset, data LE bytes）——绕过一切自动定位。
     pub raw_patches: Vec<(u32, Vec<u8>)>,
     /// true = --overwrite：清空既有 romOverride 链只写新片段；
@@ -6939,14 +7100,17 @@ impl GpuOperation for SetVbiosDirectPatch {
                 && self.factory_clock_khz.is_empty()
                 && self.factory_offset_khz.is_empty()
                 && self.pascal_p0_limits.is_none()
+                && self.vp_p0_limits.is_none()
                 && self.fan_force.is_empty()
                 && self.perf_cf_targets.is_empty()
                 && self.perf_cf_policies.is_empty()
                 && self.pascal_ladder_mhz.is_none()
+                && self.vp_ladder_mhz.is_none()
+                && self.vf_offset_range.is_none()
                 && self.raw_patches.is_empty()
             {
                 return Err(Error::from(
-                    "set-vbios-override --mode patch: need --power-max-w / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --patch",
+                    "set-vbios-override --mode patch: need --power-max-w / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
                 ));
             }
             let (instance_id, description) = match_nvidia_adapter(target)?;
@@ -7061,6 +7225,18 @@ impl GpuOperation for SetVbiosDirectPatch {
                     });
                 }
             }
+            if let Some(limits) = &self.vp_p0_limits {
+                for p in crate::vbios::legacy::plan_vp_p0_limits(&image, *limits)? {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.field_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.field_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: "vp-p0".to_string(),
+                    });
+                }
+            }
             if let Some(mhz) = &self.pascal_ladder_mhz {
                 let tables = crate::vbios::legacy::find_vp_tables(&image);
                 let table = tables
@@ -7084,6 +7260,34 @@ impl GpuOperation for SetVbiosDirectPatch {
                             source: "pascal-ladder".to_string(),
                         });
                     }
+                }
+            }
+            if let Some(mhz) = &self.vp_ladder_mhz {
+                for p in crate::vbios::legacy::plan_vp_ladder_max(&image, *mhz)? {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.entry_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.entry_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: "vp-ladder".to_string(),
+                    });
+                }
+            }
+            if let Some((min_mhz, max_mhz)) = self.vf_offset_range {
+                let p = locate_vf_offset_range_any_family(&image, self.vf_domain)?;
+                for (off, value, old, source) in [
+                    (p.minimum_offset, min_mhz, p.old_min_mhz, "vf-offset-min"),
+                    (p.maximum_offset, max_mhz, p.old_max_mhz, "vf-offset-max"),
+                ] {
+                    let bytes = value.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(old)),
+                        source: source.to_string(),
+                    });
                 }
             }
             for (channel, level) in &self.fan_force {
@@ -7348,6 +7552,28 @@ mod pair_plan_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pascal GP100/P100：`--vf-offset-range` 走 legacy 的 v0x10 门，
+    /// 不要求 `tables_v3` 的 3x family。
+    #[cfg(windows)]
+    #[test]
+    fn pascal_vf_offset_range_dispatch_when_present() {
+        const P100: &str = "../../nvoc/reverse/VBIOS/P100_GP100_86.00.3b.00.05_10DE_15FA.rom";
+        let Ok(d) = std::fs::read(P100) else {
+            eprintln!("skip: {P100} not present");
+            return;
+        };
+        let mut img = d.clone();
+        let p = patch_vf_offset_range_any_family(&mut img, 0, -300, 300)
+            .expect("P100 vf-offset-range dispatch");
+        assert_eq!(p.domain, "GPC");
+        assert_eq!((p.old_min_mhz, p.old_max_mhz), (0, 0));
+        assert_eq!((p.new_min_mhz, p.new_max_mhz), (-300, 300));
+        assert_eq!(p.minimum_offset, 0x80C9);
+        assert_eq!(p.maximum_offset, 0x80CB);
+        // domain != 0 在 Pascal 上 fail closed。
+        assert!(patch_vf_offset_range_any_family(&mut img, 1, 0, 100).is_err());
+    }
 
     #[test]
     fn violation_report_uses_first_nonzero_reference_time() {

@@ -231,6 +231,121 @@ pub fn scan_images(data: &[u8]) -> (Vec<RomImage>, Vec<RomImage>, Vec<ImageIssue
     (pci, extended, issues)
 }
 
+/// 修复镜像链上**每个** PCIR/NPDS 镜像的加性校验：把每个镜像的末字节
+/// 置为使 `sum(image) % 256 == 0`。返回修复的镜像数。
+///
+/// 旧实现（各 patch 模块里的 `repair_*_legacy_checksum`）只按首个 55 AA
+/// 的 `+2` u16 当长度修一次。真实 NVIDIA 镜像的 `+2` 高字节是代码/跳转
+/// 字节（T10 `55 AA 74 EB`），u16 长度溢出到文件末尾——结果只修了**最后
+/// 一个**镜像，中间镜像的校验在 patch 后保持坏的。T10 的 VP ladder /
+/// profile 就在中间的 NPDS 数据镜像里，2026-12-10 的整镜像 code 43 即由
+/// 此而来（patch 车道在驱动校验后应用片段，所以同值可用）。
+///
+/// 只修**链上**镜像（legacy 55 AA → EFI → NPDS 连续链），不碰扫描到但
+/// 不在链上的游离镜像：T10 全片 dump 末尾 `0xf2e00` 的 NPDS 就不在链上，
+/// 其末字节是数据而非校验（stock sum=0x8B），盲修会把文件改坏。
+///
+/// 无 PCIR/NPDS 链头的合成/极简镜像退回首个 55 AA + `+2` u16 长度规则。
+/// **不修整个 blob 的末字节**：带 NVGI/Flash 前缀的完整 dump 里镜像只占
+/// 一段，blob 和本身不为 0（GB206 实测 `sum(blob)==0xEB`），消费者校验的
+/// 是镜像自身。
+pub fn repair_image_checksums(buf: &mut [u8]) -> Result<usize, Error> {
+    let images = checksum_images(buf);
+    if images.is_empty() {
+        let base = buf
+            .windows(2)
+            .position(|w| w == [0x55, 0xAA])
+            .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
+        if base + 4 > buf.len() {
+            return Err(Error::from("vbios: truncated 55 AA header"));
+        }
+        let size =
+            (u32::from(u16::from(buf[base + 2]) | u16::from(buf[base + 3]) << 8) as usize) * 512;
+        let end = (base + size).min(buf.len());
+        if end <= base {
+            return Err(Error::from("vbios: empty image for checksum repair"));
+        }
+        repair_additive_checksum(buf, base, end);
+        return Ok(1);
+    }
+    for im in &images {
+        repair_additive_checksum(buf, im.start, im.end);
+    }
+    Ok(images.len())
+}
+
+/// [`repair_image_checksums`] 会修的镜像集合（升序）。
+///
+/// 有 legacy 根时只返回链上的镜像；没有链根时退回 [`scan_images`] 的
+/// 全部 PCIR/NPDS 镜像（合成 ROM / 无 55 AA 的切片）。
+pub fn checksum_images(data: &[u8]) -> Vec<RomImage> {
+    let (pci, extended, _) = scan_images(data);
+    let all: Vec<&RomImage> = pci.iter().chain(extended.iter()).collect();
+    let by_start: HashMap<usize, &RomImage> = all.iter().map(|p| (p.start, *p)).collect();
+    let mut out: Vec<RomImage> = Vec::new();
+    let mut seen: HashMap<usize, ()> = HashMap::new();
+    for legacy in pci
+        .iter()
+        .filter(|p| p.vendor == 0x10DE && p.image_type == 0)
+    {
+        let mut cur = legacy.clone();
+        loop {
+            if seen.insert(cur.start, ()).is_none() {
+                out.push(cur.clone());
+            }
+            // EFI 镜像的 last 位在 Pascal 链上也会置位，但 NPDS 仍跟在后面；
+            // 只有 NPDS（含 0x70 数据镜像）的 last 才终止链。
+            if cur.kind == ImageKind::Npds && cur.last {
+                break;
+            }
+            let Some(next) = by_start.get(&cur.end) else {
+                break;
+            };
+            let identity_ok = match (next.vendor, next.device) {
+                (0, _) => true,
+                (0x10DE, 0) => true,
+                (0x10DE, d) => d & 0xFF80 == legacy.device & 0xFF80,
+                _ => false,
+            };
+            if !identity_ok {
+                break;
+            }
+            cur = (*next).clone();
+        }
+    }
+    if out.is_empty() {
+        out.extend(all.into_iter().cloned());
+    }
+    out.sort_by_key(|i| i.start);
+    out
+}
+
+/// 修包含 `offset` 的那一个链上镜像的加性校验。用于只改单表的 patch：
+/// 不去碰链尾 0x70 镜像（Pascal 的二级校验在 `0x3DDFF`，不是末字节）。
+pub fn repair_checksum_containing(buf: &mut [u8], offset: usize) -> Result<usize, Error> {
+    let images = checksum_images(buf);
+    let image = images
+        .iter()
+        .find(|im| im.start <= offset && offset < im.end)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: patched offset {offset:#x} is outside every checksummed image"
+            ))
+        })?;
+    repair_additive_checksum(buf, image.start, image.end);
+    Ok(1)
+}
+
+/// 单镜像加性校验：末字节 = `-(sum(bytes[start..end-1])) mod 256`。
+fn repair_additive_checksum(buf: &mut [u8], start: usize, end: usize) {
+    if end <= start || end > buf.len() {
+        return;
+    }
+    buf[end - 1] = 0;
+    let sum = buf[start..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+    buf[end - 1] = sum.wrapping_neg();
+}
+
 /// NPDS 之后的 NPDE 扩展头偏移（16B 对齐），头合法且含 last-image 字节时
 /// 才返回 Some。NPDE 布局：0='NPDE'、4=版本(0x100/0x101)、6=头长(≥0x0B)、
 /// 0x0A=flags（bit7 = last）。

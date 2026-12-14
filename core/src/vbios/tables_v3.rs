@@ -1118,6 +1118,90 @@ pub fn clock_ranges(data: &[u8], ctx: &TableContext) -> Result<Vec<ClockRange>, 
     Ok(out)
 }
 
+/// 一条 CLK_DOMAIN（GV HAL row）频率偏移范围的写点。
+///
+/// 这是 **V/F offset 的全局门**，不是 VPState P0 profile：row 0 (GPC) 的
+/// `freqDeltaMin/Max` 是 i16 MHz，原厂常见 `[0,0]`；驱动只允许运行时
+/// NVAPI/Afterburner 写落在该区间内的 offset。GV100 Tuner Studio 的
+/// `vbios_patcher.py` 同款字段（`BIT_C[2]` entry[0] GPCCLK MASTER，
+/// entry+3/+5），默认改成 ±500 MHz 后才开放运行时 V/F 偏移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockRangeDeltaPatch {
+    pub row: usize,
+    pub domain: &'static str,
+    pub minimum_offset: usize,
+    pub maximum_offset: usize,
+    pub old_min_mhz: i16,
+    pub old_max_mhz: i16,
+    pub new_min_mhz: i16,
+    pub new_max_mhz: i16,
+}
+
+/// 定位 CLK_DOMAIN delta range（不写字节；`new_*` 先填旧值）。
+pub fn locate_clock_range_delta(
+    data: &[u8],
+    ctx: &TableContext,
+    domain_index: usize,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let ranges = clock_ranges(data, ctx)?;
+    let r = ranges.get(domain_index).ok_or_else(|| {
+        Error::from(format!(
+            "vbios: clock domain {domain_index} out of range (0..{})",
+            ranges.len()
+        ))
+    })?;
+    if !r.range_stored {
+        return Err(Error::from(format!(
+            "vbios: clock domain {domain_index} ({}) does not store a delta range on this image",
+            r.domain
+        )));
+    }
+    Ok(ClockRangeDeltaPatch {
+        row: r.row,
+        domain: r.domain,
+        minimum_offset: r.minimum_offset,
+        maximum_offset: r.maximum_offset,
+        old_min_mhz: r.minimum_mhz,
+        old_max_mhz: r.maximum_mhz,
+        new_min_mhz: r.minimum_mhz,
+        new_max_mhz: r.maximum_mhz,
+    })
+}
+
+/// 计划一次 CLK_DOMAIN delta range 写入（不落字节）。
+pub fn plan_clock_range_delta(
+    data: &[u8],
+    ctx: &TableContext,
+    domain_index: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let mut p = locate_clock_range_delta(data, ctx, domain_index)?;
+    if min_mhz > max_mhz {
+        return Err(Error::from(format!(
+            "vbios: vf offset range min {min_mhz} > max {max_mhz} (encoded as i16 MHz)"
+        )));
+    }
+    p.new_min_mhz = min_mhz;
+    p.new_max_mhz = max_mhz;
+    Ok(p)
+}
+
+/// 写入 CLK_DOMAIN delta range（两个 i16 MHz）+ 修复链上每个镜像的校验。
+pub fn patch_clock_range_delta(
+    img: &mut [u8],
+    ctx: &TableContext,
+    domain_index: usize,
+    min_mhz: i16,
+    max_mhz: i16,
+) -> Result<ClockRangeDeltaPatch, Error> {
+    let p = plan_clock_range_delta(img, ctx, domain_index, min_mhz, max_mhz)?;
+    img[p.minimum_offset..p.minimum_offset + 2].copy_from_slice(&min_mhz.to_le_bytes());
+    img[p.maximum_offset..p.maximum_offset + 2].copy_from_slice(&max_mhz.to_le_bytes());
+    crate::vbios::image_chain::repair_image_checksums(img)?;
+    Ok(p)
+}
+
 // ── 风扇表 ──────────────────────────────────────────────────────────────
 
 /// 风扇策略条目曲线（entry +14 起）。
@@ -1624,13 +1708,7 @@ pub fn patch_voltage_wall_millivolts(
             img[*off..*off + 4].copy_from_slice(&uv.to_le_bytes());
         }
     }
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_legacy_image_checksum(img)?;
     Ok(patches)
 }
 
@@ -1752,16 +1830,9 @@ pub struct ThermalTempPatch {
     pub writes: Vec<(usize, i16, i16)>,
 }
 
-/// 修复首个 legacy 镜像加性校验（patch 车道共用收尾）。
+/// 修复链上每个 PCIR/NPDS 镜像的加性校验（patch 车道共用收尾）。
 fn repair_legacy_image_checksum(img: &mut [u8]) -> Result<(), Error> {
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
-    Ok(())
+    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
 }
 
 /// 3x 热策略温度墙写：条目 `entry_index` 的三温度（1/32 ℃ i16 LE，位于
@@ -2355,13 +2426,7 @@ pub fn patch_fan_force(
         writes.push((off, r.rpm_maximum, rpm));
         img[off..off + 2].copy_from_slice(&rpm.to_le_bytes());
     }
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_legacy_image_checksum(img)?;
     Ok(FanForcePatch { channel, writes })
 }
 
@@ -2395,13 +2460,7 @@ pub fn patch_perf_cf_target_3x(
         })?;
     let off = c.offset + 3;
     img[off..off + 4].copy_from_slice(&target_raw.to_le_bytes());
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_legacy_image_checksum(img)?;
     Ok(PerfCfTargetPatch {
         controller_index,
         offset: off,
@@ -2444,13 +2503,7 @@ pub fn patch_perf_cf_policy_3x(
         pol.flags & !0x80
     };
     img[off] = new_flags;
-    let base = crate::vbios::legacy::find_image_base(img)
-        .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    repair_legacy_image_checksum(img)?;
     Ok(PerfCfPolicyPatch {
         policy_index,
         offset: off,
@@ -2653,6 +2706,90 @@ mod tests {
         assert_eq!(ranges[0].domain, "GPC");
         assert_eq!(ranges[0].minimum_mhz, 2100);
         assert_eq!(ranges[2].domain, "DRAM");
+    }
+
+    /// T10 真 ROM：GPC CLK_DOMAIN delta range 原厂 `[0,0]`，改宽到
+    /// `[-300,300]` 只动 row+3/+5 两个 i16 + 所在镜像 checksum。
+    #[test]
+    fn t10_clock_range_delta_gate_patch_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let (family, _) = detect_family(&d).expect("T10 family");
+        let ctx = TableContext::new(&d, family).expect("T10 ctx");
+        let before = clock_ranges(&d, &ctx).expect("clock ranges");
+        let gpc = &before[0];
+        assert_eq!(gpc.domain, "GPC");
+        assert!(gpc.range_stored);
+        assert_eq!((gpc.minimum_mhz, gpc.maximum_mhz), (0, 0));
+        let p = plan_clock_range_delta(&d, &ctx, 0, -300, 300).expect("plan");
+        assert_eq!(p.old_min_mhz, 0);
+        assert_eq!(p.old_max_mhz, 0);
+        assert_eq!(p.new_min_mhz, -300);
+        assert_eq!(p.new_max_mhz, 300);
+        assert_eq!(p.minimum_offset + 2, p.maximum_offset);
+
+        let mut img = d.clone();
+        let p = patch_clock_range_delta(&mut img, &ctx, 0, -300, 300).expect("patch");
+        assert_eq!(
+            i16::from_le_bytes(
+                img[p.minimum_offset..p.minimum_offset + 2]
+                    .try_into()
+                    .unwrap()
+            ),
+            -300
+        );
+        assert_eq!(
+            i16::from_le_bytes(
+                img[p.maximum_offset..p.maximum_offset + 2]
+                    .try_into()
+                    .unwrap()
+            ),
+            300
+        );
+        // 链上每个 PCIR/NPDS 镜像校验归零。
+        let (_, _, issues) = scan_images(&img);
+        assert!(issues.is_empty(), "image chain issues: {issues:?}");
+        let chain = crate::vbios::image_chain::checksum_images(&img);
+        for im in &chain {
+            let sum = img[im.start..im.end]
+                .iter()
+                .fold(0u8, |a, &x| a.wrapping_add(x));
+            assert_eq!(sum, 0, "image {:#x}..{:#x} checksum", im.start, im.end);
+        }
+        // 重新解析：GPC range = [-300,300]。
+        let ctx2 = TableContext::new(&img, family).expect("ctx2");
+        let after = clock_ranges(&img, &ctx2).expect("ranges2");
+        assert_eq!((after[0].minimum_mhz, after[0].maximum_mhz), (-300, 300));
+        // 只改 4 个值字节 + 所在镜像的 1 个校验字节；其余字节与 stock 相同。
+        let image = chain
+            .iter()
+            .find(|im| im.start <= p.minimum_offset && p.maximum_offset + 1 < im.end)
+            .expect("delta gate image");
+        let checksum_off = image.end - 1;
+        let changed: Vec<usize> = d
+            .iter()
+            .zip(img.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        let mut allowed = vec![
+            p.minimum_offset,
+            p.minimum_offset + 1,
+            p.maximum_offset,
+            p.maximum_offset + 1,
+            checksum_off,
+        ];
+        allowed.sort_unstable();
+        assert!(
+            changed.iter().all(|off| allowed.contains(off)),
+            "unexpected changed bytes: {changed:x?} allowed {allowed:x?}"
+        );
+        assert_eq!(changed.len(), 5, "expected 4 value bytes + checksum");
+        assert_eq!(changed[4], checksum_off);
     }
 
     /// Ampere 24B 方程的链接是 u8，`0xFF` 是 none 哨兵而非表内索引。

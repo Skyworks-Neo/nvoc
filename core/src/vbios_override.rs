@@ -19,7 +19,7 @@ pub use windows_impl::{
     VbiosOverrideEntry, build_romoverride_fragment, clear_all_nvidia_overrides, clear_override,
     clear_romoverride_all, delete_vbios_value, device_problem, enumerate_display_adapters,
     merge_romoverride_chain, read_override, read_romoverride_fragments, read_session_state,
-    trigger_reinit, write_override, write_romoverride_fragments,
+    read_session_vbios, trigger_reinit, write_override, write_romoverride_fragments,
 };
 
 #[cfg(windows)]
@@ -34,7 +34,9 @@ mod windows_impl {
         SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey,
         SetupDiSetClassInstallParamsW,
     };
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, KEY_READ, KEY_WRITE, REG_BINARY, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW,
         RegFlushKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -135,7 +137,7 @@ mod windows_impl {
                         &mut len,
                     ) != 0
                     {
-                        let instance_id = String::from_utf16_lossy(&buf[..len as usize]);
+                        let instance_id = wide_buf_to_string(&buf, len);
                         let lower = instance_id.to_ascii_lowercase();
                         let is_nvidia = lower.contains("ven_10de");
                         let (bus, device, func) = parse_bdf(&lower);
@@ -172,7 +174,7 @@ mod windows_impl {
             ) != 0
                 && len > 2
             {
-                return String::from_utf16_lossy(&buf[..(len / 2) as usize]);
+                return wide_buf_to_string(&buf, len / 2);
             }
         }
         String::from("(unknown)")
@@ -245,8 +247,7 @@ mod windows_impl {
                     buf.len() as u32,
                     &mut len,
                 ) != 0
-                    && String::from_utf16_lossy(&buf[..len as usize])
-                        .eq_ignore_ascii_case(instance_id)
+                    && wide_buf_to_string(&buf, len).eq_ignore_ascii_case(instance_id)
                 {
                     let hkey =
                         SetupDiOpenDevRegKey(devinfo, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DRV, access);
@@ -270,6 +271,16 @@ mod windows_impl {
         name.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// SetupDi 返回的宽字符串长度**含结尾 NUL**；直接 `String::from_utf16_lossy`
+    /// 会把 `\0` 留在实例 ID/描述里，后续 `CM_Locate_DevNodeW` /
+    /// `open_adapter_devinfo` 的比对永远匹配不上（--auto-apply 的
+    /// "adapter instance ...\0 not found"）。统一在首个 NUL 处截断。
+    fn wide_buf_to_string(buf: &[u16], len: u32) -> String {
+        let n = (len as usize).min(buf.len());
+        let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        String::from_utf16_lossy(&buf[..end])
+    }
+
     /// `Session` 子键运行层状态（驱动自己写的输出面）。实查语义：
     /// - `vbiosSource`：当前 VBIOS 来源标记（2070/flash=07，
     ///   5060 Ti/override 生效=00——精确枚举待 reset 对照实验）；
@@ -291,15 +302,17 @@ mod windows_impl {
             let mut mvolt = false;
             let rname = wide_name("romOverride00");
             let mut rlen: u32 = 0;
-            if RegQueryValueExW(
+            let r = RegQueryValueExW(
                 hkey,
                 rname.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut rlen,
-            ) == 0
-            {
+            );
+            // 非零长度值在空缓冲探测时返回 ERROR_INSUFFICIENT_BUFFER /
+            // ERROR_MORE_DATA（不是 0）——只认 0 会把在写的 mVolt 链误判为无。
+            if r == 0 || r == ERROR_INSUFFICIENT_BUFFER || r == ERROR_MORE_DATA {
                 mvolt = rlen > 0;
             }
             let session = wide_name("Session");
@@ -328,15 +341,15 @@ mod windows_impl {
             let mut vlen = 0usize;
             let vname = wide_name(VBIOS_VALUE_NAME);
             let mut blen: u32 = 0;
-            if RegQueryValueExW(
+            let rb = RegQueryValueExW(
                 sub,
                 vname.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut blen,
-            ) == 0
-            {
+            );
+            if rb == 0 || rb == ERROR_INSUFFICIENT_BUFFER || rb == ERROR_MORE_DATA {
                 vlen = blen as usize;
             }
             RegCloseKey(sub);
@@ -345,6 +358,53 @@ mod windows_impl {
                 session_vbios_len: vlen,
                 mvolt_romoverride_present: mvolt,
             })
+        }
+    }
+
+    /// 读 `Session\vbios` 的完整字节（驱动当前加载镜像的回显；只读）。
+    /// 键/值不存在时返回 None（老驱动/驱动未加载）。**注意**：这是驱动
+    /// 输出面，不是 nvoc 的写入口；override 是否被消费看 `vbiosSource`。
+    pub fn read_session_vbios(instance_id: &str) -> Result<Option<Vec<u8>>, Error> {
+        unsafe {
+            let hkey = open_driver_key(instance_id, KEY_READ)?;
+            let session = wide_name("Session");
+            let mut sub: HKEY = std::ptr::null_mut();
+            let opened = RegOpenKeyExW(hkey, session.as_ptr(), 0, KEY_READ, &mut sub);
+            RegCloseKey(hkey);
+            if opened != 0 {
+                return Ok(None);
+            }
+            let name = wide_name(VBIOS_VALUE_NAME);
+            let mut ty: REG_VALUE_TYPE = 0;
+            let mut len: u32 = 0;
+            let r = RegQueryValueExW(
+                sub,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            );
+            if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
+                RegCloseKey(sub);
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; len as usize];
+            let r2 = RegQueryValueExW(
+                sub,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            );
+            RegCloseKey(sub);
+            if r2 == 0 && ty == REG_BINARY {
+                buf.truncate(len as usize);
+                Ok(Some(buf))
+            } else {
+                Ok(None)
+            }
         }
     }
 
@@ -404,7 +464,7 @@ mod windows_impl {
                     std::ptr::null_mut(),
                     &mut len,
                 );
-                if r != 0 && r != ERROR_INSUFFICIENT_BUFFER {
+                if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
                     break; // 断链
                 }
                 let mut buf = vec![0u8; len as usize];
@@ -493,27 +553,70 @@ mod windows_impl {
         }
     }
 
+    /// 统计当前存在的 romOverride 值数（00..FF + 000..999）。只读。
+    /// 用于 reset 回执：`vbios` 不在但片段链在写时，必须报"有 override"。
+    fn count_romoverride_values(instance_id: &str) -> Result<usize, Error> {
+        unsafe {
+            let hkey = open_driver_key(instance_id, KEY_READ)?;
+            let mut n = 0usize;
+            let mut count = |name: Vec<u16>| {
+                let mut len: u32 = 0;
+                let r = RegQueryValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut len,
+                );
+                if r == 0 || r == ERROR_INSUFFICIENT_BUFFER || r == ERROR_MORE_DATA {
+                    n += 1;
+                }
+            };
+            for i in 0u8..=0xFF {
+                count(romoverride_name(i));
+            }
+            for i in 0..1000u32 {
+                count(wide_name(&format!("romOverride{i:03}")));
+            }
+            RegCloseKey(hkey);
+            Ok(n)
+        }
+    }
+
     /// 清空 romOverride00..FF（direct patch 车道关闭）。返回删掉的值数。
-    /// **需要管理员**。
+    /// 删除失败（非"本来就不存在"）向上报错——静默忽略会让 reset 回执
+    /// 撒谎。**需要管理员**。
     pub fn clear_romoverride_all(instance_id: &str) -> Result<usize, Error> {
         unsafe {
             let hkey = open_driver_key(instance_id, KEY_READ | KEY_WRITE)?;
             let mut n = 0usize;
+            let mut delete = |name: Vec<u16>| -> Result<(), Error> {
+                let r = RegDeleteValueW(hkey, name.as_ptr());
+                if r == 0 {
+                    n += 1;
+                    Ok(())
+                } else if r == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(Error::from(format!(
+                        "RegDeleteValueW(romOverride) failed: {r} (admin required?)",
+                    )))
+                }
+            };
             // 两位名（621 驱动消费面 00..FF）+ 三位名（mVolt 备用命名 000..999，
             // 跨版本残留清理——驱动不读三位，但留着会污染其它驱动代）。
             for i in 0u8..=0xFF {
-                let name = romoverride_name(i);
-                if RegDeleteValueW(hkey, name.as_ptr()) == 0 {
-                    n += 1;
-                }
+                delete(romoverride_name(i))?;
             }
             for i in 0..1000u32 {
-                let name = wide_name(&format!("romOverride{i:03}"));
-                if RegDeleteValueW(hkey, name.as_ptr()) == 0 {
-                    n += 1;
-                }
+                delete(wide_name(&format!("romOverride{i:03}")))?;
             }
+            let flushed = RegFlushKey(hkey);
             RegCloseKey(hkey);
+            if flushed != 0 {
+                return Err(Error::from(format!("RegFlushKey failed: {flushed}")));
+            }
             Ok(n)
         }
     }
@@ -533,7 +636,7 @@ mod windows_impl {
                 std::ptr::null_mut(),
                 &mut len,
             );
-            if r != 0 && r != ERROR_INSUFFICIENT_BUFFER {
+            if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
                 RegCloseKey(hkey);
                 return Ok(None); // 值不存在（ERROR_FILE_NOT_FOUND 等）
             }
@@ -591,33 +694,49 @@ mod windows_impl {
     pub struct VbiosOverrideEntry {
         pub instance_id: String,
         pub description: String,
-        /// 操作前值是否存在。
+        /// 操作前 `vbios` 值是否存在。
+        pub had_vbios: bool,
+        /// 操作前 romOverride 片段数（00..FF + 000..999）。
+        pub had_romoverride: usize,
+        /// 任一 override（`vbios` 或 romOverride 链）是否存在。
         pub had_value: bool,
-        /// 是否真的删除了。
+        /// `vbios` 值是否真的删除了。
+        pub cleared_vbios: bool,
+        /// 实际删掉的 romOverride 值数。
+        pub cleared_romoverride: usize,
+        /// 是否真的清掉了任一 override。
         pub cleared: bool,
     }
 
     /// GPU 无关清除：枚举全部 NVIDIA 显示适配器（DIGCF_PRESENT 仍含代码
-    /// 43 的在位设备），对带 `vbios` 值的逐个删除。单管理员操作；返回
-    /// 全部 NVIDIA 适配器的处置清单（含没值的——便于核对没漏）。
+    /// 43 的在位设备），删除 `vbios` 值**和整条 romOverride 片段链**。
+    /// 两条通道独立计数——只有 romOverride 在写（`vbios` 不在）也是
+    /// "有 override"，不能报 no。单管理员操作；返回全部 NVIDIA 适配器
+    /// 的处置清单（含没值的——便于核对没漏）。
     pub fn clear_all_nvidia_overrides() -> Result<Vec<VbiosOverrideEntry>, Error> {
         let adapters = enumerate_display_adapters()?;
         let mut out = Vec::new();
         for a in adapters.into_iter().filter(|a| a.is_nvidia) {
-            let had = matches!(read_override(&a.instance_id), Ok(Some(_)));
-            let cleared = if had {
+            let had_vbios = read_override(&a.instance_id)?.is_some();
+            let had_romoverride = count_romoverride_values(&a.instance_id)?;
+            let cleared_vbios = if had_vbios {
                 clear_override(&a.instance_id)?
             } else {
                 false
             };
             // mVolt direct-patch 链（romOverride00..FF）一并清——reset 语义=
-            // 全恢复（vix unload 同样删 romOverride 族）。
-            let _ = clear_romoverride_all(&a.instance_id);
+            // 全恢复（vix unload 同样删 romOverride 族）。失败必须上抛，
+            // 不能 `let _ =` 后报 cleared: no。
+            let cleared_romoverride = clear_romoverride_all(&a.instance_id)?;
             out.push(VbiosOverrideEntry {
                 instance_id: a.instance_id,
                 description: a.description,
-                had_value: had,
-                cleared,
+                had_vbios,
+                had_romoverride,
+                had_value: had_vbios || had_romoverride > 0,
+                cleared_vbios,
+                cleared_romoverride,
+                cleared: cleared_vbios || cleared_romoverride > 0,
             });
         }
         Ok(out)
@@ -673,7 +792,16 @@ mod windows_impl {
             let hkey = open_driver_key(instance_id, KEY_READ | KEY_WRITE)?;
             let name = wide_name(VBIOS_VALUE_NAME);
             let r = RegDeleteValueW(hkey, name.as_ptr());
+            let flushed = RegFlushKey(hkey);
             RegCloseKey(hkey);
+            if r != 0 && r != ERROR_FILE_NOT_FOUND {
+                return Err(Error::from(format!(
+                    "RegDeleteValueW(vbios) failed: {r} (admin required?)",
+                )));
+            }
+            if flushed != 0 {
+                return Err(Error::from(format!("RegFlushKey failed: {flushed}")));
+            }
             Ok(r == 0)
         }
     }
@@ -812,6 +940,22 @@ mod windows_impl {
             Ok(Some(problem))
         } else {
             Ok(None)
+        }
+    }
+
+    #[cfg(test)]
+    mod wide_buf_tests {
+        use super::wide_buf_to_string;
+
+        #[test]
+        fn trims_the_terminating_nul() {
+            let text = "PCI\\VEN_10DE&DEV_1E37\\4&23F93F77&0&00E0";
+            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            buf.push(0);
+            assert_eq!(wide_buf_to_string(&buf, buf.len() as u32), text);
+            // SetupDi 的缓冲尾部可能有未用零；只取首个 NUL 前的内容。
+            buf.extend_from_slice(&[0, 0, 0]);
+            assert_eq!(wide_buf_to_string(&buf, buf.len() as u32), text);
         }
     }
 }

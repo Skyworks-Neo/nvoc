@@ -319,14 +319,10 @@ pub fn patch_power_budget_peak_mw(
             new_peak_mw: Some(peak_mw),
         });
     }
-    // 修复包含该表的镜像（首个 55 AA legacy image，长度 = 头部 +2 u16 ×512）。
-    let base = find_image_base(img)
-        .ok_or_else(|| Error::from("power_p2: 55 AA base not found for checksum repair"))?;
-    let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
-    let end = (base + size).min(img.len());
-    img[end - 1] = 0;
-    let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-    img[end - 1] = sum.wrapping_neg();
+    // 修复链上每个 PCIR/NPDS 镜像的加性校验。功率 cap 表在 BIT 'P' 指向
+    // 的数据镜像里，可能不是最后一个镜像——旧实现的 +2 u16 长度溢出到
+    // 文件尾，只修了最后一个镜像，中间镜像校验坏 = 驱动 code 43。
+    crate::vbios::image_chain::repair_image_checksums(img)?;
     Ok(patched)
 }
 
