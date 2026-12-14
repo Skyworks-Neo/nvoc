@@ -28,6 +28,10 @@ tiny_http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+
+# pwhash 只被 `cfg(not(windows))` 的 /etc/shadow 校验使用；放在目标段里，
+# Windows 构建不再把 pwhash 的 rand 0.8 / rand_chacha 0.3 拉进编译图。
+[target.'cfg(not(windows))'.dependencies]
 pwhash = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
