@@ -4970,6 +4970,15 @@ fn discovery_backend_set(command: Command, adapter: BackendAdapter) -> BackendSe
     match (command, adapter) {
         (Command::GetInfo, BackendAdapter::Nvapi) => BackendSet::Both,
         (Command::GetStatus, BackendAdapter::Nvapi) => BackendSet::Both,
+        // Linux get-vbios reads the image from pci-sysfs and needs the NVML
+        // minor number to resolve the BDF (the NVAPI image read has no
+        // implementation in GSP-RM). Without `Both`, discovery never calls
+        // `Nvml::init()` and the handler's `target.nvml()` reports a misleading
+        // "has no NVML backend" on every Linux box. Windows keeps the
+        // NVAPI-only inventory — it reads the image via
+        // NvAPI_GPU_GetVbiosImage and never touches NVML.
+        #[cfg(target_os = "linux")]
+        (Command::GetVbios, BackendAdapter::Nvapi) => BackendSet::Both,
         // The auto view of get-temp-thresholds merges BOTH backends into one
         // readout, so the NVML-preferred route must still discover the NVAPI
         // inventory — otherwise the NVAPI sections degrade to "no NvAPI
@@ -9109,9 +9118,21 @@ fn execute_target(
                 let root = linux_vbios_root();
                 let bdf = nvoc_core::linux_vbios::bdf_for_minor(&root, minor)
                     .map_err(|e| CliError::new(format!("get-vbios: {e}")))?;
-                let image = nvoc_core::linux_vbios::read_sysfs_rom(&root, &bdf).map_err(|e| {
-                    CliError::new(format!("get-vbios: sysfs rom read for {bdf}: {e}"))
-                })?;
+                let image = match nvoc_core::linux_vbios::read_sysfs_rom(&root, &bdf) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        // No raw image on this platform (e.g. GB10 has no ROM
+                        // BAR). NVML still knows the version string — report
+                        // it so the failure is actionable rather than bare.
+                        let version =
+                            nvoc_core::nvml::query_nvml_vbios_version(target.nvml()?, target.id.0)
+                                .unwrap_or_else(|| "unknown".to_owned());
+                        return Err(CliError::new(format!(
+                            "get-vbios: sysfs rom read for {bdf}: {e} \
+                             (NVML VBIOS version: {version})"
+                        )));
+                    }
+                };
                 linux_bdf = Some(bdf);
                 image
             } else {
@@ -15743,6 +15764,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("conflicts"));
+    }
+
+    #[test]
+    fn vbios_discovery_includes_nvml_on_linux() {
+        // get-vbios advertises NVAPI only (Windows reads the image through
+        // NvAPI_GPU_GetVbiosImage), but the Linux handler resolves the BDF
+        // through the NVML minor number. Discovery must therefore initialize
+        // NVML on Linux, otherwise `target.nvml()` reports a bogus
+        // "has no NVML backend" before the sysfs lane is ever reached.
+        assert_eq!(Command::GetVbios.adapters(), &[BackendAdapter::Nvapi]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            discovery_backend_set(Command::GetVbios, BackendAdapter::Nvapi),
+            BackendSet::Both
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            discovery_backend_set(Command::GetVbios, BackendAdapter::Nvapi),
+            BackendSet::Nvapi
+        );
     }
 
     #[test]

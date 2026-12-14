@@ -8,21 +8,30 @@ use nvml_wrapper::enums::device::FanControlPolicy;
 pub type NvmlPStateClockRange = (PerformanceState, u32, u32, u32, u32);
 
 // ---------------------------------------------------------------------------
-// Private helper: find an NVML device by NVAPI-style GPU ID (PCI bus * 256)
+// Private helper: find an NVML device by NVAPI-style GPU ID
+// ((domain << 16) | (bus << 8))
 // ---------------------------------------------------------------------------
 
 fn find_nvml_device(nvml: &'_ Nvml, gpu_id: u32) -> Option<nvml_wrapper::Device<'_>> {
-    let pci_bus = GpuId(gpu_id).pci_bus();
+    let id = GpuId(gpu_id);
+    let pci_bus = id.pci_bus();
+    let want_domain = id.pci_domain();
     let count = nvml.device_count().ok()?;
+    // Exact domain+bus wins; a bus-only hit is kept as a fallback for IDs
+    // that do not encode a domain (domain 0 / older NVAPI handles).
+    let mut bus_only = None;
     for i in 0..count {
         if let Ok(dev) = nvml.device_by_index(i)
             && let Ok(pci) = dev.pci_info()
             && pci.bus == pci_bus
         {
-            return Some(dev);
+            if pci.domain == want_domain {
+                return Some(dev);
+            }
+            bus_only.get_or_insert(dev);
         }
     }
-    None
+    bus_only
 }
 
 fn find_nvml_device_err(nvml: &'_ Nvml, gpu_id: u32) -> Result<nvml_wrapper::Device<'_>, Error> {
@@ -40,6 +49,18 @@ fn find_nvml_device_err(nvml: &'_ Nvml, gpu_id: u32) -> Result<nvml_wrapper::Dev
 pub fn query_nvml_uuid(nvml: &Nvml, gpu_id: u32) -> Option<String> {
     let device = find_nvml_device(nvml, gpu_id)?;
     device.uuid().ok()
+}
+
+/// Query the VBIOS version string via NVML (e.g. `9A.0B.34.00.00`).
+///
+/// This is the only VBIOS surface NVML exposes — it is what `nvidia-smi`
+/// reports and what `/proc/driver/nvidia/gpus/*/information` carries as
+/// `Video BIOS:`. It is used as a fallback when the raw image cannot be read
+/// (so Linux platforms without a PCI option ROM, like GB10, still report a
+/// useful identity instead of a bare failure).
+pub fn query_nvml_vbios_version(nvml: &Nvml, gpu_id: u32) -> Option<String> {
+    let device = find_nvml_device(nvml, gpu_id)?;
+    device.vbios_version().ok()
 }
 
 /// Query the driver minor number (`/dev/nvidia{N}` device index) via NVML —

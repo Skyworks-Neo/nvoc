@@ -9,16 +9,30 @@ use std::str::FromStr;
 pub struct GpuId(pub u32);
 
 impl GpuId {
+    /// Pack an NVAPI-style GPU id: `(domain << 16) | (bus << 8)`.
+    ///
+    /// On the common single-domain (domain 0) systems this is exactly the
+    /// historical `bus * 256`. NVAPI's Linux/SoC handles do carry the PCI
+    /// domain in bits 16+ (GB10 reports `0xF0100` for domain 0xF, bus 1),
+    /// and the old `bus * 256` / `id / 256` arithmetic silently folded the
+    /// domain into the bus there — e.g. `pci_bus()` returned 3841 for bus 1,
+    /// so every NVML lookup by GPU id missed.
     pub fn from_pci_bus(bus: u32) -> Self {
-        Self(bus.saturating_mul(256))
+        Self((bus & 0xFF) << 8)
     }
 
+    /// PCI bus number (bits 8..16), independent of the PCI domain.
     pub fn pci_bus(self) -> u32 {
-        self.0 / 256
+        (self.0 >> 8) & 0xFF
+    }
+
+    /// PCI domain number (bits 16+; 0 on single-domain systems).
+    pub fn pci_domain(self) -> u32 {
+        self.0 >> 16
     }
 
     pub fn from_pci_address(address: PciAddress) -> Self {
-        Self::from_pci_bus(address.bus)
+        Self(((address.domain & 0xFFFF) << 16) | ((address.bus & 0xFF) << 8))
     }
 
     pub fn from_pci_str(raw: &str) -> Result<Self, Error> {
