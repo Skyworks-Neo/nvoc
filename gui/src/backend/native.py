@@ -85,17 +85,47 @@ def apply_native_paths(
         os.environ[env] = value
 
 
+class _SerializedNative:
+    """One-lock proxy over the pynvoc module.
+
+    NVAPI is thread-safe by contract, but the private ClockClient RM escapes
+    are not serialized against each other on every driver branch: the
+    GRID/vGPU stack can wedge RM when two escapes overlap (live: T10 ERR! at
+    GUI startup, where the 8-worker runner overlapped info/get/status with the
+    tab-prebuild read waves). The CLI and TUI call one native function at a
+    time; funnel the GUI's calls through one RLock to get the same ordering.
+    """
+
+    def __init__(self, native: Any, lock: threading.RLock) -> None:
+        self._native = native
+        self._lock = lock
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._native, name)
+        if name.startswith("_") or not callable(attr):
+            return attr
+
+        def _locked(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return attr(*args, **kwargs)
+
+        return _locked
+
+
 class NativeBackend:
     def __init__(self, app: "App") -> None:
         self.app = app
         self._native: Any | None = None
         self._lock = threading.Lock()
+        self._native_lock = threading.RLock()
         self._action_running = False
         self._fallback_executor: ThreadPoolExecutor | None = None
 
     def _pynvoc(self) -> Any:
         if self._native is None:
             self._native = importlib.import_module("pynvoc")
+        if not isinstance(self._native, _SerializedNative):
+            self._native = _SerializedNative(self._native, self._native_lock)
         return self._native
 
     def list_gpus(self) -> tuple[int, str, list[dict[str, Any]]]:
@@ -111,7 +141,9 @@ class NativeBackend:
 
         Mobile dGPUs drop to GCOFF after a few idle seconds; NVAPI reads then
         fail and get misreported as 'unsupported' (mobile controls, P-States,
-        missing live-point data). Best-effort: desktop GPUs return False.
+        missing live-point data). Best-effort: core's GpuType gate skips
+        desktop/server parts (returns True without issuing the escape — the
+        T10 GRID stack must never see ForceGC6Exit).
         """
         try:
             wake = getattr(self._pynvoc(), "force_wake", None)

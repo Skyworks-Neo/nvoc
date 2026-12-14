@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from src.backend.base import FanSettings
 from src.backend.native import NativeBackend
@@ -226,3 +227,40 @@ def test_run_action_resets_running_flag_when_submit_fails() -> None:
     assert finished == [-1]
     assert any("Failed to schedule native action" in message for message in output)
     assert not backend._action_running
+
+
+def test_pynvoc_calls_are_serialized() -> None:
+    """Native calls must not overlap (T10 GRID wedges on concurrent
+    ClockClient escapes; the CLI/TUI are serial by construction)."""
+    app = FakeApp()
+    backend = NativeBackend(app)
+    call_lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    class SlowNative:
+        def query_status(self, _gpu: str, _backends: str) -> dict:
+            nonlocal active, peak
+            with call_lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.05)
+            with call_lock:
+                active -= 1
+            return {"ok": True}
+
+    backend._native = SlowNative()
+    results: list[dict] = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(backend._pynvoc().query_status("0", "both"))
+        )
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert peak == 1
+    assert len(results) == 4

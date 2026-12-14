@@ -2164,8 +2164,9 @@ fn force_wake(gpu: &str) -> PyResult<bool> {
         cache.entry(backends)?
     };
     let target = selected_target(&inventory.0, gpu)?;
-    // best-effort：桌面端（无 GC6）驱动返回 NoImplementation(-104) 等
-    // 错误，同样按"无需唤醒"返回 false，绝不向 Python 抛异常。
+    // best-effort：core 已按 GpuType::needs_gc6_wake() 门控——桌面/服务器卡
+    // 直接跳过 ForceGC6Exit（返回 true，无需唤醒）；移动/Unknown 才真正发
+    // escape，失败按"无需唤醒"返回 false，绝不向 Python 抛异常。
     Ok(target.force_wake().is_ok())
 }
 

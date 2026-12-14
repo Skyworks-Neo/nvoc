@@ -1,4 +1,5 @@
 use super::Error;
+use super::gpu_type::fetch_gpu_type;
 use ::nvapi::hi::Gpu;
 use nvml_wrapper::Nvml;
 use std::fmt;
@@ -201,7 +202,22 @@ impl<'a> GpuTarget<'a> {
     /// GpuType::needs_gc6_wake() 自动预唤醒。本方法供读操作序列、长驻进程
     /// 的显式唤醒等场景使用（auto-optimizer 的原生唤醒即走此入口）。
     pub fn force_wake(&self) -> Result<(), Error> {
-        self.nvapi()?.force_gc6_exit().map_err(Error::from)
+        let gpu = self.nvapi()?;
+        // GC6 is a mobile-dGPU power state. Mirror operation::run's
+        // GpuType::needs_gc6_wake() gate: desktop/server parts — including
+        // the ServerTuringTesla GRID/vGPU stack — must NOT receive the
+        // ForceGC6Exit escape. It is unimplemented there (-104) and on some
+        // vGPU branches the unknown escape wedges RM; the GUI's read-failure
+        // retry path used to fire it unconditionally. Unknown/unreadable
+        // GPUs keep the conservative wake (the GCOFF case this exists for).
+        let need_wake = match gpu.info() {
+            Ok(info) => fetch_gpu_type(&info).map_or(true, |gpu_type| gpu_type.needs_gc6_wake()),
+            Err(_) => true,
+        };
+        if !need_wake {
+            return Ok(());
+        }
+        gpu.force_gc6_exit().map_err(Error::from)
     }
 
     pub(crate) fn nvapi(&self) -> Result<&'a Gpu, Error> {
