@@ -3075,20 +3075,22 @@ impl GpuOperation for QueryNvapiRegisterThermals {
     }
 }
 
-/// PowerChannels control write (raw driver-unit value: mA on OCP current
-/// channels, mW on the board-power row; the CLI resolves nvvdd/msvdd to
-/// the generation's OCP pair or takes any `get-pwr-cur-info` index).
-/// nvapi-rs clamps to the driver [min,max] window (plus the 1..5001 A
-/// envelope on OCP current channels) and runs the full RMW + readback +
-/// rollback recipe. HIGH RISK: raising an OCP ceiling disables a safety
-/// net. Every generation shares the xOCD compact control geometry
+/// PowerChannels control write keyed by the **unique info-table index**
+/// (raw driver-unit value: mA on OCP current channels, mW on the
+/// board-power row; the CLI resolves numeric targets by `get-pwr-cur-info`
+/// index and named nvvdd/msvdd aliases to that channel's index). The index
+/// is the info-mask bit position: `(policy_id, subtype)` is not unique on
+/// every platform (GB10 has `(19,8)`/`(19,9)` twice), so writes are keyed
+/// by index only. nvapi-rs clamps to the driver [min,max] window (plus the
+/// 1..5001 A envelope on OCP current channels) and runs the full RMW +
+/// readback + rollback recipe. HIGH RISK: raising an OCP ceiling disables a
+/// safety net. Every generation shares the xOCD compact control geometry
 /// (stamp v1|2636, feature-detected at runtime); the old pre-50 -9
 /// "fail-closed" was a stamp typo, not a generation gate. Pre-Ampere GPUs
 /// are refused unless `force` is set (see [`poison_write_gate`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SetNvapiPowerChannelValue {
-    pub policy_id: u32,
-    pub subtype: u32,
+    pub index: u32,
     pub value_raw: u32,
     pub force: bool,
 }
@@ -3104,7 +3106,7 @@ impl GpuOperation for SetNvapiPowerChannelValue {
         poison_write_gate(target, self.force)?;
         target
             .nvapi()?
-            .set_power_channel_value(self.policy_id, self.subtype, self.value_raw)
+            .set_power_channel_index(self.index, self.value_raw)
             .map_err(Error::from)
     }
 }

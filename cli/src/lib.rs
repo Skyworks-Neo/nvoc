@@ -7607,8 +7607,7 @@ fn execute_target(
             let applied = run(
                 target,
                 SetNvapiPowerChannelValue {
-                    policy_id: channel.policy_id,
-                    subtype: channel.subtype,
+                    index: channel.index,
                     value_raw,
                     force,
                 },
