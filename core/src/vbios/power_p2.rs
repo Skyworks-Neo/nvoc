@@ -148,14 +148,112 @@ pub struct PowerBudgetPatch {
     pub new_peak_mw: Option<u32>,
 }
 
-/// 一个 direct-patch 点位：P+0x2C cap 条目 peak 域（+0xA）的镜像内绝对
-/// 偏移 + 旧值。`set-vbios-direct-patch` 用它构造 romOverride 片段。
+/// 一批 cap 条目的 min/default/peak 写回结果（`--power-min-w` /
+/// `--power-default` / `--power-max-w` 同跑时用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerBudgetLimitsPatch {
+    pub index: usize,
+    pub tag: u8,
+    pub minimum_offset: usize,
+    pub default_offset: usize,
+    pub peak_offset: usize,
+    /// (old, new)，只在值实际变化时出现。
+    pub minimum: Option<(u32, u32)>,
+    pub default: Option<(u32, u32)>,
+    pub peak: Option<(u32, u32)>,
+}
+
+/// 同一条 cap 条目上按需写 min/default/peak（mW）。只打 cap 条目，绝不
+/// 盲扫全表（2070 code 43 教训同 [`patch_power_budget_peak_mw`]）。
+///
+/// `minimum`/`default` 任一给出时做驱动一致性校验 `min <= default <= max`
+/// （按写后三值）；只给 `peak` 时保持旧的“只抬/只改上限”语义，不校验，
+/// 避免改变既有 `--power-max-w` 行为。
+pub fn patch_power_budget_limits_mw(
+    img: &mut [u8],
+    minimum_mw: Option<u32>,
+    default_mw: Option<u32>,
+    peak_mw: Option<u32>,
+) -> Result<Vec<PowerBudgetLimitsPatch>, Error> {
+    if minimum_mw.is_none() && default_mw.is_none() && peak_mw.is_none() {
+        return Ok(Vec::new());
+    }
+    let points = locate_power_budget_cap_peak(img)?;
+    let validate = minimum_mw.is_some() || default_mw.is_some();
+    let mut out = Vec::new();
+    let mut wrote = false;
+    for p in points {
+        let new_minimum = minimum_mw.or(p.old_minimum_mw);
+        let new_default = default_mw.or(p.old_default_mw);
+        let new_peak = peak_mw.or(p.old_peak_mw);
+        if validate {
+            let (Some(minimum), Some(default), Some(peak)) = (new_minimum, new_default, new_peak)
+            else {
+                return Err(Error::from(
+                    "power_p2: compact avg-only budget has no min/max fields to validate",
+                ));
+            };
+            if minimum > default || default > peak {
+                return Err(Error::from(format!(
+                    "power_p2: cap entry {} would become min/default/max = {minimum}/{default}/{peak} mW \
+                     (driver requires min<=default<=max); raise --power-max-w too",
+                    p.index
+                )));
+            }
+        }
+        let mut patch = PowerBudgetLimitsPatch {
+            index: p.index,
+            tag: p.tag,
+            minimum_offset: p.minimum_offset,
+            default_offset: p.default_offset,
+            peak_offset: p.peak_offset,
+            minimum: None,
+            default: None,
+            peak: None,
+        };
+        if let Some(value) = minimum_mw
+            && p.old_minimum_mw != Some(value)
+        {
+            img[p.minimum_offset..p.minimum_offset + 4].copy_from_slice(&value.to_le_bytes());
+            patch.minimum = Some((p.old_minimum_mw.unwrap_or(0), value));
+            wrote = true;
+        }
+        if let Some(value) = default_mw
+            && p.old_default_mw != Some(value)
+        {
+            img[p.default_offset..p.default_offset + 4].copy_from_slice(&value.to_le_bytes());
+            patch.default = Some((p.old_default_mw.unwrap_or(0), value));
+            wrote = true;
+        }
+        if let Some(value) = peak_mw
+            && p.old_peak_mw != Some(value)
+        {
+            img[p.peak_offset..p.peak_offset + 4].copy_from_slice(&value.to_le_bytes());
+            patch.peak = Some((p.old_peak_mw.unwrap_or(0), value));
+            wrote = true;
+        }
+        if patch.minimum.is_some() || patch.default.is_some() || patch.peak.is_some() {
+            out.push(patch);
+        }
+    }
+    if wrote {
+        crate::vbios::image_chain::repair_image_checksums(img)?;
+    }
+    Ok(out)
+}
+
+/// 一个 direct-patch 点位：P+0x2C cap 条目的 min/default/peak 三域偏移
+/// 与旧值。`set-vbios-direct-patch` 用它构造 romOverride 片段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerBudgetCapPoint {
     pub index: usize,
-    /// peak/max 域（entry+0xA）的镜像内绝对偏移。
+    /// min/default/peak 域的镜像内绝对偏移（entry+2/+6/+0xA）。
+    pub minimum_offset: usize,
+    pub default_offset: usize,
     pub peak_offset: usize,
     pub tag: u8,
+    pub old_minimum_mw: Option<u32>,
+    pub old_default_mw: Option<u32>,
     pub old_peak_mw: Option<u32>,
 }
 
@@ -206,8 +304,12 @@ pub fn locate_power_budget_cap_peak(data: &[u8]) -> Result<Vec<PowerBudgetCapPoi
         .into_iter()
         .map(|i| PowerBudgetCapPoint {
             index: i,
+            minimum_offset: entry_off(i) + 2,
+            default_offset: entry_off(i) + 6,
             peak_offset: entry_off(i) + 0xA,
             tag: data[entry_off(i)],
+            old_minimum_mw: u32_at(data, entry_off(i) + 2),
+            old_default_mw: u32_at(data, entry_off(i) + 6),
             old_peak_mw: u32_at(data, entry_off(i) + 0xA),
         })
         .collect())
@@ -897,6 +999,57 @@ mod tests {
         let end = (base + size).min(img.len());
         let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
         assert_eq!(sum, 0, "image checksum must stay zero after patch");
+    }
+
+    /// cap 条目 min/default/peak 三值同写（`--power-min-w` /
+    /// `--power-default` / `--power-max-w` 同跑），并校验驱动一致性。
+    #[test]
+    fn power_budget_limits_patch_roundtrip() {
+        let Ok(d0) = std::fs::read("../1.rom") else {
+            eprintln!("skip: 1.rom not present");
+            return;
+        };
+        let before = find_power_budget(&d0).expect("ok").expect("budget");
+        let cap_idx = usize::from(before.cap_entry.expect("cap entry"));
+        let old_min = before.entries[cap_idx].min_mw.expect("min");
+        let old_avg = before.entries[cap_idx].avg_mw.expect("default");
+        let old_peak = before.entries[cap_idx].peak_mw.expect("peak");
+
+        let mut img = d0.clone();
+        let patched = patch_power_budget_limits_mw(
+            &mut img,
+            Some(old_min + 1_000),
+            Some(old_avg + 2_000),
+            Some(old_peak + 3_000),
+        )
+        .expect("patched");
+        assert_eq!(patched.len(), 1);
+        assert_eq!(patched[0].index, cap_idx);
+        assert_eq!(patched[0].minimum, Some((old_min, old_min + 1_000)));
+        assert_eq!(patched[0].default, Some((old_avg, old_avg + 2_000)));
+        assert_eq!(patched[0].peak, Some((old_peak, old_peak + 3_000)));
+
+        let after = find_power_budget(&img).expect("ok").expect("budget");
+        let cap = &after.entries[cap_idx];
+        assert_eq!(cap.min_mw, Some(old_min + 1_000));
+        assert_eq!(cap.avg_mw, Some(old_avg + 2_000));
+        assert_eq!(cap.peak_mw, Some(old_peak + 3_000));
+        for (b, a) in before.entries.iter().zip(after.entries.iter()) {
+            if b.index != cap_idx {
+                assert_eq!(b.raw_hex, a.raw_hex, "entry {} must be untouched", b.index);
+            }
+        }
+        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
+        let size = (usize::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8)) * 512;
+        let end = (base + size).min(img.len());
+        let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        assert_eq!(sum, 0, "image checksum must stay zero after patch");
+
+        // default > peak 必须拒绝（驱动要求 min<=default<=max）。
+        let mut bad = d0.clone();
+        assert!(
+            patch_power_budget_limits_mw(&mut bad, None, Some(old_peak + 1_000), None).is_err()
+        );
     }
 
     #[test]

@@ -413,7 +413,9 @@ pub struct PowerPolicyRow {
     pub minimum_raw: u32,
     pub default_raw: u32,
     pub maximum_raw: u32,
-    /// maximum 字段绝对偏移（写回参考；本 parser 只读）。
+    /// min/default/max 字段绝对偏移（写回参考）。
+    pub minimum_offset: usize,
+    pub default_offset: usize,
     pub maximum_offset: usize,
     /// true = mA（flags bit4），false = mW。
     pub unit_ma: bool,
@@ -473,6 +475,8 @@ pub fn power_policy(data: &[u8], ctx: &TableContext) -> Result<PowerPolicy, Erro
             minimum_raw: u32_at(data, row + 2)?,
             default_raw: u32_at(data, row + 6)?,
             maximum_raw: u32_at(data, row + 10)?,
+            minimum_offset: row + 2,
+            default_offset: row + 6,
             maximum_offset: row + 10,
             unit_ma: flags & 0x10 != 0,
         });
@@ -513,6 +517,101 @@ pub fn power_policy(data: &[u8], ctx: &TableContext) -> Result<PowerPolicy, Erro
         notebook,
         rows,
     })
+}
+
+/// 一条 Policies 行字段写回（`get-pwr-cur-info` 的 index）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPolicyFieldWrite {
+    pub row: usize,
+    /// `"min"` / `"default"` / `"max"`。
+    pub field: &'static str,
+    /// 字段绝对偏移。
+    pub offset: usize,
+    pub old_raw: u32,
+    pub new_raw: u32,
+}
+
+/// 定位任意 Policies 行的 min/default/max 写点（只读）。行号 = VBIOS
+/// `power_policy.rows[].row` = `get-pwr-cur-info` 的 index；值单位随行：
+/// 功率行 mW、电流行 mA（调用方把 W/A 换算成 milli）。
+///
+/// 写后三值必须满足 `min <= default <= max`（驱动一致性），否则 fail
+/// closed；只给一个字段时用其余字段的 stock 值补全再校验。
+pub fn locate_power_policy_override(
+    data: &[u8],
+    ctx: &TableContext,
+    row_index: usize,
+    minimum_milli: Option<u32>,
+    default_milli: Option<u32>,
+    maximum_milli: Option<u32>,
+) -> Result<Vec<PowerPolicyFieldWrite>, Error> {
+    let policy = power_policy(data, ctx)?;
+    let row = policy.rows.get(row_index).ok_or_else(|| {
+        Error::from(format!(
+            "vbios: power policy row {row_index} not present (0..{})",
+            policy.rows.len()
+        ))
+    })?;
+    let final_minimum = minimum_milli.unwrap_or(row.minimum_raw);
+    let final_default = default_milli.unwrap_or(row.default_raw);
+    let final_maximum = maximum_milli.unwrap_or(row.maximum_raw);
+    if final_minimum > final_default || final_default > final_maximum {
+        return Err(Error::from(format!(
+            "vbios: power policy row {row_index} would become min/default/max = \
+             {final_minimum}/{final_default}/{final_maximum} ({}); driver requires min<=default<=max",
+            if row.unit_ma { "mA" } else { "mW" }
+        )));
+    }
+    let mut writes = Vec::new();
+    for (field, offset, old, new) in [
+        ("min", row.minimum_offset, row.minimum_raw, minimum_milli),
+        (
+            "default",
+            row.default_offset,
+            row.default_raw,
+            default_milli,
+        ),
+        ("max", row.maximum_offset, row.maximum_raw, maximum_milli),
+    ] {
+        if let Some(new) = new
+            && new != old
+        {
+            writes.push(PowerPolicyFieldWrite {
+                row: row_index,
+                field,
+                offset,
+                old_raw: old,
+                new_raw: new,
+            });
+        }
+    }
+    Ok(writes)
+}
+
+/// 写一条 Policies 行的 min/default/max（原始表单位）并修复镜像校验。
+pub fn patch_power_policy_override(
+    img: &mut [u8],
+    ctx: &TableContext,
+    row_index: usize,
+    minimum_milli: Option<u32>,
+    default_milli: Option<u32>,
+    maximum_milli: Option<u32>,
+) -> Result<Vec<PowerPolicyFieldWrite>, Error> {
+    let writes = locate_power_policy_override(
+        img,
+        ctx,
+        row_index,
+        minimum_milli,
+        default_milli,
+        maximum_milli,
+    )?;
+    for write in &writes {
+        img[write.offset..write.offset + 4].copy_from_slice(&write.new_raw.to_le_bytes());
+    }
+    if !writes.is_empty() {
+        repair_legacy_image_checksum(img)?;
+    }
+    Ok(writes)
 }
 
 // ── rail 表 ─────────────────────────────────────────────────────────────
@@ -2790,6 +2889,80 @@ mod tests {
         );
         assert_eq!(changed.len(), 5, "expected 4 value bytes + checksum");
         assert_eq!(changed[4], checksum_off);
+    }
+
+    /// T10 真 ROM：任意 Policies 行（TGP row2）min/default/max 三值覆写；
+    /// 只动 3 个 u32 + 所在镜像校验，行号/偏移与 `get-pwr-cur-info` 一致。
+    #[test]
+    fn t10_power_policy_override_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let (family, _) = detect_family(&d).expect("T10 family");
+        let ctx = TableContext::new(&d, family).expect("T10 ctx");
+        let before = power_policy(&d, &ctx).expect("power policy");
+        assert_eq!(before.tgp_index, 2);
+        let row = &before.rows[before.tgp_index];
+        assert_eq!(row.kind, 1);
+        assert!(!row.unit_ma);
+        assert_eq!(
+            (row.minimum_raw, row.default_raw, row.maximum_raw),
+            (100_000, 150_000, 150_000)
+        );
+        assert_eq!(row.offset, 0x32C1B);
+        assert_eq!(row.minimum_offset, 0x32C1D);
+        assert_eq!(row.default_offset, 0x32C21);
+        assert_eq!(row.maximum_offset, 0x32C25);
+
+        let mut img = d.clone();
+        let writes = patch_power_policy_override(
+            &mut img,
+            &ctx,
+            before.tgp_index,
+            Some(120_000),
+            Some(200_000),
+            Some(350_000),
+        )
+        .expect("power policy patch");
+        assert_eq!(writes.len(), 3);
+        let after = power_policy(&img, &TableContext::new(&img, family).expect("ctx2"))
+            .expect("reparse power policy");
+        let row = &after.rows[after.tgp_index];
+        assert_eq!(
+            (row.minimum_raw, row.default_raw, row.maximum_raw),
+            (120_000, 200_000, 350_000)
+        );
+
+        // 只改 3 个 u32 中实际变化的 8 个值字节 + 所在镜像校验（0x4F9FF）。
+        let changed: Vec<usize> = d
+            .iter()
+            .zip(img.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(changed.len(), 9, "8 value bytes + 1 checksum");
+        assert_eq!(changed[8], 0x4F9FF);
+        assert!(
+            changed[..8]
+                .iter()
+                .all(|off| (0x32C1D..0x32C29).contains(off)),
+            "unexpected changed bytes: {changed:x?}"
+        );
+        // 驱动一致性：min>default 必须拒绝。
+        assert!(
+            locate_power_policy_override(
+                &d,
+                &ctx,
+                before.tgp_index,
+                Some(200_000),
+                Some(100_000),
+                None
+            )
+            .is_err()
+        );
     }
 
     /// Ampere 24B 方程的链接是 u8，`0xFF` 是 none 哨兵而非表内索引。

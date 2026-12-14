@@ -6163,6 +6163,52 @@ pub(crate) fn patch_wall_any_family(
     crate::vbios::tables_v3::patch_voltage_wall_millivolts(img, &ctx, role, millivolts).map(|_| ())
 }
 
+/// 任意 Policies 行的 min/default/max 写面（3x；GB20x 该表几何未审）。
+#[cfg(windows)]
+fn patch_power_policy_override_any_family(
+    img: &mut [u8],
+    over: &PowerPolicyOverride,
+) -> Result<Vec<crate::vbios::tables_v3::PowerPolicyFieldWrite>, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "power-policy: GB20x power-policy writer is not implemented (3x only)",
+        ));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "power-policy: image family unrecognized (3x Turing/Ampere/Ada only)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+    let (minimum, default, maximum) = power_policy_override_milli(over);
+    crate::vbios::tables_v3::patch_power_policy_override(
+        img, &ctx, over.row, minimum, default, maximum,
+    )
+}
+
+/// fragment 车道：只定位 Policies 行字段，不写。
+#[cfg(windows)]
+fn locate_power_policy_override_any_family(
+    img: &[u8],
+    over: &PowerPolicyOverride,
+) -> Result<Vec<crate::vbios::tables_v3::PowerPolicyFieldWrite>, Error> {
+    if crate::vbios::gb20x::parse_layout(img).is_ok() {
+        return Err(Error::from(
+            "power-policy: GB20x power-policy writer is not implemented (3x only)",
+        ));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
+        return Err(Error::from(
+            "power-policy: image family unrecognized (3x Turing/Ampere/Ada only)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
+    let (minimum, default, maximum) = power_policy_override_milli(over);
+    crate::vbios::tables_v3::locate_power_policy_override(
+        img, &ctx, over.row, minimum, default, maximum,
+    )
+}
+
 /// CLK_DOMAIN delta range（BIT_C[2] / GV HAL row）的统一返回类型。
 /// 3x（Turing/Ampere/Ada）走 `tables_v3` 的 v0x35/v0x40 表；Pascal
 /// （GP100/P100 v0x10）走 `legacy::find_clock_domain_gate`。GB20x 的
@@ -6348,6 +6394,28 @@ impl GpuOperation for QueryVbiosOverrideStatus {
     }
 }
 
+/// 任意 `get-pwr-cur-info` Policies 行的 min/default/max 覆写。
+/// 值单位随行：功率行 W、电流行 A（执行时 ×1000 成 mW/mA）。
+#[derive(Clone, Copy, Debug)]
+pub struct PowerPolicyOverride {
+    /// `get-pwr-cur-info` / VBIOS `power_policy.rows[].row` 行号。
+    pub row: usize,
+    pub minimum: Option<f64>,
+    pub default: Option<f64>,
+    pub maximum: Option<f64>,
+}
+
+fn power_policy_override_milli(
+    over: &PowerPolicyOverride,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let scale = |value: Option<f64>| value.map(|v| (v * 1000.0).round() as u32);
+    (
+        scale(over.minimum),
+        scale(over.default),
+        scale(over.maximum),
+    )
+}
+
 /// 写入 `vbios` REG_BINARY override。HIGH RISK：驱动初始化时消费——默认
 /// 模式重启 Windows 生效，GSP 固件模式设备禁用/启用即可。需要管理员。
 #[derive(Clone, Debug)]
@@ -6356,6 +6424,13 @@ pub struct SetVbiosOverride {
     /// peak/max 域（entry+0xA）改写后修复镜像加性校验。nvidia-smi 的
     /// Max Power Limit 源头。
     pub power_peak_mw: Option<u32>,
+    /// TGP/board cap 条目的 min 域（entry+2，mW，`--power-min-w`）。
+    pub power_minimum_mw: Option<u32>,
+    /// TGP/board cap 条目的 default/avg 域（entry+6，mW，
+    /// `--power-default`）。
+    pub power_default_mw: Option<u32>,
+    /// 任意 Policies 行的 min/default/max（`--power-policy INDEX:...`）。
+    pub power_policy_override: Option<PowerPolicyOverride>,
     /// 外部镜像直写（vix editor patch 好的 .rom）；与 `power_peak_mw` 互斥
     /// 且优先。
     pub image: Option<Vec<u8>>,
@@ -6852,6 +6927,49 @@ impl GpuOperation for SetVbiosOverride {
                     )?);
                 }
                 let mut factory_clock_patches = Vec::new();
+                if self.power_minimum_mw.is_some() || self.power_default_mw.is_some() {
+                    for p in crate::vbios::power_p2::patch_power_budget_limits_mw(
+                        &mut img,
+                        self.power_minimum_mw,
+                        self.power_default_mw,
+                        self.power_peak_mw,
+                    )? {
+                        if let Some((old, new)) = p.minimum {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-min".to_string(),
+                                offset: p.minimum_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                        if let Some((old, new)) = p.default {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-default".to_string(),
+                                offset: p.default_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                        if let Some((old, new)) = p.peak {
+                            factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                                source: "board-power-cap".to_string(),
+                                offset: p.peak_offset,
+                                old_raw: i64::from(old),
+                                new_raw: i64::from(new),
+                            });
+                        }
+                    }
+                }
+                if let Some(over) = &self.power_policy_override {
+                    for write in patch_power_policy_override_any_family(&mut img, over)? {
+                        factory_clock_patches.push(super::result::VbiosSurfacePatch {
+                            source: format!("power-policy-{}", write.field),
+                            offset: write.offset,
+                            old_raw: i64::from(write.old_raw),
+                            new_raw: i64::from(write.new_raw),
+                        });
+                    }
+                }
                 for (entry_index, khz) in &self.factory_clock_khz {
                     factory_clock_patches.push(patch_factory_clock_any_family(
                         &mut img,
@@ -6940,6 +7058,9 @@ impl GpuOperation for SetVbiosOverride {
                     });
                 }
                 if self.power_peak_mw.is_none()
+                    && self.power_minimum_mw.is_none()
+                    && self.power_default_mw.is_none()
+                    && self.power_policy_override.is_none()
                     && self.voltage_walls_mv.is_empty()
                     && self.thermal_temps.is_empty()
                     && self.factory_clock_khz.is_empty()
@@ -6954,7 +7075,7 @@ impl GpuOperation for SetVbiosOverride {
                     && self.vf_offset_range.is_none()
                 {
                     return Err(Error::from(
-                        "set-vbios-override: need --power-max-w / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
+                        "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
                     ));
                 }
                 let patched = patched
@@ -7039,6 +7160,12 @@ pub struct SetVbiosDirectPatch {
     /// 目标功率上限（mW）：live 镜像定位 P+0x2C cap 条目 peak 域
     /// （与整镜像车道同一字节），构造通配指纹片段写入。
     pub power_peak_mw: Option<u32>,
+    /// TGP/board cap 条目的 min 域（entry+2，mW）。
+    pub power_minimum_mw: Option<u32>,
+    /// TGP/board cap 条目的 default/avg 域（entry+6，mW）。
+    pub power_default_mw: Option<u32>,
+    /// 任意 Policies 行的 min/default/max（fragment 车道）。
+    pub power_policy_override: Option<PowerPolicyOverride>,
     /// NVVDD OCP 电流上限（mA）：live 镜像定位功率策略表 kind==10 行
     /// （文档化 NVVDD OCP；无 kind-10 行时报错并列出全部行供 raw 片段
     /// 手动打点）。
@@ -7093,6 +7220,9 @@ impl GpuOperation for SetVbiosDirectPatch {
         #[cfg(windows)]
         {
             if self.power_peak_mw.is_none()
+                && self.power_minimum_mw.is_none()
+                && self.power_default_mw.is_none()
+                && self.power_policy_override.is_none()
                 && self.ocp_milliamps.is_none()
                 && self.ocp_default_milliamps.is_none()
                 && self.voltage_walls_mv.is_empty()
@@ -7110,7 +7240,7 @@ impl GpuOperation for SetVbiosDirectPatch {
                 && self.raw_patches.is_empty()
             {
                 return Err(Error::from(
-                    "set-vbios-override --mode patch: need --power-max-w / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
+                    "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
                 ));
             }
             let (instance_id, description) = match_nvidia_adapter(target)?;
@@ -7131,6 +7261,67 @@ impl GpuOperation for SetVbiosDirectPatch {
                             .collect(),
                         old_peak_mw: p.old_peak_mw.map(i64::from),
                         source: "board-power-cap".to_string(),
+                    });
+                }
+            }
+            if self.power_minimum_mw.is_some() || self.power_default_mw.is_some() {
+                for p in crate::vbios::power_p2::locate_power_budget_cap_peak(&image)? {
+                    let final_minimum = self.power_minimum_mw.or(p.old_minimum_mw);
+                    let final_default = self.power_default_mw.or(p.old_default_mw);
+                    let final_peak = self.power_peak_mw.or(p.old_peak_mw);
+                    if let (Some(minimum), Some(default), Some(peak)) =
+                        (final_minimum, final_default, final_peak)
+                        && (minimum > default || default > peak)
+                    {
+                        return Err(Error::from(format!(
+                            "power cap entry {} would become min/default/max = \
+                             {minimum}/{default}/{peak} mW (driver requires min<=default<=max); \
+                             raise --power-max-w too",
+                            p.index
+                        )));
+                    }
+                    for (offset, value, old, source) in [
+                        (
+                            p.minimum_offset,
+                            self.power_minimum_mw,
+                            p.old_minimum_mw,
+                            "board-power-min",
+                        ),
+                        (
+                            p.default_offset,
+                            self.power_default_mw,
+                            p.old_default_mw,
+                            "board-power-default",
+                        ),
+                    ] {
+                        let Some(value) = value else { continue };
+                        new_pairs.push((offset as u32, value.to_le_bytes().to_vec()));
+                        patches.push(super::result::VbiosDirectPatchEntry {
+                            offset: offset as u32,
+                            data_hex: value
+                                .to_le_bytes()
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect(),
+                            old_peak_mw: old.map(i64::from),
+                            source: source.to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some(over) = &self.power_policy_override {
+                for write in locate_power_policy_override_any_family(&image, over)? {
+                    new_pairs.push((write.offset as u32, write.new_raw.to_le_bytes().to_vec()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: write.offset as u32,
+                        data_hex: write
+                            .new_raw
+                            .to_le_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect(),
+                        old_peak_mw: Some(i64::from(write.old_raw)),
+                        source: format!("power-policy-{}", write.field),
                     });
                 }
             }
@@ -7323,6 +7514,17 @@ impl GpuOperation for SetVbiosDirectPatch {
                 });
                 new_pairs.push((*off, bytes.clone()));
             }
+            // 同一 offset 可能被 shortcut（--power-max-w/--power-default）与
+            // --power-policy 同时点名：后写者胜，避免重复片段。
+            let mut deduped: Vec<(u32, Vec<u8>)> = Vec::new();
+            for (offset, data) in new_pairs {
+                if let Some(existing) = deduped.iter_mut().find(|(off, _)| *off == offset) {
+                    existing.1 = data;
+                } else {
+                    deduped.push((offset, data));
+                }
+            }
+            let new_pairs = deduped;
             let (chain, kept_existing, replaced_existing) = if self.overwrite_chain {
                 let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)
                     .unwrap_or_default();

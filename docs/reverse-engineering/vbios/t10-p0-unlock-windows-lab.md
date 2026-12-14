@@ -191,6 +191,20 @@ nvidia-smi --query-gpu=power.max,power.default_limit,power.limit --format=csv,no
   sustained power 能到 160 且 clock 上升 → 功耗受限成立。每次 +5–10 W，
   观察温度/稳定性；T10 是 150 W 卡，别一步到 200。
 - 若 `power.max` 没变：cap entry 定位失败/驱动不读；记录，reset 后走 L3/L4。
+- 需要同时抬 `power.default_limit` 时用 `--power-default`（两者必须成对，
+  驱动要求 min<=default<=max）：
+
+```powershell
+.\nvoc-cli.exe set-vbios-override --mode patch --power-max-w 200 --power-default 200 --auto-apply
+```
+
+- 任意 `get-pwr-cur-info` Policies 行（不只 TGP）可以用 index 直接覆写
+  min/default/max；功率行用 W、电流行（OCP）用 A，`-` 跳过字段：
+
+```powershell
+.\nvoc-cli.exe set-vbios-override --mode patch --power-policy 2:100,200,200 --auto-apply
+.\nvoc-cli.exe set-vbios-override --mode patch --power-policy 13:,170,216 --auto-apply
+```
 
 ### L2 — 温度墙（若 throttle = thermal）
 

@@ -1880,6 +1880,9 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     options: Box::leak(Box::new([
                         "mode",
                         "power-max-w",
+                        "power-min-w",
+                        "power-default",
+                        "power-policy",
                         "ocp-amps",
                         "nvvdd-ocp-amps-default",
                         "volt-rel-mv",
@@ -3979,6 +3982,21 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .value_name("W")
             .action(ArgAction::Set)
             .help("set-vbios-override: target power ceiling in watts (nvidia-smi Max Power Limit source; the P+0x2C power-budget cap entry). --mode file patches the image + checksum + writes the `vbios` whole-image value; --mode patch writes a wildcard romOverride fragment for the same byte. Admin; consumed at the next driver init"),
+        "power-min-w" => Arg::new("power-min-w")
+            .long("power-min-w")
+            .value_name("W")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): TGP/board cap entry MIN in watts (entry+2, the same P+0x2C cap entry as --power-max-w). The driver requires min<=default<=max, so raise --power-default/--power-max-w with it; values are passed through verbatim (no safety clamp)"),
+        "power-default" => Arg::new("power-default")
+            .long("power-default")
+            .value_name("W")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): TGP/board cap entry DEFAULT/avg in watts (entry+6, same cap entry as --power-max-w; the value NVAPI/`get-pwr-cur-info` reports as default). Pair with --power-max-w (and --power-min-w if needed) so min<=default<=max holds"),
+        "power-policy" => Arg::new("power-policy")
+            .long("power-policy")
+            .value_name("INDEX:MIN,DEFAULT,MAX")
+            .action(ArgAction::Set)
+            .help("set-vbios-override (both modes): override any `get-pwr-cur-info` Policies row's min/default/max. INDEX = the row index (VBIOS power-policy row = NVAPI Policies index); values use the row's display unit (power rows W, current rows A); use '-' or an empty field to skip, e.g. '2:100,150,350' or '2::,350'. The final triple must satisfy min<=default<=max (driver consistency). 3x Turing/Ampere/Ada only; GB20x/Pascal fail closed"),
         "ocp-amps" => Arg::new("ocp-amps")
             .long("ocp-amps")
             .value_name("A")
@@ -8673,6 +8691,8 @@ fn execute_target(
                             .map_err(|e| CliError::new(format!("--nvvdd-ocp-amps-default: {e}")))
                     })
                     .transpose()?;
+                let (power_minimum_mw, power_default_mw, power_policy_override) =
+                    parse_power_limit_opts(invocation)?;
                 let mut raw_patches: Vec<(u32, Vec<u8>)> = Vec::new();
                 for spec in invocation.options.get("patch").into_iter().flatten() {
                     let (off, hex) = spec.split_once('=').ok_or_else(|| {
@@ -8700,6 +8720,9 @@ fn execute_target(
                     raw_patches.push((off, bytes));
                 }
                 if watts.is_none()
+                    && power_minimum_mw.is_none()
+                    && power_default_mw.is_none()
+                    && power_policy_override.is_none()
                     && ocp.is_none()
                     && ocp_def.is_none()
                     && voltage_walls_mv.is_empty()
@@ -8717,12 +8740,15 @@ fn execute_target(
                     && raw_patches.is_empty()
                 {
                     return Err(CliError::new(
-                        "set-vbios-override --mode patch: need --power-max-w / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch"
+                        "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch"
                             .to_string(),
                     ));
                 }
                 let op = SetVbiosDirectPatch {
                     power_peak_mw: watts.map(|w| (w * 1000.0).round() as u32),
+                    power_minimum_mw,
+                    power_default_mw,
+                    power_policy_override,
                     ocp_milliamps: ocp.map(|a| (a * 1000.0).round() as u32),
                     ocp_default_milliamps: ocp_def.map(|a| (a * 1000.0).round() as u32),
                     voltage_walls_mv,
@@ -8786,6 +8812,8 @@ fn execute_target(
                             .map_err(|e| CliError::new(format!("--power-max-w: {e}")))
                     })
                     .transpose()?;
+                let (power_minimum_mw, power_default_mw, power_policy_override) =
+                    parse_power_limit_opts(invocation)?;
                 let image = invocation
                     .options
                     .get("image")
@@ -8797,6 +8825,9 @@ fn execute_target(
                     })
                     .transpose()?;
                 if watts.is_none()
+                    && power_minimum_mw.is_none()
+                    && power_default_mw.is_none()
+                    && power_policy_override.is_none()
                     && image.is_none()
                     && voltage_walls_mv.is_empty()
                     && thermal_temps.is_empty()
@@ -8812,13 +8843,16 @@ fn execute_target(
                     && vf_offset_range.is_none()
                 {
                     return Err(CliError::new(
-                    "set-vbios-override: need --power-max-w / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range (auto-patch the live \
+                    "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range (auto-patch the live \
                      image) or --image <file.rom> (externally patched image)"
                         .to_string(),
                 ));
                 }
                 let op = SetVbiosOverride {
                     power_peak_mw: watts.map(|w| (w * 1000.0).round() as u32),
+                    power_minimum_mw,
+                    power_default_mw,
+                    power_policy_override,
                     image,
                     voltage_walls_mv,
                     thermal_temps,
@@ -14259,6 +14293,93 @@ fn parse_u32(raw: &str, label: &str) -> CliResult<u32> {
         .map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
 }
 
+/// `--power-policy INDEX:MIN,DEFAULT,MAX`：行号 + 三字段（空/- 跳过）。
+/// 值按行单位（功率 W、电流 A），执行时 ×1000 成 mW/mA。
+fn parse_power_policy_override(spec: &str) -> CliResult<nvoc_core::operation::PowerPolicyOverride> {
+    let (index_raw, fields_raw) = spec.split_once(':').ok_or_else(|| {
+        CliError::new(format!(
+            "--power-policy {spec:?}: expected INDEX:MIN,DEFAULT,MAX (e.g. 2:100,150,350)"
+        ))
+    })?;
+    let row = parse_usize(index_raw, "--power-policy index")?;
+    let fields: Vec<&str> = fields_raw.split(',').collect();
+    if fields.len() != 3 {
+        return Err(CliError::new(format!(
+            "--power-policy {spec:?}: expected exactly MIN,DEFAULT,MAX (use '-' to skip)"
+        )));
+    }
+    let parse_field = |raw: &str| -> CliResult<Option<f64>> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "-" {
+            return Ok(None);
+        }
+        let value: f64 = raw
+            .parse()
+            .map_err(|e| CliError::new(format!("--power-policy {raw:?}: {e}")))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(CliError::new(format!(
+                "--power-policy {raw:?}: must be a finite non-negative number"
+            )));
+        }
+        // ×1000 后必须落进 u32（mW/mA）。
+        if value > (f64::from(u32::MAX) / 1000.0) {
+            return Err(CliError::new(format!(
+                "--power-policy {raw:?}: value too large for u32 milli-units"
+            )));
+        }
+        Ok(Some(value))
+    };
+    let minimum = parse_field(fields[0])?;
+    let default = parse_field(fields[1])?;
+    let maximum = parse_field(fields[2])?;
+    if minimum.is_none() && default.is_none() && maximum.is_none() {
+        return Err(CliError::new(format!(
+            "--power-policy {spec:?}: at least one of MIN/DEFAULT/MAX must be set"
+        )));
+    }
+    Ok(nvoc_core::operation::PowerPolicyOverride {
+        row,
+        minimum,
+        default,
+        maximum,
+    })
+}
+
+/// set-vbios-override 的两条车道共用：`--power-min-w` / `--power-default`
+/// （W→mW）+ `--power-policy` 行覆写。
+fn parse_power_limit_opts(
+    invocation: &Invocation,
+) -> CliResult<(
+    Option<u32>,
+    Option<u32>,
+    Option<nvoc_core::operation::PowerPolicyOverride>,
+)> {
+    let parse_watts = |name: &str| -> CliResult<Option<u32>> {
+        let Some(raw) = invocation.options.get(name).and_then(|v| v.first()) else {
+            return Ok(None);
+        };
+        let value: f64 = raw
+            .parse()
+            .map_err(|e| CliError::new(format!("--{name}: {e}")))?;
+        if !value.is_finite() || value < 0.0 || value > (f64::from(u32::MAX) / 1000.0) {
+            return Err(CliError::new(format!(
+                "--{name} {raw:?}: must be a finite 0..={} W value",
+                u32::MAX / 1000
+            )));
+        }
+        Ok(Some((value * 1000.0).round() as u32))
+    };
+    let minimum = parse_watts("power-min-w")?;
+    let default = parse_watts("power-default")?;
+    let policy = invocation
+        .options
+        .get("power-policy")
+        .and_then(|v| v.first())
+        .map(|spec| parse_power_policy_override(spec))
+        .transpose()?;
+    Ok((minimum, default, policy))
+}
+
 /// `--vf-offset-range MIN,MAX`：MHz，round 后只做 i16 编码域检查（无数值
 /// clamp），并要求 MIN <= MAX。
 fn parse_vf_offset_range(spec: &str) -> CliResult<(i16, i16)> {
@@ -15733,6 +15854,69 @@ mod tests {
             invocation.options.get("vp-p0").and_then(|v| v.first()),
             Some(&"1700,1650,1600".to_string())
         );
+    }
+
+    #[test]
+    fn set_vbios_override_power_policy_options_parse() {
+        let invocation = parse_args([
+            "set-vbios-override",
+            "--mode",
+            "patch",
+            "--power-max-w",
+            "350",
+            "--power-default",
+            "350",
+            "--power-min-w",
+            "100",
+            "--power-policy",
+            "2:100,150,350",
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation
+                .options
+                .get("power-max-w")
+                .and_then(|v| v.first()),
+            Some(&"350".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-default")
+                .and_then(|v| v.first()),
+            Some(&"350".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-min-w")
+                .and_then(|v| v.first()),
+            Some(&"100".to_string())
+        );
+        assert_eq!(
+            invocation
+                .options
+                .get("power-policy")
+                .and_then(|v| v.first()),
+            Some(&"2:100,150,350".to_string())
+        );
+    }
+
+    #[test]
+    fn power_policy_spec_parses_and_skips_fields() {
+        let over = parse_power_policy_override("2:100,150,350").unwrap();
+        assert_eq!(over.row, 2);
+        assert_eq!(over.minimum, Some(100.0));
+        assert_eq!(over.default, Some(150.0));
+        assert_eq!(over.maximum, Some(350.0));
+        let over = parse_power_policy_override("13:,,216").unwrap();
+        assert_eq!(over.row, 13);
+        assert!(over.minimum.is_none());
+        assert!(over.default.is_none());
+        assert_eq!(over.maximum, Some(216.0));
+        assert!(parse_power_policy_override("2:100,150").is_err());
+        assert!(parse_power_policy_override("2:-,-,-").is_err());
+        assert!(parse_power_policy_override("2:-100,0,0").is_err());
     }
 
     #[test]
