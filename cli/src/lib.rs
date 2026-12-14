@@ -9203,11 +9203,24 @@ fn execute_target(
                     None => json!({"supported": false, "domain_bit": domain_bit}),
                 });
             }
-            // no argument: batch-measure EVERY controllable domain
-            let domains = run(target, QueryNvapiClkDomains)?
+            // no argument: measure EVERY controllable domain.
+            //
+            // THREE bit universes, three tables (see parse_clk_domain_table):
+            // GET_CONTROL records (0=Gpc 1=Xbar 2=Mem 3=Sys 4=Hub 5=Msd
+            // 7=Disp 8=PcieGen 9=Host) are NOT the CLK_MEASURE_FREQ universe
+            // (0=Gpc 1=Xbar 2=Sys 3=Hub 4=M 5=Host 6=Disp 7=Hotclk 8=Pclk0
+            // 9=Pclk1 21=Msd). Feeding record bits straight in asked the
+            // driver for Hotclk/Pclk0/Pclk1 and mis-mapped mem/sys/hub/msd/
+            // disp — live T10: RM stall + ERR! while the same per-domain
+            // calls are safe. Translate explicitly.
+            let record_bits = run(target, QueryNvapiClkDomains)?
                 .output
                 .map(|c| c.entries.iter().map(|e| e.bit).collect::<Vec<u32>>())
                 .unwrap_or_default();
+            let domains: Vec<u32> = record_bits
+                .iter()
+                .filter_map(|&bit| record_bit_to_measure_domain(bit))
+                .collect();
             let freqs = run(
                 target,
                 QueryNvapiClkDomainFreqsBatch {
@@ -9218,12 +9231,18 @@ fn execute_target(
             // Legal-frequency enumeration (FreqsEnum 0x40BDDDB36, MHz):
             // ≤7 points = the domain's pstate-bin table; ≥8 points = the
             // full legal range on the domain's minimum granularity (tracks
-            // applied OC). PROBED, never hardcoded: the handler's static
-            // selector bound is 32 (`cmp sel,0x1f`); this part serves 0..9
-            // (= the ClkDomains CONTROL mask 0x3FF) and rejects the rest —
-            // other generations may differ, so sweep the full 5-bit space
-            // and keep whatever answers.
-            let freq_ranges: Vec<Value> = (0u8..=31)
+            // applied OC). The documented selector window is 0..=9 (the
+            // ClkDomains CONTROL mask); 10..=31 is an unattributed research
+            // sweep — pre-Ada/GRID handler bounds are unverified and an
+            // out-of-table selector can stall RM. Default 0..=9;
+            // NVOC_FREQ_ENUM_SWEEP raises the ceiling for deliberate probe
+            // work.
+            let sweep_max = std::env::var("NVOC_FREQ_ENUM_SWEEP")
+                .ok()
+                .and_then(|raw| raw.parse::<u8>().ok())
+                .unwrap_or(9)
+                .min(31);
+            let freq_ranges: Vec<Value> = (0u8..=sweep_max)
                 .filter_map(|sel| {
                     match run(target, QueryNvapiClkDomainFreqsEnum { selector: sel }) {
                         Ok(report) => {
@@ -14003,6 +14022,32 @@ fn parse_clk_domain_name(bit: u32) -> String {
     }
 }
 
+/// GET_CONTROL record bit → `CLK_MEASURE_FREQ` bit universe.
+///
+/// The ClkDomains GET_CONTROL records and the MEASURE_FREQ domains use
+/// DIFFERENT bit tables (see [`parse_clk_domain_table`] and the help text on
+/// `get-private-freq-domain-status`). Record 2=Mem/3=Sys/4=Hub/5=Msd/7=Disp/
+/// 9=Host, while measure is 2=Sys/3=Hub/4=M/5=Host/6=Disp/21=Msd. Feeding
+/// record bits straight into the measure API requested Hotclk/Pclk0/Pclk1
+/// (record 7/8/9) and mis-measured the rest — live T10: RM stall + ERR!.
+///
+/// `None` = no measure domain for this record: 6 is unattributed, 8 is the
+/// PCIe-gen ladder (FreqsEnum-only), and 5 (Msd, measure slot 21) is skipped
+/// by this census because its measure slot is only certified on 40/50-series
+/// parts; `get-private-freq-domain-status msd` still measures it explicitly.
+fn record_bit_to_measure_domain(bit: u32) -> Option<u32> {
+    match bit {
+        0 => Some(0), // Gpc
+        1 => Some(1), // Xbar
+        2 => Some(4), // Mem → M
+        3 => Some(2), // Sys
+        4 => Some(3), // Hub
+        7 => Some(6), // Disp
+        9 => Some(5), // Host
+        _ => None,
+    }
+}
+
 fn parse_clk_domain(raw: &str) -> CliResult<u32> {
     // NOTE: this is the MEASURE/ENUMERATE name→bit resolver, cross-certified
     // 2026-09-06 against ClockClkDomainFreqsEnum frequency-point tables (see
@@ -15110,6 +15155,24 @@ fn summarize_errors(execution: &Execution) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The no-arg `get-private-freq-domain-status` path must translate
+    /// GET_CONTROL record bits into the MEASURE_FREQ universe. Feeding record
+    /// bits straight through requested Hotclk/Pclk0/Pclk1 (record 7/8/9) and
+    /// stalled RM on a T10.
+    #[test]
+    fn record_bits_map_to_measure_domains() {
+        assert_eq!(record_bit_to_measure_domain(0), Some(0)); // Gpc
+        assert_eq!(record_bit_to_measure_domain(1), Some(1)); // Xbar
+        assert_eq!(record_bit_to_measure_domain(2), Some(4)); // Mem → M
+        assert_eq!(record_bit_to_measure_domain(3), Some(2)); // Sys
+        assert_eq!(record_bit_to_measure_domain(4), Some(3)); // Hub
+        assert_eq!(record_bit_to_measure_domain(7), Some(6)); // Disp
+        assert_eq!(record_bit_to_measure_domain(9), Some(5)); // Host
+        for bit in [5, 6, 8, 10, 21, 31] {
+            assert_eq!(record_bit_to_measure_domain(bit), None, "bit {bit}");
+        }
+    }
+
     /// 双 bank 对照：一致 → identical:true（不展开）；footers 差异 →
     /// identical:false 且 differences 指名 bank0/bank1 两侧（对照模式）。
     #[test]

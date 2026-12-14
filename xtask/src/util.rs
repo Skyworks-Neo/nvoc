@@ -179,7 +179,7 @@ pub const UV_DEFAULT_INDEX: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 /// Injects `UV_DEFAULT_INDEX` into a uv `Command` unless the environment
 /// already defines it (or the older `UV_INDEX_URL`), so CI machines and
 /// mirrors of choice keep working without xtask hard-coding over them.
-pub fn apply_uv_index(command: &mut Command) {
+fn apply_uv_index(command: &mut Command) {
     let already_set = std::env::var_os("UV_DEFAULT_INDEX").is_some()
         || std::env::var_os("UV_INDEX_URL").is_some();
     if !already_set {
@@ -187,10 +187,70 @@ pub fn apply_uv_index(command: &mut Command) {
     }
 }
 
+fn announce_conda_scrub() {
+    static ANNOUNCED: OnceLock<()> = OnceLock::new();
+    ANNOUNCED.get_or_init(|| {
+        println!(
+            "  {} conda environment detected; uv runs without CONDA_PREFIX so the project .venv is unambiguous",
+            ansi("1;33", "[info]")
+        );
+    });
+}
+
+/// Returns a `uv` command with conda activation markers scrubbed and the
+/// package index pinned. Every uv invocation in xtask should start here.
+///
+/// uv is conda-unaware: it targets the workspace `.venv` and exports
+/// `VIRTUAL_ENV` for its children, so a `CONDA_PREFIX` left over from an
+/// activated conda environment (common on Linux shells) adds nothing but
+/// ambiguity. The concrete failure is maturin's `develop`, which refuses to
+/// pick between the two ("Both VIRTUAL_ENV and CONDA_PREFIX are set. Please
+/// unset one of them"); scrubbing at the uv boundary also keeps every
+/// uv-spawned tool (sync, maturin, pyinstaller, ruff, pytest) consistent with
+/// the environment uv actually uses. The notice prints once per process.
+pub fn uv_command() -> Command {
+    let mut command = Command::new("uv");
+    if std::env::var_os("CONDA_PREFIX").is_some() {
+        command.env_remove("CONDA_PREFIX");
+        announce_conda_scrub();
+    }
+    apply_uv_index(&mut command);
+    command
+}
+
+/// Builds the shared `uv run … maturin develop --release` command that installs
+/// the pynvoc native extension into the project environment.
+///
+/// It runs from `nvoc-python`, not the repo root: maturin resolves
+/// `pyproject.toml` from the working directory, and the root manifest is the
+/// uv workspace (no `[build-system]`), which would abort and leave whatever
+/// stale wheel `uv sync` cached in place.
+///
+/// Built on [`uv_command`], which drops a stray `CONDA_PREFIX`; see there for
+/// why the maturin/conda pair is fatal.
+pub fn maturin_develop(root: &Path) -> Command {
+    let mut command = uv_command();
+    command
+        .args([
+            "run",
+            "--locked",
+            "--package",
+            "pynvoc",
+            "--group",
+            "dev",
+            "--no-config",
+            "maturin",
+            "develop",
+            "--release",
+        ])
+        .current_dir(root.join("nvoc-python"));
+    command
+}
+
 /// Builds `uv run --locked --package <package> --group dev --no-config …`,
 /// the same invocation shape ci.yml uses for every Python step.
 pub fn uv_run(root: &Path, package: &str, extra: &[&str]) -> Command {
-    let mut command = Command::new("uv");
+    let mut command = uv_command();
     command.args([
         "run",
         "--locked",
@@ -202,6 +262,5 @@ pub fn uv_run(root: &Path, package: &str, extra: &[&str]) -> Command {
     ]);
     command.args(extra);
     command.current_dir(root);
-    apply_uv_index(&mut command);
     command
 }

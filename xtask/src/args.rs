@@ -69,6 +69,11 @@ pub struct CiArgs {
     /// Auto-apply formatting and machine-applicable lint fixes before
     /// re-running the full gate.
     pub fmt: bool,
+    /// `--full`: run every tier regardless of the working-tree diff.
+    pub full: bool,
+    /// `--diff <ref>`: pin the diff base (default: merge-base with
+    /// origin/main, falling back to main).
+    pub diff_base: Option<String>,
 }
 
 #[derive(Debug)]
@@ -98,8 +103,13 @@ COMMANDS:
              mirroring the ci.yml gates
     test     Run the test suite (tiered; GPU-write tests are never run)
     run      Launch a component: gui | tui | cli | stressor
-    ci       check + test, the local mirror of the ci.yml non-GPU gate
-             (`ci --fmt` force-applies fmt/lint fixes before the gate)
+    ci       check + test, the local mirror of the ci.yml non-GPU gate.
+             On a feature branch the test tiers are diff-driven: only the
+             components touched by the working-tree diff vs origin/main run
+             (stressor-only branches skip the Tk-flaky GUI/TUI/Python tiers);
+             shared surfaces (workspace Cargo files, xtask, CI definition,
+             lockfiles) force everything. `--full` overrides; `--diff <ref>`
+             pins the base; `ci --fmt` force-applies fmt/lint fixes first
 
 BUILD OPTIONS:
     --release            Build in release mode
@@ -153,10 +163,26 @@ pub fn parse(tokens: &[String]) -> Result<Command, String> {
 }
 
 fn parse_ci(rest: &[String]) -> Result<Command, String> {
-    let mut args = CiArgs { fmt: false };
-    for token in rest {
+    let mut args = CiArgs {
+        fmt: false,
+        full: false,
+        diff_base: None,
+    };
+    let mut tokens = rest.iter().peekable();
+    while let Some(token) = tokens.next() {
         match token.as_str() {
             "--fmt" => args.fmt = true,
+            "--full" => args.full = true,
+            "--diff" => {
+                // Optional value: `--diff <ref>`; bare `--diff` uses the
+                // default base resolution (merge-base with origin/main).
+                if let Some(next) = tokens.peek()
+                    && !next.starts_with('-')
+                {
+                    args.diff_base = Some((*next).clone());
+                    tokens.next();
+                }
+            }
             other => return Err(format!("unknown ci option `{other}`\n\n{HELP}")),
         }
     }

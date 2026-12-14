@@ -1,6 +1,7 @@
 //! [`CudaBackend`] definition, constructor, and the [`Backend`] trait impl that
 //! dispatches to the per-workload submodules (`gemm`, `mem_ops`, `atomic`, …).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, sys as cublas_sys};
@@ -9,13 +10,14 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use half::{bf16, f16};
 
 use cli_stressor_rs::{
-    Backend, BackendError, DetectorStats, DeviceInfo, HostMatrix, KernelPathRequest, KernelType,
-    MemMode, PrecisionKind, PrecisionSpec, SdcTickEvent, resident_words_for_l2,
+    Backend, BackendError, DetectorStats, DeviceInfo, HostMatrix, IntAluMode, KernelPathRequest,
+    KernelType, MemMode, PrecisionKind, PrecisionSpec, SdcTickEvent, resident_words_for_l2,
 };
 
 use super::atomic::build_atomic_kernel;
 use super::device::query_device_info_for_index;
 use super::gemm::GemmPathConfig;
+use super::gemm_lt::{LtLane, LtOptions, LtShapeKey};
 use super::verify_kernels::VerifyEngine;
 
 #[cfg(feature = "vulkan")]
@@ -36,10 +38,53 @@ pub struct CudaBackend {
     pub(super) aux_streams: Vec<Arc<CudaStream>>,
     pub(super) blas: CudaBlas,
     pub(super) aux_blas: Vec<CudaBlas>,
+    /// cublasLt lanes (one per stream): descriptor cache + heuristic lists
+    /// for the FP16/BF16/FP8/FP4/INT8/INT4 GEMM stress paths.
+    pub(super) lt: LtLane,
+    pub(super) aux_lt: Vec<LtLane>,
+    /// Shapes already covered by a first-encounter `[GEMM-LT]` algo report.
+    pub(super) lt_reported: HashSet<LtShapeKey>,
+    /// First-encounter algo report lines (consumed by the verdict JSON).
+    pub(super) gemm_algo_reports: Vec<String>,
+    /// `--gemm-legacy-cublas`: route FP16/BF16/INT8 GEMM stress through the
+    /// classic cublas path instead of cublasLt (A/B comparability).
+    pub(super) gemm_legacy_cublas: bool,
+    /// `--fp8-fast-accum`: FP8 GEMM uses CUBLASLT_MATMUL_DESC_FAST_ACCUM.
+    pub(super) fp8_fast_accum: bool,
+    /// `--gemm-classic-algo N`: pinned classic-cublasGemmEx algorithm index
+    /// (parse-validated to 0..23 plain / 99 default-tensor / 100..115 tensor
+    /// ops; docs claim sm_80+ ignores the index, but Blackwell accepts the
+    /// full zoo with ~+-5% spread — DEFAULT lands in the best cluster).
+    pub(super) classic_algo: Option<i32>,
+    /// `--gemm-classic-algo-list`: time the classic algorithm zoo at the
+    /// first encounter of each classic-path shape.
+    pub(super) classic_algo_list: bool,
+    /// (precision, size) shapes already covered by a classic-algo listing.
+    pub(super) classic_reported: HashSet<(PrecisionKind, usize)>,
+    /// `--memcpy-alignment-probe`: byte-offset sweep at the first encounter
+    /// of each memcpy size (walks the driver's copy-kernel / CE-vs-SM
+    /// dispatch variants).
+    pub(super) memcpy_probe: bool,
+    pub(super) memcpy_probe_reported: HashSet<usize>,
+    /// Sizes whose FP4 scale-mode availability line was already printed.
+    pub(super) fp4_probe_reported: HashSet<usize>,
+    /// Wall time spent on first-encounter diagnostics (candidate listing /
+    /// full kernel enumeration). The mixed stress loop drains this and
+    /// excludes it from the duration budget — diagnostics must not consume
+    /// the user-requested stressing time.
+    diag_ns: std::cell::Cell<u64>,
     pub(super) _atomic_module: Option<Arc<CudaModule>>,
     pub(super) atomic_fn: Option<CudaFunction>,
     pub(super) _intalu_module: Option<Arc<CudaModule>>,
     pub(super) intalu_fn: Option<CudaFunction>,
+    pub(super) _intalu_mad_module: Option<Arc<CudaModule>>,
+    pub(super) intalu_mad_fn: Option<CudaFunction>,
+    pub(super) _intalu_dp4a_module: Option<Arc<CudaModule>>,
+    pub(super) intalu_dp4a_fn: Option<CudaFunction>,
+    /// `--intalu-mode`: datapath selection for the intalu stress path.
+    pub(super) intalu_mode: IntAluMode,
+    /// Per-lane speed report from the last op (drained by the stress loop).
+    pub(super) lane_report: std::cell::RefCell<Option<String>>,
     /// Ride-on-load verification engine (None when NVRTC build failed).
     pub(super) verify: Option<VerifyEngine>,
     /// Highest-priority stream the resident tick runs on (falls back to the
@@ -94,7 +139,7 @@ impl CudaBackend {
     }
 
     pub fn new_with_device(gpu_index: u32) -> Result<Self, BackendError> {
-        Self::new_with_device_and_mem_mode(gpu_index, MemMode::default())
+        Self::new_with_device_and_mem_mode(gpu_index, MemMode::default(), &Default::default(), 1)
     }
 
     /// Like [`Self::new_with_device`], but sizes the ride-on-load verify
@@ -104,7 +149,20 @@ impl CudaBackend {
     pub fn new_with_device_and_mem_mode(
         gpu_index: u32,
         mem_mode: MemMode,
+        dll: &super::lib_provision::CudaLibProvision,
+        stream_count: usize,
     ) -> Result<Self, BackendError> {
+        // Provision + preload the requested CUDA libraries BEFORE any CUDA
+        // API use: the versions/dlls lines below then report exactly the
+        // preloaded files, and cudarc's name-based lookups hit them.
+        if let Some(dir) = super::lib_provision::prepare(dll)? {
+            // Windows: the DLLs were LoadLibrary'd by absolute path. Linux:
+            // nothing is preloaded in-process (prepare printed the
+            // LD_LIBRARY_PATH setup hints) — skip the misleading line.
+            if cfg!(windows) {
+                println!("[CUDA] lib provision: preloaded from {}", dir.display());
+            }
+        }
         unsafe {
             let res = cuda_sys::cuInit(0);
             if res as u32 != 0 {
@@ -114,6 +172,26 @@ impl CudaBackend {
                 )));
             }
         }
+        // Record the loaded CUDA library versions up front: FP8/FP4 kernel
+        // availability varies by cublasLt build (e.g. zero E5M2 candidates on
+        // Ada in some builds), so the matrix-collection record needs the exact
+        // driver/cublasLt/nvrtc versions alongside every reading.
+        let mut driver_api_ver: i32 = 0;
+        let (lt_ver, cudart_ver) = unsafe {
+            cuda_sys::cuDriverGetVersion(&mut driver_api_ver);
+            (
+                cudarc::cublaslt::sys::cublasLtGetVersion(),
+                cudarc::cublas::sys::cublasGetCudartVersion(),
+            )
+        };
+        let (nvrtc_major, nvrtc_minor) = unsafe {
+            let (mut mj, mut mn): (i32, i32) = (0, 0);
+            cudarc::nvrtc::sys::nvrtcVersion(&mut mj, &mut mn);
+            (mj, mn)
+        };
+        println!(
+            "[CUDA] versions: driver-api={driver_api_ver} cublasLt={lt_ver} cublas-cudart={cudart_ver} nvrtc={nvrtc_major}.{nvrtc_minor}"
+        );
         let ctx = CudaContext::new(gpu_index as usize)
             .map_err(|err| BackendError::Other(err.to_string()))?;
         let stream = ctx.default_stream();
@@ -150,12 +228,56 @@ impl CudaBackend {
         let stream3 = stream
             .fork()
             .map_err(|err| BackendError::Other(err.to_string()))?;
+        let aux_streams = match stream_count {
+            1 => Vec::new(),
+            2 => vec![stream2],
+            3 => vec![stream2, stream3],
+            // Arbitrary lanes (`--stream-mode 4..8`): fork as many aux
+            // streams as lanes. Each lane carries its own cuBLAS/Lt handle
+            // and operand buffers, so VRAM scales linearly — the caller
+            // warns about that.
+            n => {
+                let mut aux = vec![stream2, stream3];
+                for _ in 3..n as u32 {
+                    aux.push(
+                        stream
+                            .fork()
+                            .map_err(|err| BackendError::Other(err.to_string()))?,
+                    );
+                }
+                aux
+            }
+        };
         let blas =
             CudaBlas::new(stream.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
-        let blas2 =
-            CudaBlas::new(stream2.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
-        let blas3 =
-            CudaBlas::new(stream3.clone()).map_err(|err| BackendError::Other(err.to_string()))?;
+        let mut aux_blas = Vec::with_capacity(aux_streams.len());
+        for aux_stream in &aux_streams {
+            aux_blas.push(
+                CudaBlas::new(aux_stream.clone())
+                    .map_err(|err| BackendError::Other(err.to_string()))?,
+            );
+        }
+        // Which cublasLt64.dll (etc.) actually won the DLL search order is a
+        // matrix-collection record: FP8/FP4 kernel availability is a property
+        // of that file, not of the installed driver.
+        let dll_paths = loaded_cuda_dll_paths();
+        println!("[CUDA] dlls: {dll_paths}");
+        // NVRTC drives every NVRTC-built kernel (atomic, intalu, gpu-fill)
+        // AND the ride-on-load verification engine. Unlike nvcuda/libcuda it
+        // is NOT shipped by the display driver on either OS (Windows installs
+        // only nvcuda.dll/nvapi64.dll; Linux driver packages only libcuda.so.1)
+        // — it comes from a CUDA toolkit, pip CUDA wheels, or app bundles. A
+        // machine without one silently loses ALL SDC detection, so say so
+        // loudly before any of the per-component warnings fire.
+        let nvrtc_present = (unsafe { cudarc::nvrtc::sys::is_culib_present() }) as bool;
+        if !nvrtc_present {
+            println!(
+                "Warning: NVRTC is not available on this machine — the ride-on-load verification engine, atomic, intalu, and --gpu-generate are DISABLED: the stress will run WITHOUT SDC detection."
+            );
+            println!(
+                "Warning: remediation: install the CUDA toolkit, or provision one with --cuda-lib-version <ver> [--cuda-lib-mirror tuna] (a provisioned NVRTC must not be newer than your driver's JIT — see any UNSUPPORTED_PTX_VERSION warnings)"
+            );
+        }
         let (atomic_module, atomic_fn) = match build_atomic_kernel(&ctx) {
             Ok((module, func)) => (Some(module), Some(func)),
             Err(err) => {
@@ -168,7 +290,30 @@ impl CudaBackend {
         };
         // INT ALU kernel is arch-targeted (needs DeviceInfo), so query SM first.
         let info = query_device_info_for_index(gpu_index)?;
-        let (intalu_module, intalu_fn) = match super::int_alu::build_intalu_kernel(&ctx, &info) {
+        if stream_count > 3 {
+            println!(
+                "Warning: {} stream lanes each carry their own operand buffers (fp16 8192^2 ≈ 388 MiB/lane, fp32 ≈ 772 MiB/lane) — VRAM scales linearly. Large GEMMs already fill the SMs and gain nothing from extra lanes; small sizes and the bandwidth kernels do.",
+                stream_count
+            );
+        }
+        // cublasLt lanes (one per stream) for the FP16/BF16/FP8/FP4/INT8/INT4
+        // GEMM stress paths; options arrive post-construction via
+        // [`Self::configure_gemm_lt`].
+        let lt_sm_major = info.compute_capability.map_or(0, |(major, _)| major);
+        let lt = LtLane::new(&stream, lt_sm_major, LtOptions::default())?;
+        let aux_lt = aux_streams
+            .iter()
+            .map(|aux_stream| LtLane::new(aux_stream, lt_sm_major, LtOptions::default()))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        // Three intalu variants (terms = DP4A folds after the MAD chain):
+        // `both` is the historical default, `mad`/`dp4a` serve
+        // `--intalu-mode` selection. Build failures disable the path quietly
+        // per variant.
+        let (intalu_module, intalu_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_BOTH,
+        ) {
             Ok((module, func)) => (Some(module), Some(func)),
             Err(err) => {
                 println!(
@@ -177,6 +322,22 @@ impl CudaBackend {
                 );
                 (None, None)
             }
+        };
+        let (intalu_mad_module, intalu_mad_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_MAD,
+        ) {
+            Ok((module, func)) => (Some(module), Some(func)),
+            Err(_) => (None, None),
+        };
+        let (intalu_dp4a_module, intalu_dp4a_fn) = match super::int_alu::build_intalu_kernel(
+            &ctx,
+            &info,
+            super::int_alu::INTALU_TERMS_DP4A,
+        ) {
+            Ok((module, func)) => (Some(module), Some(func)),
+            Err(_) => (None, None),
         };
         // Ride-on-load verification engine (up to 3 lanes share the reports).
         // Address-walk slab is OPT-IN via --verify-slab (enable_verify_slab
@@ -219,13 +380,32 @@ impl CudaBackend {
             device_index: gpu_index,
             _ctx: ctx,
             stream,
-            aux_streams: vec![stream2, stream3],
+            aux_streams,
             blas,
-            aux_blas: vec![blas2, blas3],
+            aux_blas,
+            lt,
+            aux_lt,
+            lt_reported: HashSet::new(),
+            gemm_algo_reports: Vec::new(),
+            gemm_legacy_cublas: false,
+            fp8_fast_accum: false,
+            classic_algo: None,
+            classic_algo_list: false,
+            classic_reported: HashSet::new(),
+            memcpy_probe: false,
+            memcpy_probe_reported: HashSet::new(),
+            fp4_probe_reported: HashSet::new(),
+            diag_ns: std::cell::Cell::new(0),
             _atomic_module: atomic_module,
             atomic_fn,
             _intalu_module: intalu_module,
             intalu_fn,
+            _intalu_mad_module: intalu_mad_module,
+            intalu_mad_fn,
+            _intalu_dp4a_module: intalu_dp4a_module,
+            intalu_dp4a_fn,
+            intalu_mode: IntAluMode::Both,
+            lane_report: std::cell::RefCell::new(None),
             verify,
             verify_stream,
             mem_mode,
@@ -233,6 +413,77 @@ impl CudaBackend {
             gpu_fill: None,
             info,
         })
+    }
+
+    /// Configure the cublasLt GEMM lane behavior (CLI wiring; defaults keep
+    /// every path on the Lt lane with the library's top heuristic pick).
+    pub fn configure_gemm_lt(
+        &mut self,
+        heuristic_count: usize,
+        algo_index: Option<usize>,
+        listing: bool,
+        enumerate_cap: Option<usize>,
+        legacy_cublas: bool,
+        fp8_fast_accum: bool,
+    ) {
+        for lane in std::iter::once(&mut self.lt).chain(self.aux_lt.iter_mut()) {
+            lane.set_options(LtOptions {
+                heuristic_count,
+                algo_index,
+                listing,
+                enumerate_cap,
+            });
+        }
+        self.gemm_legacy_cublas = legacy_cublas;
+        self.fp8_fast_accum = fp8_fast_accum;
+    }
+
+    /// Record diagnostic wall time (candidate listing / enumeration) so the
+    /// stress loop can exclude it from the duration budget.
+    pub(super) fn add_diagnostic(&self, d: std::time::Duration) {
+        self.diag_ns.set(self.diag_ns.get() + d.as_nanos() as u64);
+    }
+
+    /// Classic-path GEMM algorithm pin/list wiring (`--gemm-classic-algo`,
+    /// `--gemm-classic-algo-list`). The index is parse-validated upstream.
+    pub fn configure_classic_gemm(&mut self, algo: Option<i32>, listing: bool) {
+        if let Some(idx) = algo {
+            println!(
+                "[GEMM-CLASSIC] pinning classic algo #{idx} (docs claim sm_80+ ignores it; Blackwell empirically converges ~+-5%)"
+            );
+        }
+        self.classic_algo = algo;
+        self.classic_algo_list = listing;
+    }
+
+    /// `--memcpy-alignment-probe` wiring.
+    pub fn configure_memcpy_probe(&mut self, enabled: bool) {
+        self.memcpy_probe = enabled;
+    }
+    /// `--intalu-mode` wiring.
+    pub fn configure_intalu_mode(&mut self, mode: IntAluMode) {
+        self.intalu_mode = mode;
+    }
+
+    /// Store the per-lane speed report for the stress loop to print.
+    pub(super) fn set_lane_report(&self, report: String) {
+        *self.lane_report.borrow_mut() = Some(report);
+    }
+
+    /// Drain the per-lane speed report (resets to None).
+    pub fn take_lane_report(&self) -> Option<String> {
+        self.lane_report.borrow_mut().take()
+    }
+
+    /// Drain the accumulated diagnostic time (seconds; resets the counter).
+    pub fn take_diagnostic_secs(&self) -> f64 {
+        self.diag_ns.replace(0) as f64 / 1e9
+    }
+
+    /// Consume the accumulated `[GEMM-LT]` first-encounter algo report lines
+    /// (verdict JSON side channel; also printed live as they happen).
+    pub fn take_gemm_algo_reports(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.gemm_algo_reports)
     }
 
     /// Opt-in the address-walk slab (lazy allocation; --verify-slab). The
@@ -297,6 +548,18 @@ impl Backend for CudaBackend {
 
     fn device_info(&self) -> DeviceInfo {
         self.info.clone()
+    }
+
+    fn take_diagnostic_secs(&self) -> f64 {
+        CudaBackend::take_diagnostic_secs(self)
+    }
+
+    fn take_lane_report(&self) -> Option<String> {
+        CudaBackend::take_lane_report(self)
+    }
+
+    fn intalu_mode_label(&self) -> &str {
+        self.intalu_mode.as_str()
     }
 
     fn supports_precision(&self, spec: &PrecisionSpec) -> Result<(), String> {
@@ -381,7 +644,12 @@ impl Backend for CudaBackend {
                     size: host.size,
                 })
             }
-            PrecisionKind::FP8E4M3FN => Err(BackendError::Other(
+            PrecisionKind::FP8E4M3FN | PrecisionKind::FP8E5M2 => Err(BackendError::Other(
+                "precision not supported in CUDA backend".to_string(),
+            )),
+            // FP4/INT4 are cublasLt GEMM-only modes with packed half-byte
+            // operands — no FP upload path (has_fp_upload_path excludes them).
+            PrecisionKind::FP4E2M1 | PrecisionKind::INT4 => Err(BackendError::Other(
                 "precision not supported in CUDA backend".to_string(),
             )),
             // INT precisions are exercised through the dedicated `gemm` (INT8)
@@ -678,12 +946,13 @@ impl Backend for CudaBackend {
             .unwrap_or((0, 0))
     }
 
-    fn validate_int8_exact(
+    fn validate_int_exact(
         &mut self,
+        kind: PrecisionKind,
         size: usize,
         seed: u64,
     ) -> Result<(bool, Option<String>), BackendError> {
-        self.validate_int8_exact_impl(size, seed)
+        self.validate_int_exact_impl(kind, size, seed)
     }
 }
 
@@ -691,3 +960,68 @@ impl Backend for CudaBackend {
 // `lane_count` methods are defined in the sibling submodules (`gemm`,
 // `mem_ops`, `atomic`, `lanes`) as additional `impl CudaBackend` blocks. They
 // share the struct via the `pub(super)` fields/helpers above.
+
+/// Paths of the loaded CUDA stack DLLs (driver / cublasLt / cublas / nvrtc —
+/// any version suffix cudarc's candidate list happened to match). The DLL
+/// search order decides which toolkit's files win over the driver-shipped
+/// ones, and FP8/FP4 kernel availability is a property of those files.
+#[cfg(windows)]
+fn loaded_cuda_dll_paths() -> String {
+    use std::collections::BTreeMap;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+        if snapshot.is_null() || snapshot == usize::MAX as *mut core::ffi::c_void {
+            return "(module snapshot failed)".to_string();
+        }
+        let mut entry: MODULEENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        if Module32FirstW(snapshot, &mut entry) == 0 {
+            CloseHandle(snapshot);
+            return "(module walk failed)".to_string();
+        }
+        let mut found: BTreeMap<&str, String> = BTreeMap::new();
+        loop {
+            let module = String::from_utf16_lossy(
+                &entry.szModule[0..entry.szModule.iter().position(|c| *c == 0).unwrap_or(256)],
+            )
+            .to_ascii_lowercase();
+            let key = if module.starts_with("nvcuda") {
+                Some("driver")
+            } else if module.starts_with("cublaslt") {
+                Some("cublasLt")
+            } else if module.starts_with("cublas") {
+                Some("cublas")
+            } else if module.starts_with("nvrtc") {
+                Some("nvrtc")
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                let path = String::from_utf16_lossy(
+                    &entry.szExePath
+                        [0..entry.szExePath.iter().position(|c| *c == 0).unwrap_or(256)],
+                );
+                found.entry(key).or_insert(path);
+            }
+            if Module32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+        CloseHandle(snapshot);
+        ["driver", "cublasLt", "cublas", "nvrtc"]
+            .iter()
+            .filter_map(|k| found.get(*k).map(|p| format!("{k}={p}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[cfg(not(windows))]
+fn loaded_cuda_dll_paths() -> String {
+    "(module path enumeration is windows-only)".to_string()
+}

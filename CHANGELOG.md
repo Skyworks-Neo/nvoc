@@ -8,6 +8,19 @@ single source of truth is `[workspace.package].version` in the root
 
 ## [Unreleased]
 
+### Fixed
+
+- gui: Linux HiDPI scaling now derives its factor from the `Xft.dpi` X
+  resource and applies it to CustomTkinter, Tk, raw-tk canvas geometry, and
+  matplotlib chart DPI; Windows behavior is unchanged.
+- pynvoc: backfill missing Linux dashboard board power from NVML so GUI
+  and TUI can display watts when the NVAPI board rail has no reading.
+- gui: fix broken rounded corners on Linux buttons and tab selectors when
+  Tk cannot find CustomTkinter's shape font in the system font search path.
+- xtask: run every uv invocation without `CONDA_PREFIX` so `cargo xtask setup`
+  and `build --py-onefile` no longer fail on shells with an active conda
+  environment ("Both VIRTUAL_ENV and CONDA_PREFIX are set").
+
 ## [0.3.1-alpha.1] — 2026-10-25
 
 ### Added

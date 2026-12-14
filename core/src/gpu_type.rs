@@ -814,6 +814,19 @@ impl GpuType {
         )
     }
 
+    /// 是否可用多 entry 的 V3 `CLK_MEASURE_FREQ` 批量（NVAPI 0xFB8F61EC,
+    /// magic 0x30178）。仅 Ada（R610 实机验证）及 50 系放行；Ada 之前的
+    /// 分支——尤其是 ServerTuringTesla 的 GRID/vGPU 栈——V3 handler 未验证，
+    /// 多 entry 批量会把时钟测量路径卡死并让驱动把 GPU 标记为 lost
+    /// （T10 实机 ERR!）。这些代改用逐 domain 的 V1/V2 MEASURE。
+    pub fn supports_clk_measure_batch(&self) -> bool {
+        self.is_ada()
+            || matches!(
+                self,
+                GpuType::Mobile50Series | GpuType::Desktop50Series | GpuType::WorkstationBlackwell
+            )
+    }
+
     /// 是否为移动端 GPU（20/30/40/50 系移动端 + Kepler/Fermi 移动端）
     pub fn is_mobile(&self) -> bool {
         matches!(

@@ -40,6 +40,11 @@ dist-ssr
 /.venv/
 
 # Reverse-engineering work artifacts (local analysis only, not source)
+# The reverse/ workspace holds extracted vendor trees and local probes. Ignore
+# the whole directory so they never clutter `git status`; the handful of files
+# tracked from #365/#377 stay tracked because docs under docs/reverse-engineering
+# reference them.
+/reverse/
 # IDA databases and the proprietary DLLs/binaries under RE
 *.i64
 *.idb

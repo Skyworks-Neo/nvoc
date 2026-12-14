@@ -4078,7 +4078,7 @@ impl GpuOperation for DisableNvapiThermalSim {
 // wrap + tests; re-expose here only after per-type field decoding lands.
 
 /// Batch-measure physical clocks for a set of domains via the V3
-/// MEASURE_FREQ (RM 0x20809006, magic 0x30038) — one RM round-trip per
+/// MEASURE_FREQ (RM 0x20809006, magic 0x30178) — one RM round-trip per
 /// sample for the whole set, with per-domain V1/V2 fallback.
 #[derive(Clone, Debug)]
 pub struct QueryNvapiClkDomainFreqsBatch {
@@ -4094,9 +4094,18 @@ impl GpuOperation for QueryNvapiClkDomainFreqsBatch {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target
-            .nvapi()?
-            .clk_domain_freqs_batch(&self.domains)
+        let gpu = target.nvapi()?;
+        // The multi-entry V3 batch is only live-verified on Ada/50-series.
+        // Pre-Ada branches — notably the ServerTuringTesla GRID/vGPU stack —
+        // must use the per-domain V1/V2 measure: an unsupported V3 batch
+        // there stalls the clock-measurement path and marks the GPU lost
+        // (live T10 ERR!; the per-domain path reads gpc fine).
+        let allow_batch = gpu
+            .info()
+            .ok()
+            .and_then(|info| fetch_gpu_type(&info).ok())
+            .is_some_and(|gpu_type| gpu_type.supports_clk_measure_batch());
+        gpu.clk_domain_freqs_batch(&self.domains, allow_batch)
             .map_err(Error::from)
     }
 }

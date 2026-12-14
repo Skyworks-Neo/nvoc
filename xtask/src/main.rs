@@ -5,6 +5,7 @@
 mod args;
 mod builder;
 mod checker;
+mod diff;
 mod doctor;
 mod nvapi_cache;
 mod pathenv;
@@ -47,16 +48,20 @@ fn main() -> ExitCode {
         Command::Setup(setup) => doctor::setup(&setup),
         Command::Build(build) => builder::build(&build),
         Command::Check => checker::check(),
-        Command::Test(tier) => tester::test(tier),
+        Command::Test(tier) => {
+            let plan = diff::resolve(false, None);
+            tester::test(tier, &plan)
+        }
         Command::Run {
             target,
             passthrough,
         } => runner::run(target, &passthrough),
         Command::Ci(ci) => {
             let fixed = if ci.fmt { checker::fix_all() } else { Ok(()) };
-            fixed
-                .and_then(|()| checker::check())
-                .and_then(|()| tester::test(args::Tier::Safe))
+            fixed.and_then(|()| checker::check()).and_then(|()| {
+                let plan = diff::resolve(ci.full, ci.diff_base.as_deref());
+                tester::test(args::Tier::Safe, &plan)
+            })
         }
     };
 

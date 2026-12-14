@@ -3,14 +3,15 @@
 //! gpu-ci.yml runs on hardware. GPU-write paths are deliberately unreachable.
 
 use crate::args::Tier;
+use crate::diff::TestPlan;
 use crate::nvapi_cache;
 use crate::util::{self, Res};
 use std::path::Path;
 use std::process::Command;
 
-pub fn test(tier: Tier) -> Res<()> {
+pub fn test(tier: Tier, plan: &TestPlan) -> Res<()> {
     match tier {
-        Tier::Safe => safe(),
+        Tier::Safe => safe(plan),
         Tier::GpuReadonly => gpu_readonly(),
     }
 }
@@ -21,36 +22,68 @@ fn cargo_test(root: &Path, extra: &[&str]) -> Res<()> {
     nvapi_cache::run_guarded(root, &mut command)
 }
 
-fn safe() -> Res<()> {
+/// Component-keyed safe tier: only the crates/pytest suites selected by the
+/// diff plan run (the full plan selects everything). The stressor stub suite
+/// (--no-default-features, no GPU footprint) was historically absent here —
+/// it belongs in the safe tier because diff mode exists precisely so a
+/// stressor-only branch exercises the crate it touched.
+fn safe(plan: &TestPlan) -> Res<()> {
     util::step("tests: safe tier (no GPU access)");
     let root = util::repo_root();
 
-    cargo_test(&root, &["-p", "nvoc-core", "--all-targets"])?;
-    cargo_test(&root, &["-p", "nvoc-cli", "--all-targets"])?;
-    cargo_test(&root, &["-p", "nvoc-srv", "--all-targets"])?;
-    cargo_test(&root, &["-p", "pynvoc", "--no-default-features"])?;
-    cargo_test(&root, &["-p", "nvoc-auto-optimizer", "--all-targets"])?;
+    const CARGO_TIERS: &[(&str, &[&str])] = &[
+        ("nvoc-core", &["-p", "nvoc-core", "--all-targets"]),
+        ("nvoc-cli", &["-p", "nvoc-cli", "--all-targets"]),
+        ("nvoc-srv", &["-p", "nvoc-srv", "--all-targets"]),
+        ("pynvoc", &["-p", "pynvoc", "--no-default-features"]),
+        (
+            "nvoc-auto-optimizer",
+            &["-p", "nvoc-auto-optimizer", "--all-targets"],
+        ),
+        (
+            "cli-stressor-rs",
+            &[
+                "-p",
+                "cli-stressor-rs",
+                "--no-default-features",
+                "--all-targets",
+            ],
+        ),
+    ];
+    for (name, extra) in CARGO_TIERS {
+        if plan.cargo_crates.contains(name) {
+            cargo_test(&root, extra)?;
+        }
+    }
 
-    util::run(&mut util::uv_run(
-        &root,
-        "nvoc-tui",
-        &["pytest", "-q", "tui/tests/"],
-    ))?;
-    util::run(&mut util::uv_run(
-        &root,
-        "nvoc-gui",
-        &["pytest", "-q", "gui/tests/"],
-    ))?;
-    // The pynvoc suite skips EVERYTHING when the native module fails to
-    // import (the conftest fixture turns ImportError into pytest.skip), and
-    // pytest exits 0 on an all-skip run — a broken _native build once sailed
-    // through this gate as "green". Emit a junit report and require at
-    // least one actually-executed test.
-    let junit = root.join("target").join("pynvoc-junit.xml");
-    let junit_arg = format!("--junitxml={}", junit.display());
-    let extra = ["pytest", "-q", "nvoc-python/tests/", junit_arg.as_str()];
-    util::run(&mut util::uv_run(&root, "pynvoc", &extra))?;
-    guard_executed_tests(&junit)
+    if plan.pytest_tui {
+        util::run(&mut util::uv_run(
+            &root,
+            "nvoc-tui",
+            &["pytest", "-q", "tui/tests/"],
+        ))?;
+    }
+    if plan.pytest_gui {
+        util::run(&mut util::uv_run(
+            &root,
+            "nvoc-gui",
+            &["pytest", "-q", "gui/tests/"],
+        ))?;
+    }
+    if plan.pytest_nvoc_python {
+        // The pynvoc suite skips EVERYTHING when the native module fails to
+        // import (the conftest fixture turns ImportError into pytest.skip),
+        // and pytest exits 0 on an all-skip run — a broken _native build
+        // once sailed through this gate as "green". Emit a junit report and
+        // require at least one actually-executed test.
+        let junit = root.join("target").join("pynvoc-junit.xml");
+        let junit_arg = format!("--junitxml={}", junit.display());
+        let extra = ["pytest", "-q", "nvoc-python/tests/", junit_arg.as_str()];
+        util::run(&mut util::uv_run(&root, "pynvoc", &extra))?;
+        guard_executed_tests(&junit)
+    } else {
+        Ok(())
+    }
 }
 
 /// Fails when the junit report shows no executed tests (all skipped or

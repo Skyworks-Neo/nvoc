@@ -7,7 +7,7 @@ NVOC is a Rust/Python monorepo for NVIDIA GPU overclocking and stress tooling. T
 ## Build, Test, and Development Commands
 
 - `cargo xtask setup`: one-stop environment doctor + bootstrap (submodule, uv envs, pynvoc build); `--dry-run` to preview.
-- `cargo xtask ci`: local mirror of the ci.yml non-GPU gate (rustfmt + clippy + ruff + safe-tier tests); `cargo xtask ci --fmt` force-applies fmt/lint fixes before the gate; see `cargo xtask help` for build/run/test tiers.
+- `cargo xtask ci`: local mirror of the ci.yml gate (rustfmt + clippy + ruff + safe-tier tests). The fmt/clippy/ruff gates always run; the test tiers are diff-driven on a feature branch — only components touched by the working-tree diff vs origin/main run (a stressor-only branch skips the Tk-flaky GUI/TUI/Python tiers; shared surfaces like workspace Cargo files, xtask, or lockfiles force everything). `--full` overrides, `--diff <ref>` pins the base, `--fmt` force-applies fmt/lint fixes first; see `cargo xtask help` for build/run/test tiers.
 - `cargo build --workspace --exclude cli-stressor-rs`: build Rust crates without CUDA linkage.
 - `cargo fmt --all -- --check`: check Rust formatting.
 - `cargo clippy --workspace --exclude cli-stressor-rs --all-targets -- -D warnings`: run Rust CI linting.
