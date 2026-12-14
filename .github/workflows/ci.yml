@@ -467,7 +467,8 @@ jobs:
               "thiserror",       # 1.x / 2.x
               "thiserror-impl",  # 1.x / 2.x
               "unicode-width",   # 0.1.x via codespan-reporting (naga) / 0.2.x
-              "windows-sys",     # 0.52 / 0.59 / 0.61
+              "windows-sys",     # 0.52 / 0.59 / 0.61 / 0.101
+              "windows-link",   # 0.2.x via windows-* crates / 0.101.x via windows-sys 0.101
               "wit-bindgen",     # 0.51 / 0.57
               "zerocopy",        # 0.6 / 0.8
               "zerocopy-derive", # 0.6 / 0.8
