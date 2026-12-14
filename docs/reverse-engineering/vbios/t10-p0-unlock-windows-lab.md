@@ -206,6 +206,35 @@ nvidia-smi --query-gpu=power.max,power.default_limit,power.limit --format=csv,no
 .\nvoc-cli.exe set-vbios-override --mode patch --power-policy 13:,170,216 --auto-apply
 ```
 
+### L1b — 通用表行 / profile 写面（特化参数的底层入口）
+
+`set-vbios-override` 的特化参数都保留，下面是同一张表的通用写法：
+
+```powershell
+# 任意 Policies 行（功率 W / 电流 A；- 跳过字段）
+.
+voc-cli.exe set-vbios-override --mode patch --power-policy 2:100,200,200 --auto-apply
+
+# P+0x98 出厂时钟条目的旗标字节（clocks|offsets, index, raw u8）
+# T10/P100 stock 全 0（表惰性）；TU106 clocks[1]/offsets[0] = 1
+.
+voc-cli.exe set-vbios-override --mode patch --factory-flag clocks:1:1 --auto-apply
+
+# 任意 VP profile（id 0x07=P8 … 0x0E=P1, 0x0F=P0）；--vp-p0 是 0x0F 特化
+.
+voc-cli.exe set-vbios-override --mode patch --vp-profile 7:700,650,600 --auto-apply
+.
+voc-cli.exe set-vbios-override --mode patch --pascal-profile 14:1800 --auto-apply
+```
+
+- `--factory-flag` 只改旗标字节（值域 4B 不动）；flag=1 是否真的启用该条
+  目在 T10/P100 上**未实机验证**，先用 `--auto-apply` 看 code 43/频率是否变化。
+- `--vp-profile`/`--pascal-profile` 与 `--vp-p0`/`--pascal-p0` 共用编码
+  （Turing+ raw = MHz/4；Pascal raw = MHz/2），重复写同一 id 时后写者胜。
+- Linux `set-vbios-payload` 已对齐同一组写面（power min/default/policy、
+  factory flag、任意 VP profile、`--vp-ladder-max`、`--vf-offset-range`）；
+  payload 是整镜像，offset 语义与 Windows 片段车道不同。
+
 ### L2 — 温度墙（若 throttle = thermal）
 
 ```powershell
@@ -559,7 +588,8 @@ R1/R2。**没有任何路径会砖卡**——只要不动 flash。
    一半。`--vp-p0` 输入 MHz，编码 **raw = MHz/4**（旧实现的 `MHz×4` 会
    code 43）；`--pascal-p0` 编码 **raw = MHz/2**，别混。
 2. **factory clocks 全 0**：`--factory-clock/--factory-offset` 在这张卡上
-   是负控制，不是解锁手段。
+   是负控制，不是解锁手段；`--factory-flag clocks:1:1` 可显式改旗标，但是
+   否激活该条目未实机验证（先 `--auto-apply`）。
 3. **T10 headless**：`--failsafe` 的 Y 提示不可依赖；统一 `--auto-apply`。
 4. **TCC/WDDM**：先确认 display-class key；TCC 下工具可能找不到 key，切
    WDDM 或按工具提示处理。

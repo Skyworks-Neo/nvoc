@@ -6164,8 +6164,7 @@ pub(crate) fn patch_wall_any_family(
 }
 
 /// 任意 Policies 行的 min/default/max 写面（3x；GB20x 该表几何未审）。
-#[cfg(windows)]
-fn patch_power_policy_override_any_family(
+pub(crate) fn patch_power_policy_override_any_family(
     img: &mut [u8],
     over: &PowerPolicyOverride,
 ) -> Result<Vec<crate::vbios::tables_v3::PowerPolicyFieldWrite>, Error> {
@@ -6213,8 +6212,7 @@ fn locate_power_policy_override_any_family(
 /// 3x（Turing/Ampere/Ada）走 `tables_v3` 的 v0x35/v0x40 表；Pascal
 /// （GP100/P100 v0x10）走 `legacy::find_clock_domain_gate`。GB20x 的
 /// clock-range 写面尚未实装，fail closed。
-#[cfg(windows)]
-fn patch_vf_offset_range_any_family(
+pub(crate) fn patch_vf_offset_range_any_family(
     img: &mut [u8],
     domain: usize,
     min_mhz: i16,
@@ -6447,6 +6445,12 @@ pub struct SetVbiosOverride {
     /// 出厂时钟偏移目标（offsets 表条目 index, kHz，可负）：P+0x98 A 表
     /// i32 改写（TU106 offsets[1] = +45 MHz）。
     pub factory_offset_khz: Vec<(usize, i64)>,
+    /// 出厂时钟旗标目标（`is_clock`, 条目 index, flag 字节）：P+0x98
+    /// 记录每条的 flag（TU106 clocks[1]/offsets[0] = 1，T10 全 0）。
+    pub factory_flags: Vec<(bool, usize, u8)>,
+    /// Pascal 任意 VP profile 上限（profile id, 三档 MHz）：0x0F 之外的
+    /// P1/P2/P8 档位通用写面；`pascal_p0_limits` 是它的 0x0F 特化。
+    pub pascal_profile_limits: Vec<(u8, [f64; 3])>,
     /// Pascal VPState P0 上限（三档 MHz）：VP profiles P0（id 0x0F）半
     /// MHz 直存改写——矿卡 P104-100/P102 与消费级 Pascal 的 P0 频率源头。
     pub pascal_p0_limits: Option<[f64; 3]>,
@@ -6454,6 +6458,9 @@ pub struct SetVbiosOverride {
     /// limit_raw（×4 四分之一 MHz）——`get-pstate-freq-range` P0 Core Max
     /// 的源头（T10 raw 397 → 1588 ≈ NVML 1590）。Pascal 走 pascal_p0_limits。
     pub vp_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada 任意 VP profile 上限（profile id, 三档 MHz）：
+    /// P0 之外的档位通用写面；`vp_p0_limits` 是它的 0x0F 特化。
+    pub vp_profile_limits: Vec<(u8, [f64; 3])>,
     /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
     pub fan_force: Vec<(usize, Option<u8>)>,
     /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
@@ -6568,6 +6575,78 @@ pub(crate) fn patch_factory_clock_any_family(
     })
 }
 
+/// 出厂时钟旗标 patch（按镜像族分派；is_clock=false = offsets 表）。
+/// 旗标字节在值域之前（条目 offset），是 TU106/T10 等卡上该表是否被驱动
+/// 采纳的开关；`--factory-flag` 的通用写入口。
+pub(crate) fn patch_factory_clock_flag_any_family(
+    img: &mut [u8],
+    is_clock: bool,
+    entry_index: usize,
+    flag: u8,
+) -> Result<super::result::VbiosSurfacePatch, Error> {
+    let (off, old) = locate_factory_clock_flag_any_family(img, is_clock, entry_index)?;
+    img[off] = flag;
+    crate::vbios::image_chain::repair_image_checksums(img)?;
+    Ok(super::result::VbiosSurfacePatch {
+        source: if is_clock {
+            "factory-clock-flag"
+        } else {
+            "factory-offset-flag"
+        }
+        .to_string(),
+        offset: off,
+        old_raw: i64::from(old),
+        new_raw: i64::from(flag),
+    })
+}
+
+/// 出厂时钟旗标定位（fragment 车道）——(flag 字节 offset, 旧值)。
+fn locate_factory_clock_flag_any_family(
+    image: &[u8],
+    is_clock: bool,
+    entry_index: usize,
+) -> Result<(usize, u8), Error> {
+    if let Ok(gb) = crate::vbios::gb20x::parse_layout(image) {
+        let (offsets, clocks) = crate::vbios::gb20x_surfaces::factory_clocks(image, &gb)?
+            .ok_or_else(|| {
+                Error::from("vbios: factory clock record not present or header unaudited")
+            })?;
+        let entries = if is_clock { &clocks } else { &offsets };
+        let e = entries
+            .iter()
+            .find(|e| e.index == entry_index)
+            .ok_or_else(|| {
+                Error::from(format!(
+                    "vbios: factory clock entry {entry_index} not found (0..{})",
+                    entries.len()
+                ))
+            })?;
+        return Ok((e.offset, e.flag));
+    }
+    let Some((family, _)) = crate::vbios::tables_v3::detect_family(image) else {
+        return Err(Error::from(
+            "factory clock flag: image family unrecognized (neither GB20x nor 3x)",
+        ));
+    };
+    let ctx = crate::vbios::tables_v3::TableContext::new(image, family)
+        .map_err(|e| Error::from(format!("factory clock flag: 3x context ({e})")))?;
+    let (offsets, clocks) =
+        crate::vbios::tables_v3::factory_clocks(image, &ctx)?.ok_or_else(|| {
+            Error::from("vbios: factory clock record not present or header unaudited")
+        })?;
+    let entries = if is_clock { &clocks } else { &offsets };
+    let e = entries
+        .iter()
+        .find(|e| e.index == entry_index)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: factory clock entry {entry_index} not found (0..{})",
+                entries.len()
+            ))
+        })?;
+    Ok((e.offset, e.flag))
+}
+
 /// 风扇强制最大散热 patch（按镜像族分派：GB20x → 3x）。
 pub(crate) fn patch_fan_force_any_family(
     img: &mut [u8],
@@ -6675,16 +6754,21 @@ pub(crate) fn patch_perf_cf_policy_any_family(
     })
 }
 
-/// Pascal P0 上限 patch（就地写 + 校验修复）。
-pub(crate) fn patch_pascal_p0_any_family(
+/// Pascal VP profile 上限 patch（就地写 + 校验修复）。
+pub(crate) fn patch_pascal_profile_any_family(
     img: &mut [u8],
+    profile_id: u8,
     limits_mhz: [f64; 3],
 ) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
-    let patches = crate::vbios::legacy::patch_vp_p0_limits(img, limits_mhz)?;
+    let patches = crate::vbios::legacy::patch_pascal_profile_limits(img, profile_id, limits_mhz)?;
     Ok(patches
         .into_iter()
         .map(|p| super::result::VbiosSurfacePatch {
-            source: "pascal-p0".to_string(),
+            source: if profile_id == 0x0F {
+                "pascal-p0".to_string()
+            } else {
+                format!("pascal-profile-{profile_id:02x}")
+            },
             offset: p.field_offset,
             old_raw: i64::from(p.old_raw),
             new_raw: i64::from(p.new_raw),
@@ -6692,9 +6776,20 @@ pub(crate) fn patch_pascal_p0_any_family(
         .collect())
 }
 
-/// Pascal P0 定位（fragment 车道）——返回 (offset, current raw) ×3。
+/// Pascal P0 上限 patch——[`patch_pascal_profile_any_family`] 的 0x0F 特化。
+pub(crate) fn patch_pascal_p0_any_family(
+    img: &mut [u8],
+    limits_mhz: [f64; 3],
+) -> Result<Vec<super::result::VbiosSurfacePatch>, Error> {
+    patch_pascal_profile_any_family(img, 0x0F, limits_mhz)
+}
+
+/// Pascal VP profile 定位（fragment 车道）——返回 (offset, current raw) ×3。
 #[cfg(windows)]
-fn locate_pascal_p0_any_family(image: &[u8]) -> Result<Vec<(usize, u16)>, Error> {
+fn locate_pascal_profile_any_family(
+    image: &[u8],
+    profile_id: u8,
+) -> Result<Vec<(usize, u16)>, Error> {
     let tables = crate::vbios::legacy::find_vp_tables(image);
     let table = tables
         .iter()
@@ -6704,19 +6799,34 @@ fn locate_pascal_p0_any_family(image: &[u8]) -> Result<Vec<(usize, u16)>, Error>
                 "vbios: no VP profile array in any image (P100-style ladder-only                  variant is not covered by this lane)",
             )
         })?;
-    let p0 = table
+    if table.generation != crate::vbios::legacy::VpGeneration::Pascal {
+        return Err(Error::from(
+            "vbios: Pascal profile lane requires a Pascal VP table; use --vp-profile",
+        ));
+    }
+    let profile = table
         .profiles
         .iter()
-        .find(|p| p.id == 0x0F)
-        .ok_or_else(|| Error::from("vbios: no P0 (0x0F) profile in the VP table"))?;
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: no profile 0x{profile_id:02X} in the Pascal VP table"
+            ))
+        })?;
     let field_off = table.generation.profile_field_offsets();
     Ok([field_off[0], field_off[1], field_off[4]]
         .iter()
         .map(|&fo| {
-            let off = p0.offset + fo;
+            let off = profile.offset + fo;
             (off, u16::from_le_bytes([image[off], image[off + 1]]))
         })
         .collect())
+}
+
+/// Pascal P0 定位——[`locate_pascal_profile_any_family`] 的 0x0F 特化。
+#[cfg(windows)]
+fn locate_pascal_p0_any_family(image: &[u8]) -> Result<Vec<(usize, u16)>, Error> {
+    locate_pascal_profile_any_family(image, 0x0F)
 }
 
 /// 风扇强制定位（fragment 车道）——(offset, current, new) 混排
@@ -6986,8 +7096,23 @@ impl GpuOperation for SetVbiosOverride {
                         *khz,
                     )?);
                 }
+                for (is_clock, entry_index, flag) in &self.factory_flags {
+                    factory_clock_patches.push(patch_factory_clock_flag_any_family(
+                        &mut img,
+                        *is_clock,
+                        *entry_index,
+                        *flag,
+                    )?);
+                }
                 if let Some(limits) = &self.pascal_p0_limits {
                     factory_clock_patches.extend(patch_pascal_p0_any_family(&mut img, *limits)?);
+                }
+                for (profile_id, limits) in &self.pascal_profile_limits {
+                    factory_clock_patches.extend(patch_pascal_profile_any_family(
+                        &mut img,
+                        *profile_id,
+                        *limits,
+                    )?);
                 }
                 if let Some(limits) = &self.vp_p0_limits {
                     factory_clock_patches.extend(
@@ -6999,6 +7124,22 @@ impl GpuOperation for SetVbiosOverride {
                                 old_raw: i64::from(p.old_raw),
                                 new_raw: i64::from(p.new_raw),
                             }),
+                    );
+                }
+                for (profile_id, limits) in &self.vp_profile_limits {
+                    factory_clock_patches.extend(
+                        crate::vbios::legacy::patch_vp_profile_limits_turing(
+                            &mut img,
+                            *profile_id,
+                            *limits,
+                        )?
+                        .into_iter()
+                        .map(|p| super::result::VbiosSurfacePatch {
+                            source: format!("vp-profile-{profile_id:02x}"),
+                            offset: p.field_offset,
+                            old_raw: i64::from(p.old_raw),
+                            new_raw: i64::from(p.new_raw),
+                        }),
                     );
                 }
                 for (channel, level) in &self.fan_force {
@@ -7065,8 +7206,11 @@ impl GpuOperation for SetVbiosOverride {
                     && self.thermal_temps.is_empty()
                     && self.factory_clock_khz.is_empty()
                     && self.factory_offset_khz.is_empty()
+                    && self.factory_flags.is_empty()
                     && self.pascal_p0_limits.is_none()
+                    && self.pascal_profile_limits.is_empty()
                     && self.vp_p0_limits.is_none()
+                    && self.vp_profile_limits.is_empty()
                     && self.fan_force.is_empty()
                     && self.perf_cf_targets.is_empty()
                     && self.perf_cf_policies.is_empty()
@@ -7075,7 +7219,7 @@ impl GpuOperation for SetVbiosOverride {
                     && self.vf_offset_range.is_none()
                 {
                     return Err(Error::from(
-                        "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
+                        "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range or --image",
                     ));
                 }
                 let patched = patched
@@ -7181,10 +7325,17 @@ pub struct SetVbiosDirectPatch {
     pub factory_clock_khz: Vec<(usize, i64)>,
     /// 出厂时钟偏移目标（offsets 表条目 index, kHz，可负）——fragment 车道。
     pub factory_offset_khz: Vec<(usize, i64)>,
+    /// 出厂时钟旗标目标（`is_clock`, 条目 index, flag 字节）——fragment 车道。
+    pub factory_flags: Vec<(bool, usize, u8)>,
+    /// Pascal 任意 VP profile 上限（profile id, 三档 MHz）——fragment 车道。
+    pub pascal_profile_limits: Vec<(u8, [f64; 3])>,
     /// Pascal VPState P0 上限（三档 MHz）——fragment 车道。
     pub pascal_p0_limits: Option<[f64; 3]>,
     /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）——fragment 车道。
     pub vp_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada 任意 VP profile 上限（profile id, 三档 MHz）——
+    /// fragment 车道。
+    pub vp_profile_limits: Vec<(u8, [f64; 3])>,
     /// 风扇强制最大散热目标（channel, 自定义 level——None = 卡自身 100%）。
     pub fan_force: Vec<(usize, Option<u8>)>,
     /// PERF_CF 控制器 target 写（index, raw u32；kind1=温度阈值/kind3=µV）。
@@ -7229,8 +7380,11 @@ impl GpuOperation for SetVbiosDirectPatch {
                 && self.thermal_temps.is_empty()
                 && self.factory_clock_khz.is_empty()
                 && self.factory_offset_khz.is_empty()
+                && self.factory_flags.is_empty()
                 && self.pascal_p0_limits.is_none()
+                && self.pascal_profile_limits.is_empty()
                 && self.vp_p0_limits.is_none()
+                && self.vp_profile_limits.is_empty()
                 && self.fan_force.is_empty()
                 && self.perf_cf_targets.is_empty()
                 && self.perf_cf_policies.is_empty()
@@ -7240,7 +7394,7 @@ impl GpuOperation for SetVbiosDirectPatch {
                 && self.raw_patches.is_empty()
             {
                 return Err(Error::from(
-                    "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
+                    "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch",
                 ));
             }
             let (instance_id, description) = match_nvidia_adapter(target)?;
@@ -7401,6 +7555,22 @@ impl GpuOperation for SetVbiosDirectPatch {
                     });
                 }
             }
+            for (is_clock, entry_index, flag) in &self.factory_flags {
+                let (off, current) =
+                    locate_factory_clock_flag_any_family(&image, *is_clock, *entry_index)?;
+                new_pairs.push((off as u32, vec![*flag]));
+                patches.push(super::result::VbiosDirectPatchEntry {
+                    offset: off as u32,
+                    data_hex: format!("{flag:02x}"),
+                    old_peak_mw: Some(i64::from(current)),
+                    source: if *is_clock {
+                        "factory-clock-flag"
+                    } else {
+                        "factory-offset-flag"
+                    }
+                    .to_string(),
+                });
+            }
             if let Some(limits) = &self.pascal_p0_limits {
                 for (i, (off, current)) in
                     locate_pascal_p0_any_family(&image)?.into_iter().enumerate()
@@ -7416,6 +7586,22 @@ impl GpuOperation for SetVbiosDirectPatch {
                     });
                 }
             }
+            for (profile_id, limits) in &self.pascal_profile_limits {
+                for (i, (off, current)) in locate_pascal_profile_any_family(&image, *profile_id)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let raw = (limits[i] * 2.0).round() as u16;
+                    let bytes = raw.to_le_bytes().to_vec();
+                    new_pairs.push((off as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: off as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(current)),
+                        source: format!("pascal-profile-{profile_id:02x}"),
+                    });
+                }
+            }
             if let Some(limits) = &self.vp_p0_limits {
                 for p in crate::vbios::legacy::plan_vp_p0_limits(&image, *limits)? {
                     let bytes = p.new_raw.to_le_bytes().to_vec();
@@ -7425,6 +7611,19 @@ impl GpuOperation for SetVbiosDirectPatch {
                         data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
                         old_peak_mw: Some(i64::from(p.old_raw)),
                         source: "vp-p0".to_string(),
+                    });
+                }
+            }
+            for (profile_id, limits) in &self.vp_profile_limits {
+                for p in crate::vbios::legacy::plan_vp_profile_limits(&image, *profile_id, *limits)?
+                {
+                    let bytes = p.new_raw.to_le_bytes().to_vec();
+                    new_pairs.push((p.field_offset as u32, bytes.clone()));
+                    patches.push(super::result::VbiosDirectPatchEntry {
+                        offset: p.field_offset as u32,
+                        data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        old_peak_mw: Some(i64::from(p.old_raw)),
+                        source: format!("vp-profile-{profile_id:02x}"),
                     });
                 }
             }
@@ -7775,6 +7974,33 @@ mod tests {
         assert_eq!(p.maximum_offset, 0x80CB);
         // domain != 0 在 Pascal 上 fail closed。
         assert!(patch_vf_offset_range_any_family(&mut img, 1, 0, 100).is_err());
+    }
+
+    /// 出厂时钟旗标写面：TU106 的 clocks[1]/offsets[0] 原值 1；改 0 只动
+    /// 旗标字节（值域 4B 不动），改回 1 后整镜像与 stock 一致（校验可逆）。
+    #[test]
+    fn factory_flag_patch_roundtrip_when_present() {
+        let Ok(d0) = std::fs::read("../1.rom") else {
+            eprintln!("skip: 1.rom not present");
+            return;
+        };
+        let mut img = d0.clone();
+        for (is_clock, index) in [(true, 1usize), (false, 0usize)] {
+            let p = patch_factory_clock_flag_any_family(&mut img, is_clock, index, 0)
+                .expect("factory flag write");
+            assert_eq!(p.old_raw, 1);
+            assert_eq!(p.new_raw, 0);
+            assert_eq!(img[p.offset], 0);
+            assert_eq!(
+                &img[p.offset + 1..p.offset + 5],
+                &d0[p.offset + 1..p.offset + 5]
+            );
+            let restored = patch_factory_clock_flag_any_family(&mut img, is_clock, index, 1)
+                .expect("factory flag restore");
+            assert_eq!(restored.old_raw, 0);
+            assert_eq!(restored.new_raw, 1);
+        }
+        assert_eq!(img, d0, "flag roundtrip must restore the stock image");
     }
 
     #[test]

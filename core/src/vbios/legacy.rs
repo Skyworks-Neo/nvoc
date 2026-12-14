@@ -806,16 +806,16 @@ pub fn patch_vp_ladder_max(img: &mut [u8], mhz: f64) -> Result<Vec<VpLadderPatch
     Ok(patches)
 }
 
-/// Pascal VPState P0 上限写：P0 profile（id 0x0F）三档 limit_raw
-/// （**raw = MHz / 2**，显示 = raw × 2；字段偏移 = 世代
-/// profile_field_offsets 的 [0]/[1]/[4]）。定位复用 [`find_vp_tables`]
-/// （首张带 profiles 的表）。**Pascal-only fail closed**——Turing+ 布局
-/// 未经逐位校准（CPR 观测值），拒绝盲写；GP100 服务器卡 P100 仅 ladder
-/// 无 profiles（该变体走 ladder 车道，另行）。写后修复首个 legacy 镜像
-/// 加性校验。**服务器卡 P0 频率上限的 vBIOS 源头之一**（矿卡 P104-100 =
-/// GP104 profiles 变体，实测样本在册）。
-pub fn patch_vp_p0_limits(
+/// Pascal VP profile 上限写：`profile_id` 三档 limit_raw（**raw = MHz / 2**，
+/// 显示 = raw × 2；字段偏移 = 世代 profile_field_offsets 的 [0]/[1]/[4]）。
+/// 定位复用 [`find_vp_tables`]（首张带 profiles 的表）。**Pascal-only fail
+/// closed**——Turing+ 布局走 [`patch_vp_profile_limits_turing`]；GP100 服务
+/// 卡 P100 仅 ladder 无 profiles（该变体走 ladder 车道，另行）。写后修复首
+/// 个 legacy 镜像加性校验。`--pascal-p0` 是本函数 `profile_id = 0x0F` 的
+/// 特化封装。
+pub fn patch_pascal_profile_limits(
     img: &mut [u8],
+    profile_id: u8,
     limits_mhz: [f64; 3],
 ) -> Result<Vec<VpP0LimitPatch>, Error> {
     let tables = find_vp_tables(img);
@@ -832,29 +832,33 @@ pub fn patch_vp_p0_limits(
             "vbios: VP profile layout for this generation is not bit-calibrated              (Pascal only, fail closed)",
         ));
     }
-    let p0 = table
+    let profile = table
         .profiles
         .iter()
-        .find(|p| p.id == 0x0F)
-        .ok_or_else(|| Error::from("vbios: no P0 (0x0F) profile in the VP table"))?;
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| {
+            Error::from(format!(
+                "vbios: no profile 0x{profile_id:02X} in the Pascal VP table"
+            ))
+        })?;
     let field_off = table.generation.profile_field_offsets();
     let mut patches = Vec::with_capacity(3);
     for (i, &fo) in [field_off[0], field_off[1], field_off[4]]
         .iter()
         .enumerate()
     {
-        let off = p0.offset + fo;
+        let off = profile.offset + fo;
         let raw = (limits_mhz[i] / 2.0).round() as i64;
         if !(0..=0xFFFF).contains(&raw) {
             let want = limits_mhz[i];
             return Err(Error::from(format!(
-                "vbios: P0 limit {want} MHz out of the u16 (raw = MHz/2) domain"
+                "vbios: profile 0x{profile_id:02X} limit {want} MHz out of the u16 (raw = MHz/2) domain"
             )));
         }
         let old_raw = u16::from_le_bytes([img[off], img[off + 1]]);
         let new_raw = raw as u16;
         patches.push(VpP0LimitPatch {
-            profile_offset: p0.offset,
+            profile_offset: profile.offset,
             field_offset: off,
             old_raw,
             new_raw,
@@ -866,14 +870,28 @@ pub fn patch_vp_p0_limits(
     Ok(patches)
 }
 
-/// Turing+（Turing/Ampere/Ada）P0 profile 三档 limit 的**计划**：
-/// P0 profile（id 0x0F）的 limit_raw[3] 以 **`raw = MHz / 4`** 编码
-/// （解码 = raw × 4）。定位复用 [`find_vp_tables`]，**所有**带 profiles
-/// 的表都写（双镜像 ROM 的两份必须一致，否则驱动交叉校验 code 43）。
+/// Pascal P0（id 0x0F）上限写——[`patch_pascal_profile_limits`] 的特化
+/// 封装，保留 `--pascal-p0` 历史入口。
+pub fn patch_vp_p0_limits(
+    img: &mut [u8],
+    limits_mhz: [f64; 3],
+) -> Result<Vec<VpP0LimitPatch>, Error> {
+    patch_pascal_profile_limits(img, 0x0F, limits_mhz)
+}
+
+/// Turing+（Turing/Ampere/Ada）VP profile 三档 limit 的**计划**：
+/// `profile_id` 的 limit_raw[3] 以 **`raw = MHz / 4`** 编码（解码 =
+/// raw × 4）。定位复用 [`find_vp_tables`]，**所有**带 profiles 的表都写
+/// （双镜像 ROM 的两份必须一致，否则驱动交叉校验 code 43）。
 /// T10 实测校准：P8 raw 161 → 644（NVML 645），P0 raw 397 → 1588
 /// （NVML 1590）；解码器旧的 `raw×2` 显示（322/794）是错的。
-/// **Pascal 走 `--pascal-p0`**（raw = MHz/2）。
-pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0LimitPatch>, Error> {
+/// **Pascal 走 [`plan_pascal_profile_limits`]**（raw = MHz/2）；
+/// `--vp-p0` 是本函数 `profile_id = 0x0F` 的特化封装。
+pub fn plan_vp_profile_limits(
+    img: &[u8],
+    profile_id: u8,
+    limits_mhz: [f64; 3],
+) -> Result<Vec<VpP0LimitPatch>, Error> {
     let tables = find_vp_tables(img);
     let mut patches = Vec::new();
     let mut saw_profiles = false;
@@ -884,7 +902,7 @@ pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0Lim
             continue;
         }
         saw_turing = true;
-        let Some(p0) = table.profiles.iter().find(|p| p.id == 0x0F) else {
+        let Some(profile) = table.profiles.iter().find(|p| p.id == profile_id) else {
             continue;
         };
         let field_off = table.generation.profile_field_offsets();
@@ -892,17 +910,17 @@ pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0Lim
             .iter()
             .enumerate()
         {
-            let off = p0.offset + fo;
+            let off = profile.offset + fo;
             let raw = (limits_mhz[i] / 4.0).round() as i64;
             if !(0..=0xFFFF).contains(&raw) {
                 let want = limits_mhz[i];
                 return Err(Error::from(format!(
-                    "vbios: P0 limit {want} MHz out of the u16 (raw = MHz/4) domain"
+                    "vbios: profile 0x{profile_id:02X} limit {want} MHz out of the u16 (raw = MHz/4) domain"
                 )));
             }
             let old_raw = u16::from_le_bytes([img[off], img[off + 1]]);
             patches.push(VpP0LimitPatch {
-                profile_offset: p0.offset,
+                profile_offset: profile.offset,
                 field_offset: off,
                 old_raw,
                 new_raw: raw as u16,
@@ -914,26 +932,44 @@ pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0Lim
     }
     if !saw_turing {
         return Err(Error::from(
-            "vbios: VP profile layout for this generation is Pascal; use --pascal-p0",
+            "vbios: VP profile layout for this generation is Pascal; use --pascal-profile",
         ));
     }
     if patches.is_empty() {
-        return Err(Error::from("vbios: no P0 (0x0F) profile in any VP table"));
+        return Err(Error::from(format!(
+            "vbios: no profile 0x{profile_id:02X} in any VP table"
+        )));
     }
     Ok(patches)
 }
 
-/// Turing+ P0 profile 上限写：计划 + 写回 + 首个 legacy 镜像校验修复。
-pub fn patch_vp_p0_limits_turing(
+/// Turing+ P0（id 0x0F）profile 上限计划——[`plan_vp_profile_limits`] 的
+/// 特化封装。
+pub fn plan_vp_p0_limits(img: &[u8], limits_mhz: [f64; 3]) -> Result<Vec<VpP0LimitPatch>, Error> {
+    plan_vp_profile_limits(img, 0x0F, limits_mhz)
+}
+
+/// Turing+ VP profile 上限写：计划 + 写回 + 首个 legacy 镜像校验修复。
+pub fn patch_vp_profile_limits_turing(
     img: &mut [u8],
+    profile_id: u8,
     limits_mhz: [f64; 3],
 ) -> Result<Vec<VpP0LimitPatch>, Error> {
-    let patches = plan_vp_p0_limits(img, limits_mhz)?;
+    let patches = plan_vp_profile_limits(img, profile_id, limits_mhz)?;
     for p in &patches {
         img[p.field_offset..p.field_offset + 2].copy_from_slice(&p.new_raw.to_le_bytes());
     }
     repair_first_legacy_checksum(img)?;
     Ok(patches)
+}
+
+/// Turing+ P0 profile 上限写——[`patch_vp_profile_limits_turing`] 的
+/// `profile_id = 0x0F` 特化封装。
+pub fn patch_vp_p0_limits_turing(
+    img: &mut [u8],
+    limits_mhz: [f64; 3],
+) -> Result<Vec<VpP0LimitPatch>, Error> {
+    patch_vp_profile_limits_turing(img, 0x0F, limits_mhz)
 }
 
 /// 扫描全部 VP 表（模式定位，不依赖 BIT 目录）。双镜像 ROM 返回 2 份。
@@ -4212,6 +4248,37 @@ mod tests {
         let end = (base + size).min(img.len());
         let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
         assert_eq!(sum, 0, "image checksum must stay zero after patch");
+
+        // 通用 profile 车道：非 P0 档位（P104 的 profiles 数组里任取一个）
+        // 只改该档，P0 原值不动。
+        if let Some(other) = table
+            .profiles
+            .iter()
+            .find(|p| !p.is_empty() && p.id != 0x0F)
+        {
+            let mut generic = d0.clone();
+            let patches =
+                patch_pascal_profile_limits(&mut generic, other.id, [1500.0, 1450.0, 1400.0])
+                    .expect("generic pascal profile patch");
+            assert_eq!(patches.len(), 3);
+            let after = find_vp_tables(&generic)
+                .into_iter()
+                .find(|t| !t.profiles.is_empty())
+                .expect("table after generic");
+            let after_p0 = after
+                .profiles
+                .iter()
+                .find(|p| p.id == 0x0F)
+                .expect("P0 after generic");
+            assert_eq!(after_p0.limit_raw, p0.limit_raw);
+            let after_other = after
+                .profiles
+                .iter()
+                .find(|p| p.id == other.id)
+                .expect("target profile after generic");
+            assert_eq!(after_other.limit_raw, [750, 725, 700]);
+            assert!(patch_pascal_profile_limits(&mut generic, 0xFE, [1000.0; 3]).is_err());
+        }
     }
 
     /// P100/GP100 真 ROM：`BIT_C[2]` CLK_DOMAIN 门与 GV100 工具同构
@@ -4918,6 +4985,57 @@ mod tests {
         }
         assert_all_image_checksums_zero(&p0_copy);
         assert!(plan_vp_ladder_max(&d, 16384.0).is_err());
+    }
+
+    /// 通用 VP profile 车道：T10 的 P8（0x07）三档只改 P8，P0 保持原值；
+    /// 双表都写，校验全干净。
+    #[test]
+    fn vp_generic_profile_limits_target_p8_when_present() {
+        const T10: &str = "../../nvoc/reverse/VBIOS/TU102_T10-16G-9002410001-150W-1E37 1370.rom";
+        let Ok(d) = std::fs::read(T10) else {
+            eprintln!("skip: {T10} not present");
+            return;
+        };
+        let table = find_vp_tables(&d)
+            .into_iter()
+            .find(|t| t.generation == VpGeneration::TuringPlus && !t.profiles.is_empty())
+            .expect("T10 Turing+ VP profile table");
+        let p8 = table
+            .profiles
+            .iter()
+            .find(|p| p.id == 0x07)
+            .expect("P8 profile");
+        let p0 = table
+            .profiles
+            .iter()
+            .find(|p| p.id == 0x0F)
+            .expect("P0 profile");
+        let plan = plan_vp_profile_limits(&d, 0x07, [700.0, 650.0, 600.0]).expect("P8 plan");
+        assert_eq!(plan.len(), 6);
+        // 每张表 3 档：旧值 = P8 [161,150,146]，新值 = MHz/4。
+        for group in plan.chunks(3) {
+            assert_eq!(
+                group.iter().map(|p| p.old_raw).collect::<Vec<_>>(),
+                p8.limit_raw.to_vec()
+            );
+            assert_eq!(
+                group.iter().map(|p| p.new_raw).collect::<Vec<_>>(),
+                vec![175, 163, 150]
+            );
+        }
+        let mut img = d.clone();
+        patch_vp_profile_limits_turing(&mut img, 0x07, [700.0, 650.0, 600.0]).expect("P8 write");
+        for t in find_vp_tables(&img)
+            .iter()
+            .filter(|t| t.generation == VpGeneration::TuringPlus && !t.profiles.is_empty())
+        {
+            let after_p0 = t.profiles.iter().find(|p| p.id == 0x0F).expect("P0 after");
+            assert_eq!(after_p0.limit_raw, p0.limit_raw, "P0 must not move");
+            let after_p8 = t.profiles.iter().find(|p| p.id == 0x07).expect("P8 after");
+            assert_eq!(after_p8.limit_raw, [175, 163, 150]);
+        }
+        assert_all_image_checksums_zero(&img);
+        assert!(plan_vp_profile_limits(&d, 0x01, [1000.0; 3]).is_err());
     }
 
     /// 链上每个 PCIR/NPDS 镜像都必须满足加性和 ≡ 0。用 `checksum_images`

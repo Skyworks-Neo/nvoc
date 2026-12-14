@@ -205,29 +205,55 @@ pub struct VbiosPatchSet {
     /// 功耗预算 cap 条目（BIT 'P'+0x2C，tag 0x21）峰值瓦特——nvidia-smi
     /// Max Power Limit 的源头，功耗墙第一写点。
     pub power_peak_mw: Option<u32>,
+    /// 同一 cap 条目的 min/default 域（`--power-min-w` / `--power-default`）。
+    pub power_minimum_mw: Option<u32>,
+    pub power_default_mw: Option<u32>,
+    /// 任意 Policies 行的 min/default/max（`--power-policy`）。
+    pub power_policy_override: Option<crate::operation::PowerPolicyOverride>,
     pub voltage_walls_mv: Vec<(RailRole, f64)>,
     pub thermal_temps: Vec<(usize, [i16; 3])>,
     pub factory_clock_khz: Vec<(usize, i64)>,
     pub factory_offset_khz: Vec<(usize, i64)>,
+    /// 出厂时钟旗标（`is_clock`, index, flag）。
+    pub factory_flags: Vec<(bool, usize, u8)>,
+    /// Pascal 任意 VP profile（id, 三档 MHz）。
+    pub pascal_profile_limits: Vec<(u8, [f64; 3])>,
     pub pascal_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada VPState P0 上限（三档 MHz）。
+    pub vp_p0_limits: Option<[f64; 3]>,
+    /// Turing+/Ampere/Ada 任意 VP profile（id, 三档 MHz）。
+    pub vp_profile_limits: Vec<(u8, [f64; 3])>,
     pub fan_force: Vec<(usize, Option<u8>)>,
     pub perf_cf_targets: Vec<(usize, u32)>,
     pub perf_cf_policies: Vec<(usize, bool)>,
     pub pascal_ladder_mhz: Option<f64>,
+    pub vp_ladder_mhz: Option<f64>,
+    /// GPC/V/F offset 全局门（i16 MHz）与 domain。
+    pub vf_offset_range: Option<(i16, i16)>,
+    pub vf_domain: usize,
 }
 
 impl VbiosPatchSet {
     pub fn is_empty(&self) -> bool {
         self.power_peak_mw.is_none()
+            && self.power_minimum_mw.is_none()
+            && self.power_default_mw.is_none()
+            && self.power_policy_override.is_none()
             && self.voltage_walls_mv.is_empty()
             && self.thermal_temps.is_empty()
             && self.factory_clock_khz.is_empty()
             && self.factory_offset_khz.is_empty()
+            && self.factory_flags.is_empty()
+            && self.pascal_profile_limits.is_empty()
             && self.pascal_p0_limits.is_none()
+            && self.vp_p0_limits.is_none()
+            && self.vp_profile_limits.is_empty()
             && self.fan_force.is_empty()
             && self.perf_cf_targets.is_empty()
             && self.perf_cf_policies.is_empty()
             && self.pascal_ladder_mhz.is_none()
+            && self.vp_ladder_mhz.is_none()
+            && self.vf_offset_range.is_none()
     }
 }
 
@@ -239,13 +265,55 @@ pub fn apply_patch_set(
     notes: &mut Vec<String>,
 ) -> Result<Vec<VbiosSurfacePatch>, Error> {
     let mut patches = Vec::new();
-    if let Some(peak) = set.power_peak_mw {
+    if set.power_minimum_mw.is_some() || set.power_default_mw.is_some() {
+        for p in crate::vbios::power_p2::patch_power_budget_limits_mw(
+            img,
+            set.power_minimum_mw,
+            set.power_default_mw,
+            set.power_peak_mw,
+        )? {
+            if let Some((old, new)) = p.minimum {
+                patches.push(VbiosSurfacePatch {
+                    source: "board-power-min".to_string(),
+                    offset: p.minimum_offset,
+                    old_raw: i64::from(old),
+                    new_raw: i64::from(new),
+                });
+            }
+            if let Some((old, new)) = p.default {
+                patches.push(VbiosSurfacePatch {
+                    source: "board-power-default".to_string(),
+                    offset: p.default_offset,
+                    old_raw: i64::from(old),
+                    new_raw: i64::from(new),
+                });
+            }
+            if let Some((old, new)) = p.peak {
+                patches.push(VbiosSurfacePatch {
+                    source: "board-power-cap".to_string(),
+                    offset: p.peak_offset,
+                    old_raw: i64::from(old),
+                    new_raw: i64::from(new),
+                });
+            }
+        }
+    } else if let Some(peak) = set.power_peak_mw {
         for p in crate::vbios::power_p2::patch_power_budget_peak_mw(img, peak)? {
             patches.push(VbiosSurfacePatch {
                 source: "power-budget".to_string(),
                 offset: p.offset,
                 old_raw: p.old_peak_mw.map(i64::from).unwrap_or(-1),
                 new_raw: p.new_peak_mw.map(i64::from).unwrap_or(-1),
+            });
+        }
+    }
+    if let Some(over) = &set.power_policy_override {
+        for write in crate::operation::patch_power_policy_override_any_family(img, over)? {
+            patches.push(VbiosSurfacePatch {
+                source: format!("power-policy-{}", write.field),
+                offset: write.offset,
+                old_raw: i64::from(write.old_raw),
+                new_raw: i64::from(write.new_raw),
             });
         }
     }
@@ -270,8 +338,44 @@ pub fn apply_patch_set(
             img, false, *idx, *khz,
         )?);
     }
+    for (is_clock, idx, flag) in &set.factory_flags {
+        patches.push(crate::operation::patch_factory_clock_flag_any_family(
+            img, *is_clock, *idx, *flag,
+        )?);
+    }
     if let Some(limits) = &set.pascal_p0_limits {
         patches.extend(crate::operation::patch_pascal_p0_any_family(img, *limits)?);
+    }
+    for (profile_id, limits) in &set.pascal_profile_limits {
+        patches.extend(crate::operation::patch_pascal_profile_any_family(
+            img,
+            *profile_id,
+            *limits,
+        )?);
+    }
+    if let Some(limits) = &set.vp_p0_limits {
+        patches.extend(
+            crate::vbios::legacy::patch_vp_p0_limits_turing(img, *limits)?
+                .into_iter()
+                .map(|p| VbiosSurfacePatch {
+                    source: "vp-p0".to_string(),
+                    offset: p.field_offset,
+                    old_raw: i64::from(p.old_raw),
+                    new_raw: i64::from(p.new_raw),
+                }),
+        );
+    }
+    for (profile_id, limits) in &set.vp_profile_limits {
+        patches.extend(
+            crate::vbios::legacy::patch_vp_profile_limits_turing(img, *profile_id, *limits)?
+                .into_iter()
+                .map(|p| VbiosSurfacePatch {
+                    source: format!("vp-profile-{profile_id:02x}"),
+                    offset: p.field_offset,
+                    old_raw: i64::from(p.old_raw),
+                    new_raw: i64::from(p.new_raw),
+                }),
+        );
     }
     for (ch, level) in &set.fan_force {
         patches.extend(crate::operation::patch_fan_force_any_family(
@@ -297,6 +401,36 @@ pub fn apply_patch_set(
                 new_raw: i64::from(p.new_raw),
             });
         }
+    }
+    if let Some(mhz) = set.vp_ladder_mhz {
+        for p in crate::vbios::legacy::patch_vp_ladder_max(img, mhz)? {
+            patches.push(VbiosSurfacePatch {
+                source: "vp-ladder".to_string(),
+                offset: p.entry_offset,
+                old_raw: i64::from(p.old_raw),
+                new_raw: i64::from(p.new_raw),
+            });
+        }
+    }
+    if let Some((min_mhz, max_mhz)) = set.vf_offset_range {
+        let p = crate::operation::patch_vf_offset_range_any_family(
+            img,
+            set.vf_domain,
+            min_mhz,
+            max_mhz,
+        )?;
+        patches.push(VbiosSurfacePatch {
+            source: "vf-offset-min".to_string(),
+            offset: p.minimum_offset,
+            old_raw: i64::from(p.old_min_mhz),
+            new_raw: i64::from(p.new_min_mhz),
+        });
+        patches.push(VbiosSurfacePatch {
+            source: "vf-offset-max".to_string(),
+            offset: p.maximum_offset,
+            old_raw: i64::from(p.old_max_mhz),
+            new_raw: i64::from(p.new_max_mhz),
+        });
     }
     Ok(patches)
 }

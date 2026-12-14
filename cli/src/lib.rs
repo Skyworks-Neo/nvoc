@@ -1896,13 +1896,16 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "thermal-temps",
                         "factory-clock",
                         "factory-offset",
+                        "factory-flag",
                         "auto-apply",
                         "failsafe",
                         "dry-run",
                         "out",
                         "dump-dir",
                         "pascal-p0",
+                        "pascal-profile",
                         "vp-p0",
+                        "vp-profile",
                         "fan-max",
                         "perf-cf-target",
                         "perf-cf-policy",
@@ -1911,7 +1914,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "vf-offset-range",
                         "vf-domain",
                     ])),
-                    ..CommandSpec::new("set-vbios-override", Group::Power, "Write a VBIOS override into the selected GPU's display-class driver key (admin). --mode file (default, vix lane): patch the LIVE image's BIT 'P'+0x2C power-budget cap entry only (cap_entry slot / tag 0x21 — nvidia-smi Max Power Limit source; a blind full-table rewrite bricks driver init with code 43, the 2026-11-16 Turing lesson), repair the checksum, and write the `vbios` REG_BINARY whole image; --image <file.rom> writes an externally patched image as-is (GPU-independent) — the live GetVbiosImage read previously truncated Blackwell ROMs (~1.9 MB flash vs our old 1 MiB buffer) into a core-segment illusion; fixed by the 4 MiB buffer (Turing live == nvflash byte-verified; re-verify Blackwell on hardware once). --mode patch (mVolt direct lane): write wildcard romOverride00 fragments for the same cap byte — the driver applies fragments in-place to the in-memory VBIOS shadow at init, no checksum/signature validation afterwards; applies on GPU disable/enable (RTX 50 needs no GSP toggle). Fragment offsets (--mode patch --patch / all locate-based patches) are LIVE-IMAGE-relative — the driver's rebased extraction starts at the legacy image (GA10x+/GB20x flash prefixes like 0x9200/0x35400 are NOT included); never reuse offsets measured on full-flash dumps (subtract the prefix offset first). Full-surface patches (both modes): --thermal-temps INDEX:C1,C2,C3 (thermal-policy wall, 1/32C cells — TU106 #0 class1 [89/89/89] is the primary wall), --factory-clock INDEX:MHZ (P+0x98 clocks table = the rated boost / P0 ceiling source; TU106 clocks[1]=1650 MHz), --factory-offset INDEX:MHZ (signed clock offset; server-card P0 unlock = raise these), --pascal-p0 L1[,L2[,L3]] (Pascal VPState P0 limits in MHz, raw = MHz/2; P104-100/P102 mining-card unlock; single value = all three); --vp-p0 L1[,L2[,L3]] (Turing+/Ampere/Ada VPState P0 limits in MHz — P0 profile limit_raw cells, raw = MHz/4 (display = raw×4); T10 P0 397→1588 matches NVML P0 Core Max 1590, P8 161→644 matches 645; a profile limiter, not the only range source — every VP table present in the image is written (the Windows live `vbios` image is one bank/one table; a full-flash dump carries two banks/two tables), and --vp-ladder-max must be raised first so the ladder/P-State view is >= the profile; single value = all three); --fan-max CH[:LEVEL] = force the fan curve to LEVEL duty (default = the card's own max) at all temps with RPMs at the rated max — zero-RPM disappears (high-power vBIOS cooling rescue); --perf-cf-target INDEX:RAW = PERF_CF controller target rewrite (TU106 #5 kind3 target=1200000 uV = the 1.2V VMAX); --perf-cf-policy INDEX:ON|OFF = PERF_CF policy active bit; --pascal-ladder MHZ = GP100 (P100) ladder top lift (ladder-only variant); --vp-ladder-max MHZ = Turing+/Ampere/Ada VP ladder top lift (every entry at the current max rewritten in ALL VP tables — the live image carries one table, a full-flash dump two; two 14-bit MHz copies at bits[13:0]/[27:14], bits[28:31] preserved) — the V/F curve top; it does not move get-pstate-freq-range alone, so combine it with --vp-p0. Debug: --dry-run builds the whole patched image without touching the registry; --out FILE (requires --dry-run) writes it so it can be compared byte-for-byte against `get-vbios --out` (live) or `get-vbios-override --dump-dir` (registry) with diff-vbios; --dump-dir DIR snapshots the just-written registry state BEFORE --auto-apply rolls a code-43 image back (the forensic copy of the rejected value). Safety nets: --auto-apply runs the device-manager disable/enable cycle right after the write, polls the devnode problem code (code 43 = CM_PROB 0x31) and ROLLS BACK THIS COMMAND'S registry changes only (previous vbios bytes + previous romOverride chain restored, second reinit) on failure; --failsafe [SECS] (default 15) additionally prints a press-Y confirm after a healthy reinit — a black screen means no Y arrives and the write rolls back automatically. Both modes take effect at the next driver init; rollback = reset-vbios-override (clears vbios AND the romOverride chain). Turing --mode file was EXPERIMENTAL; the 2026-12-10 T10 code 43 was traced to only repairing the last image checksum — repair_image_checksums now fixes every PCIR/NPDS image. Verify with --dry-run --out + diff-vbios before applying. HIGH RISK: a rejected image bricks GPU init until the value is deleted")
+                    ..CommandSpec::new("set-vbios-override", Group::Power, "Write a VBIOS override into the selected GPU's display-class driver key (admin). --mode file (default, vix lane): patch the LIVE image's BIT 'P'+0x2C power-budget cap entry only (cap_entry slot / tag 0x21 — nvidia-smi Max Power Limit source; a blind full-table rewrite bricks driver init with code 43, the 2026-11-16 Turing lesson), repair the checksum, and write the `vbios` REG_BINARY whole image; --image <file.rom> writes an externally patched image as-is (GPU-independent) — the live GetVbiosImage read previously truncated Blackwell ROMs (~1.9 MB flash vs our old 1 MiB buffer) into a core-segment illusion; fixed by the 4 MiB buffer (Turing live == nvflash byte-verified; re-verify Blackwell on hardware once). --mode patch (mVolt direct lane): write wildcard romOverride00 fragments for the same cap byte — the driver applies fragments in-place to the in-memory VBIOS shadow at init, no checksum/signature validation afterwards; applies on GPU disable/enable (RTX 50 needs no GSP toggle). Fragment offsets (--mode patch --patch / all locate-based patches) are LIVE-IMAGE-relative — the driver's rebased extraction starts at the legacy image (GA10x+/GB20x flash prefixes like 0x9200/0x35400 are NOT included); never reuse offsets measured on full-flash dumps (subtract the prefix offset first). Full-surface patches (both modes): --thermal-temps INDEX:C1,C2,C3 (thermal-policy wall, 1/32C cells — TU106 #0 class1 [89/89/89] is the primary wall), --factory-clock INDEX:MHZ (P+0x98 clocks table = the rated boost / P0 ceiling source; TU106 clocks[1]=1650 MHz), --factory-offset INDEX:MHZ (signed clock offset; server-card P0 unlock = raise these), --factory-flag clocks|offsets:INDEX:VALUE (write the per-entry flag byte; T10/P100 records are all 0 = inert, TU106 clocks[1]/offsets[0] are 1), --pascal-p0 L1[,L2[,L3]] (Pascal VPState P0 limits in MHz, raw = MHz/2; P104-100/P102 mining-card unlock; single value = all three); --pascal-profile ID:L1[,L2[,L3]] (any Pascal VP profile by id; --pascal-p0 = id 0x0F), --vp-p0 L1[,L2[,L3]] (Turing+/Ampere/Ada VPState P0 limits in MHz — P0 profile limit_raw cells, raw = MHz/4 (display = raw×4); T10 P0 397→1588 matches NVML P0 Core Max 1590, P8 161→644 matches 645; a profile limiter, not the only range source — every VP table present in the image is written (the Windows live `vbios` image is one bank/one table; a full-flash dump carries two banks/two tables), and --vp-ladder-max must be raised first so the ladder/P-State view is >= the profile; single value = all three), --vp-profile ID:L1[,L2[,L3]] (any Turing+/Ampere/Ada VP profile by id; --vp-p0 = id 0x0F); --fan-max CH[:LEVEL] = force the fan curve to LEVEL duty (default = the card's own max) at all temps with RPMs at the rated max — zero-RPM disappears (high-power vBIOS cooling rescue); --perf-cf-target INDEX:RAW = PERF_CF controller target rewrite (TU106 #5 kind3 target=1200000 uV = the 1.2V VMAX); --perf-cf-policy INDEX:ON|OFF = PERF_CF policy active bit; --pascal-ladder MHZ = GP100 (P100) ladder top lift (ladder-only variant); --vp-ladder-max MHZ = Turing+/Ampere/Ada VP ladder top lift (every entry at the current max rewritten in ALL VP tables — the live image carries one table, a full-flash dump two; two 14-bit MHz copies at bits[13:0]/[27:14], bits[28:31] preserved) — the V/F curve top; it does not move get-pstate-freq-range alone, so combine it with --vp-p0. Debug: --dry-run builds the whole patched image without touching the registry; --out FILE (requires --dry-run) writes it so it can be compared byte-for-byte against `get-vbios --out` (live) or `get-vbios-override --dump-dir` (registry) with diff-vbios; --dump-dir DIR snapshots the just-written registry state BEFORE --auto-apply rolls a code-43 image back (the forensic copy of the rejected value). Safety nets: --auto-apply runs the device-manager disable/enable cycle right after the write, polls the devnode problem code (code 43 = CM_PROB 0x31) and ROLLS BACK THIS COMMAND'S registry changes only (previous vbios bytes + previous romOverride chain restored, second reinit) on failure; --failsafe [SECS] (default 15) additionally prints a press-Y confirm after a healthy reinit — a black screen means no Y arrives and the write rolls back automatically. Both modes take effect at the next driver init; rollback = reset-vbios-override (clears vbios AND the romOverride chain). Turing --mode file was EXPERIMENTAL; the 2026-12-10 T10 code 43 was traced to only repairing the last image checksum — repair_image_checksums now fixes every PCIR/NPDS image. Verify with --dry-run --out + diff-vbios before applying. HIGH RISK: a rejected image bricks GPU init until the value is deleted")
                 },
             ),
             (
@@ -1923,6 +1926,9 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "payload",
                         "mode",
                         "power-max-w",
+                        "power-min-w",
+                        "power-default",
+                        "power-policy",
                         "volt-rel-mv",
                         "volt-alt-mv",
                         "volt-ov-mv",
@@ -1930,15 +1936,23 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "thermal-temps",
                         "factory-clock",
                         "factory-offset",
+                        "factory-flag",
+                        "pascal-p0",
+                        "pascal-profile",
+                        "vp-p0",
+                        "vp-profile",
                         "fan-max",
                         "perf-cf-target",
                         "perf-cf-policy",
                         "pascal-ladder",
+                        "vp-ladder-max",
+                        "vf-offset-range",
+                        "vf-domain",
                         "auto-apply",
                         "dry-run",
                         "yes",
                     ])),
-                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w BIT 'P'+0x2C cap entry / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (warning only — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w/--power-min-w/--power-default/--power-policy / --volt-*-mv / --thermal-temps / --factory-clock/--factory-offset/--factory-flag / --pascal-p0/--pascal-profile / --vp-p0/--vp-profile / --vp-ladder-max / --vf-offset-range / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (warning only — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
                 },
             ),
             (
@@ -2315,8 +2329,8 @@ fn render_vbios_override_dump_invocation(invocation: &Invocation) -> CliResult<R
 /// `VbiosSurfacePatch` 的 raw 编码按 source 不同；回执统一解码成 MHz，
 /// 避免把 profile/ladder 的 raw 当成 kHz（旧回执把 8400 显示成 8.4 MHz）。
 /// - factory-clock / factory-offset: kHz（÷1000）
-/// - pascal-p0: raw = MHz/2（×2）
-/// - vp-p0: raw = MHz/4（×4）
+/// - pascal-p0 / pascal-profile-XX: raw = MHz/2（×2）
+/// - vp-p0 / vp-profile-XX: raw = MHz/4（×4）
 /// - pascal-ladder: MHz×2^15 定点（÷32768）
 /// - vp-ladder: 低 14 位直存 MHz（&0x3FFF）
 /// - vf-offset-min/max: 直存 i16 MHz
@@ -2325,6 +2339,8 @@ fn vbios_surface_patch_mhz(source: &str, raw: i64) -> Option<f64> {
         "factory-clock" | "factory-offset" => Some(raw as f64 / 1000.0),
         "pascal-p0" => Some(raw as f64 * 2.0),
         "vp-p0" => Some(raw as f64 * 4.0),
+        s if s.starts_with("pascal-profile-") => Some(raw as f64 * 2.0),
+        s if s.starts_with("vp-profile-") => Some(raw as f64 * 4.0),
         "pascal-ladder" => Some(raw as f64 / 32768.0),
         "vp-ladder" => Some((raw as u32 & 0x3FFF) as f64),
         "vf-offset-min" | "vf-offset-max" => Some(raw as f64),
@@ -2380,6 +2396,11 @@ fn parse_linux_patch_set(
             .map_err(|e| CliError::new(format!("--power-max-w: {e}")))?;
         set.power_peak_mw = Some((watts * 1000.0).round() as u32);
     }
+    let (power_minimum_mw, power_default_mw, power_policy_override) =
+        parse_power_limit_opts(invocation)?;
+    set.power_minimum_mw = power_minimum_mw;
+    set.power_default_mw = power_default_mw;
+    set.power_policy_override = power_policy_override;
     for (key, role) in [
         ("volt-rel-mv", nvoc_core::vbios::tables_v3::RailRole::Rel),
         ("volt-alt-mv", nvoc_core::vbios::tables_v3::RailRole::Alt),
@@ -2458,6 +2479,29 @@ fn parse_linux_patch_set(
                 * 1000.0)
                 .round() as i64,
         ));
+    }
+    for spec in invocation.options.get("factory-flag").into_iter().flatten() {
+        set.factory_flags.push(parse_factory_flag(spec)?);
+    }
+    // P0 是 ID 0x0F 的特化；解析走同一套 triplet 语义。
+    if let Some(spec) = invocation.options.get("pascal-p0").and_then(|v| v.first()) {
+        set.pascal_p0_limits = Some(parse_profile_limits(&format!("15:{spec}"), "--pascal-p0")?.1);
+    }
+    for spec in invocation
+        .options
+        .get("pascal-profile")
+        .into_iter()
+        .flatten()
+    {
+        set.pascal_profile_limits
+            .push(parse_profile_limits(spec, "--pascal-profile")?);
+    }
+    if let Some(spec) = invocation.options.get("vp-p0").and_then(|v| v.first()) {
+        set.vp_p0_limits = Some(parse_profile_limits(&format!("15:{spec}"), "--vp-p0")?.1);
+    }
+    for spec in invocation.options.get("vp-profile").into_iter().flatten() {
+        set.vp_profile_limits
+            .push(parse_profile_limits(spec, "--vp-profile")?);
     }
     for spec in invocation.options.get("fan-max").into_iter().flatten() {
         let (ch, level) = spec
@@ -2540,6 +2584,28 @@ fn parse_linux_patch_set(
             .map_err(|e| CliError::new(format!("--pascal-ladder: {e}")))?;
         // 无 clamp（用户裁定）：编码域检查在 patch fn（u32 fixed-point）。
         set.pascal_ladder_mhz = Some(mhz);
+    }
+    if let Some(v) = invocation
+        .options
+        .get("vp-ladder-max")
+        .and_then(|v| v.first())
+    {
+        let mhz: f64 = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("--vp-ladder-max: {e}")))?;
+        // 无 clamp；编码域检查在 plan fn（14-bit MHz）。
+        set.vp_ladder_mhz = Some(mhz);
+    }
+    if let Some(spec) = invocation
+        .options
+        .get("vf-offset-range")
+        .and_then(|v| v.first())
+    {
+        set.vf_offset_range = Some(parse_vf_offset_range(spec)?);
+    }
+    if let Some(raw) = invocation.options.get("vf-domain").and_then(|v| v.first()) {
+        set.vf_domain = parse_usize(raw, "--vf-domain")?;
     }
     Ok(set)
 }
@@ -4061,6 +4127,21 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .value_name("INDEX:MHZ")
             .action(ArgAction::Append)
             .help("set-vbios-override (both modes): factory clock offset patch, repeatable — P+0x98 offsets table entry INDEX to signed MHZ (TU106 offsets[1]=+45 MHz)"),
+        "factory-flag" => Arg::new("factory-flag")
+            .long("factory-flag")
+            .value_name("TABLE:INDEX:VALUE")
+            .action(ArgAction::Append)
+            .help("set-vbios-override/set-vbios-payload (both modes): write a P+0x98 factory-clock entry's flag byte — TABLE = clocks|clock or offsets|offset, INDEX = 0..1, VALUE = 0x.. or decimal u8 (raw, no clamp). The frequency writers (--factory-clock/--factory-offset) preserve this byte; on T10/P100 the record flags are 0 (table inert), TU106 clocks[1]/offsets[0] are 1. Use this to enable/disable an entry explicitly"),
+        "pascal-profile" => Arg::new("pascal-profile")
+            .long("pascal-profile")
+            .value_name("ID:L1[,L2[,L3]]")
+            .action(ArgAction::Append)
+            .help("set-vbios-override (both modes): Pascal VP profile limits by ID (0x.. or decimal; e.g. 0x0f = P0, 0x0e = P1, 0x07 = P8) in MHz — generic form of --pascal-p0 (raw = MHz/2, display = raw×2). Single value = all three limits; repeatable for multiple profiles"),
+        "vp-profile" => Arg::new("vp-profile")
+            .long("vp-profile")
+            .value_name("ID:L1[,L2[,L3]]")
+            .action(ArgAction::Append)
+            .help("set-vbios-override/set-vbios-payload (both modes): Turing+/Ampere/Ada VP profile limits by ID (0x.. or decimal; 0x0f = P0, 0x0e = P1, 0x07 = P8) in MHz — generic form of --vp-p0 (raw = MHz/4, display = raw×4). Writes the ID in EVERY VP table present; single value = all three limits; repeatable for multiple profiles"),
         "fan-max" => Arg::new("fan-max")
             .long("fan-max")
             .value_name("CH[:LEVEL]")
@@ -8431,6 +8512,10 @@ fn execute_target(
                     out.push((idx, khz));
                 }
             }
+            let mut factory_flags: Vec<(bool, usize, u8)> = Vec::new();
+            for spec in invocation.options.get("factory-flag").into_iter().flatten() {
+                factory_flags.push(parse_factory_flag(spec)?);
+            }
             // 安全网旗标：--auto-apply（写后自动禁用/启用 + code43 回退）、
             // --failsafe（健康后 15 秒按 Y 防呆，黑屏超时自动回退）。
             let auto_apply = invocation.options.contains_key("auto-apply");
@@ -8517,6 +8602,16 @@ fn execute_target(
                 }
                 pascal_p0_limits = Some(limits);
             }
+            // Pascal 任意 profile：--pascal-profile ID:L1[,L2[,L3]]（MHz）。
+            let mut pascal_profile_limits: Vec<(u8, [f64; 3])> = Vec::new();
+            for spec in invocation
+                .options
+                .get("pascal-profile")
+                .into_iter()
+                .flatten()
+            {
+                pascal_profile_limits.push(parse_profile_limits(spec, "--pascal-profile")?);
+            }
             // Turing+ P0 上限：--vp-p0 L1[,L2[,L3]]（MHz；单值=三档同值）。
             let mut vp_p0_limits: Option<[f64; 3]> = None;
             if let Some(spec) = invocation.options.get("vp-p0").and_then(|v| v.first()) {
@@ -8542,6 +8637,11 @@ fn execute_target(
                     limits[2] = limits[1];
                 }
                 vp_p0_limits = Some(limits);
+            }
+            // Turing+ 任意 profile：--vp-profile ID:L1[,L2[,L3]]（MHz）。
+            let mut vp_profile_limits: Vec<(u8, [f64; 3])> = Vec::new();
+            for spec in invocation.options.get("vp-profile").into_iter().flatten() {
+                vp_profile_limits.push(parse_profile_limits(spec, "--vp-profile")?);
             }
             // V/F offset 全局门：--vf-offset-range MIN,MAX（MHz，i16 编码）
             // + --vf-domain N（0=GPC）。只做编码域检查，无数值安全 clamp。
@@ -8729,8 +8829,11 @@ fn execute_target(
                     && thermal_temps.is_empty()
                     && factory_clock_khz.is_empty()
                     && factory_offset_khz.is_empty()
+                    && factory_flags.is_empty()
                     && pascal_p0_limits.is_none()
+                    && pascal_profile_limits.is_empty()
                     && vp_p0_limits.is_none()
+                    && vp_profile_limits.is_empty()
                     && fan_force.is_empty()
                     && perf_cf_targets.is_empty()
                     && perf_cf_policies.is_empty()
@@ -8740,7 +8843,7 @@ fn execute_target(
                     && raw_patches.is_empty()
                 {
                     return Err(CliError::new(
-                        "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch"
+                        "set-vbios-override --mode patch: need --power-max-w / --power-min-w / --power-default / --power-policy / --ocp-amps / --nvvdd-ocp-amps-default / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range / --patch"
                             .to_string(),
                     ));
                 }
@@ -8755,8 +8858,11 @@ fn execute_target(
                     thermal_temps,
                     factory_clock_khz,
                     factory_offset_khz,
+                    factory_flags,
                     pascal_p0_limits,
+                    pascal_profile_limits,
                     vp_p0_limits,
+                    vp_profile_limits,
                     fan_force,
                     perf_cf_targets,
                     perf_cf_policies,
@@ -8833,8 +8939,11 @@ fn execute_target(
                     && thermal_temps.is_empty()
                     && factory_clock_khz.is_empty()
                     && factory_offset_khz.is_empty()
+                    && factory_flags.is_empty()
                     && pascal_p0_limits.is_none()
+                    && pascal_profile_limits.is_empty()
                     && vp_p0_limits.is_none()
+                    && vp_profile_limits.is_empty()
                     && fan_force.is_empty()
                     && perf_cf_targets.is_empty()
                     && perf_cf_policies.is_empty()
@@ -8843,7 +8952,7 @@ fn execute_target(
                     && vf_offset_range.is_none()
                 {
                     return Err(CliError::new(
-                    "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --pascal-p0 / --vp-p0 / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range (auto-patch the live \
+                    "set-vbios-override: need --power-max-w / --power-min-w / --power-default / --power-policy / --volt-*-mv / --thermal-temps / --factory-clock / --factory-offset / --factory-flag / --pascal-p0 / --pascal-profile / --vp-p0 / --vp-profile / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder / --vp-ladder-max / --vf-offset-range (auto-patch the live \
                      image) or --image <file.rom> (externally patched image)"
                         .to_string(),
                 ));
@@ -8858,8 +8967,11 @@ fn execute_target(
                     thermal_temps,
                     factory_clock_khz,
                     factory_offset_khz,
+                    factory_flags,
                     pascal_p0_limits,
+                    pascal_profile_limits,
                     vp_p0_limits,
+                    vp_profile_limits,
                     fan_force,
                     perf_cf_targets,
                     perf_cf_policies,
@@ -14293,6 +14405,84 @@ fn parse_u32(raw: &str, label: &str) -> CliResult<u32> {
         .map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
 }
 
+/// `0x..` 或十进制 u8（profile id / factory flag 值共用）。
+fn parse_u8(raw: &str, label: &str) -> CliResult<u8> {
+    let raw = raw.trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
+    } else {
+        raw.parse::<u8>()
+            .map_err(|_| CliError::new(format!("invalid {label} {raw:?}")))
+    }
+}
+
+/// `--vp-profile ID:L1[,L2[,L3]]` / `--pascal-profile ID:L1[,...]`：
+/// profile id（0x.. 或十进制）+ MHz 三档；单值/双值按 P0 参数的历史规则
+/// 补齐（单值 = 三档同值，双值 = L3 跟 L2）。
+fn parse_profile_limits(spec: &str, label: &str) -> CliResult<(u8, [f64; 3])> {
+    let (id_raw, limits_raw) = spec.split_once(':').ok_or_else(|| {
+        CliError::new(format!("{label} {spec:?}: expected ID:L1[,L2[,L3]] (MHz)"))
+    })?;
+    let profile_id = parse_u8(id_raw, &format!("{label} profile id"))?;
+    let parts: Vec<&str> = limits_raw.split(',').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(CliError::new(format!(
+            "{label} {spec:?}: expected ID:L1[,L2[,L3]] (MHz)"
+        )));
+    }
+    let mut limits = [0.0f64; 3];
+    for (i, v) in parts.iter().enumerate() {
+        limits[i] = v
+            .trim()
+            .parse()
+            .map_err(|e| CliError::new(format!("{label} {v:?}: {e}")))?;
+    }
+    if parts.len() == 1 {
+        limits[1] = limits[0];
+        limits[2] = limits[0];
+    } else if parts.len() == 2 {
+        limits[2] = limits[1];
+    }
+    Ok((profile_id, limits))
+}
+
+/// `--factory-flag TABLE:INDEX:VALUE`：TABLE = clocks|clock 或 offsets|offset，
+/// VALUE = 0x.. 或十进制 u8（写入旗标字节，无 clamp）。
+fn parse_factory_flag(spec: &str) -> CliResult<(bool, usize, u8)> {
+    let mut parts = spec.split(':');
+    let table = parts.next().unwrap_or("").trim();
+    let index_raw = parts.next().ok_or_else(|| {
+        CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        ))
+    })?;
+    let value_raw = parts.next().ok_or_else(|| {
+        CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        ))
+    })?;
+    if parts.next().is_some() {
+        return Err(CliError::new(format!(
+            "--factory-flag {spec:?}: expected TABLE:INDEX:VALUE (clocks|offsets)"
+        )));
+    }
+    let is_clock = match table.to_ascii_lowercase().as_str() {
+        "clocks" | "clock" => true,
+        "offsets" | "offset" => false,
+        other => {
+            return Err(CliError::new(format!(
+                "--factory-flag table {other:?}: expected clocks|offsets"
+            )));
+        }
+    };
+    let index: usize = index_raw
+        .trim()
+        .parse()
+        .map_err(|e| CliError::new(format!("--factory-flag index {index_raw:?}: {e}")))?;
+    let value = parse_u8(value_raw, "--factory-flag value")?;
+    Ok((is_clock, index, value))
+}
+
 /// `--power-policy INDEX:MIN,DEFAULT,MAX`：行号 + 三字段（空/- 跳过）。
 /// 值按行单位（功率 W、电流 A），执行时 ×1000 成 mW/mA。
 fn parse_power_policy_override(spec: &str) -> CliResult<nvoc_core::operation::PowerPolicyOverride> {
@@ -15903,6 +16093,28 @@ mod tests {
     }
 
     #[test]
+    fn factory_flag_and_profile_specs_parse() {
+        assert_eq!(parse_factory_flag("clocks:1:0").unwrap(), (true, 1, 0));
+        assert_eq!(parse_factory_flag("offsets:0:0x01").unwrap(), (false, 0, 1));
+        assert!(parse_factory_flag("fans:0:1").is_err());
+        assert!(parse_factory_flag("clocks:0").is_err());
+        assert!(parse_factory_flag("clocks:0:1:2").is_err());
+        assert!(parse_factory_flag("clocks:0:256").is_err());
+
+        let (id, limits) = parse_profile_limits("0x07:700,650,600", "--vp-profile").unwrap();
+        assert_eq!(id, 0x07);
+        assert_eq!(limits, [700.0, 650.0, 600.0]);
+        let (id, limits) = parse_profile_limits("14:1800", "--pascal-profile").unwrap();
+        assert_eq!(id, 0x0E);
+        assert_eq!(limits, [1800.0; 3]);
+        let (_, limits) = parse_profile_limits("0x0f:1700,1600", "--vp-profile").unwrap();
+        assert_eq!(limits, [1700.0, 1600.0, 1600.0]);
+        assert!(parse_profile_limits("0x07", "--vp-profile").is_err());
+        assert!(parse_profile_limits("0x07:1,2,3,4", "--vp-profile").is_err());
+        assert!(parse_profile_limits("0x107:1", "--vp-profile").is_err());
+    }
+
+    #[test]
     fn power_policy_spec_parses_and_skips_fields() {
         let over = parse_power_policy_override("2:100,150,350").unwrap();
         assert_eq!(over.row, 2);
@@ -16041,6 +16253,50 @@ mod tests {
         let set = parse_linux_patch_set(&invocation).unwrap();
         assert_eq!(set.factory_clock_khz, vec![(1, 1_650_000)]);
         assert_eq!(set.factory_offset_khz, vec![(1, -45_000)]);
+        // 通用补丁集与 Windows 车道对齐：power policy、factory flag、
+        // 任意 VP profile、VP ladder、VF 门都能从 payload 入口解析。
+        let invocation = parse_args([
+            "set-vbios-payload",
+            "--power-min-w",
+            "120",
+            "--power-default",
+            "200",
+            "--power-policy",
+            "2:100,150,350",
+            "--factory-flag",
+            "clocks:1:0",
+            "--pascal-p0",
+            "1900",
+            "--pascal-profile",
+            "14:1800",
+            "--vp-p0",
+            "1700",
+            "--vp-profile",
+            "7:700,650,600",
+            "--vp-ladder-max",
+            "1710",
+            "--vf-offset-range=-300,300",
+            "--vf-domain",
+            "0",
+        ])
+        .unwrap();
+        let set = parse_linux_patch_set(&invocation).unwrap();
+        assert_eq!(set.power_minimum_mw, Some(120_000));
+        assert_eq!(set.power_default_mw, Some(200_000));
+        let over = set.power_policy_override.expect("power policy");
+        assert_eq!(over.row, 2);
+        assert_eq!(
+            (over.minimum, over.default, over.maximum),
+            (Some(100.0), Some(150.0), Some(350.0))
+        );
+        assert_eq!(set.factory_flags, vec![(true, 1, 0)]);
+        assert_eq!(set.pascal_p0_limits, Some([1900.0; 3]));
+        assert_eq!(set.pascal_profile_limits, vec![(14, [1800.0; 3])]);
+        assert_eq!(set.vp_p0_limits, Some([1700.0; 3]));
+        assert_eq!(set.vp_profile_limits, vec![(7, [700.0, 650.0, 600.0])]);
+        assert_eq!(set.vp_ladder_mhz, Some(1710.0));
+        assert_eq!(set.vf_offset_range, Some((-300, 300)));
+        assert_eq!(set.vf_domain, 0);
         let invocation = parse_args([
             "reset-vbios-payload",
             "--device",
