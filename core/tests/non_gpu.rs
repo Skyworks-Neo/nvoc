@@ -449,5 +449,26 @@ fn gpu_id_round_trips_pci_bus() {
     let id = GpuId::from_pci_bus(3);
     assert_eq!(id, GpuId(0x300));
     assert_eq!(id.pci_bus(), 3);
+    assert_eq!(id.pci_domain(), 0);
     assert!(GpuId::from_pci_str("invalid-pci-id").is_err());
+}
+
+#[test]
+fn gpu_id_encodes_pci_domain() {
+    // GB10-style multi-domain address: NVAPI reports 0xF0100 for
+    // domain 0xF, bus 1. The old `id / 256` arithmetic turned that into
+    // bus 3841 and every NVML lookup by GPU id missed.
+    let addr = PciAddress::from_str("000f:01:00.0").unwrap();
+    assert_eq!(addr.domain, 0xF);
+    assert_eq!(GpuId::from_pci_address(addr), GpuId(0xF_0100));
+
+    let id = GpuId(0xF_0100);
+    assert_eq!(id.pci_bus(), 1);
+    assert_eq!(id.pci_domain(), 0xF);
+
+    // Domain 0 keeps the historical `bus * 256` encoding.
+    assert_eq!(GpuId::from_pci_address(addr).pci_bus(), addr.bus);
+    let bus1 = PciAddress::from_str("0000:01:00.0").unwrap();
+    assert_eq!(GpuId::from_pci_address(bus1), GpuId(0x100));
+    assert_eq!(GpuId::from_pci_address(bus1).pci_domain(), 0);
 }

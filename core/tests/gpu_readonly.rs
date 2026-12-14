@@ -246,12 +246,16 @@ fn discovery_nvml_ids() {
     assert_sorted_unique(&ids);
 
     for id in ids {
-        assert_eq!(id % 256, 0, "NVML ids should use NVAPI PCI bus encoding");
-        assert_eq!(GpuId(id).pci_bus().saturating_mul(256), id);
+        let gpu_id = GpuId(id);
+        assert_eq!(
+            id & 0xFF,
+            0,
+            "NVML ids should use the NVAPI PCI encoding ((domain << 16) | (bus << 8))"
+        );
         if let Some(truth) = truth_for_gpu(id)
             && let Some(bus) = truth.get("pci_bus").and_then(Value::as_u64)
         {
-            assert_eq!(id / 256, bus as u32);
+            assert_eq!(gpu_id.pci_bus(), bus as u32);
         }
     }
 }
