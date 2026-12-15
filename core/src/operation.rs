@@ -623,8 +623,9 @@ impl GpuOperation for QueryNvapiCoolerInfo {
 }
 
 /// Query fan-policy capabilities via the private ClientFanPoliciesGetInfo
-/// (NDA 0x52B76D12). Modern drivers answer the V2 block (raw); R391-era
-/// drivers answer the legacy V1 block (decoded: policy list + active marker
+/// (NDA 0x52B76D12). Modern drivers answer the V2 block (raw); older drivers
+/// (including R391-era and legacy Windows/Turing fallback) answer the legacy
+/// V1 block (decoded: policy list + active marker
 /// + two capability flag bits per policy — no curve points in either).
 #[derive(Clone, Copy, Debug)]
 pub struct QueryNvapiFanPolicyInfo;
@@ -2848,21 +2849,41 @@ impl GpuOperation for QueryNvapiPowerChannels {
     }
 }
 
-/// PerfClientLimits 7-domain lock snapshot (0xE440B867) — clock-range
-/// locks (id 0/1, mode 2, kHz bounds) and the V/F voltage lock (id 6,
-/// mode 3, µV). Live-verified both ways on RTX 2070. `None` when the
-/// surface refuses.
+/// PerfClientLimits 7-domain lock snapshot (0xE440B867, handler
+/// 0x18028DBC0) — clock-range locks (id 0/1, mode 2, kHz bounds) and the
+/// V/F voltage lock (id 6, mode 3, µV). Live-verified both ways on RTX 2070.
+/// Refusals keep their raw status code instead of collapsing into `None`.
 pub struct QueryNvapiBoostLocks;
 
+/// PerfClientLimits probe outcome: decoded lock entries, or the raw NVAPI
+/// status code that refused the call.
+#[derive(Debug, Clone)]
+pub enum BoostLockProbe {
+    Entries(Vec<::nvapi::BoostLockEntry>),
+    Unsupported { status_code: i32 },
+}
+
 impl GpuOperation for QueryNvapiBoostLocks {
-    type Output = Option<Vec<::nvapi::BoostLockEntry>>;
+    type Output = BoostLockProbe;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryNvapiBoostLocks
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        Ok(target.nvapi()?.boost_lock_snapshot().ok().flatten())
+        let gpu = target.nvapi()?;
+        match gpu.inner().boost_lock_snapshot() {
+            Ok(entries) => Ok(BoostLockProbe::Entries(entries)),
+            Err(e) => {
+                let status_code = match &e {
+                    ::nvapi::Error::Nvapi(err) => {
+                        err.raw_status.unwrap_or_else(|| err.status.raw())
+                    }
+                    _ => -1,
+                };
+                Ok(BoostLockProbe::Unsupported { status_code })
+            }
+        }
     }
 }
 
@@ -3395,8 +3416,11 @@ impl GpuOperation for SetNvapiPowerCommand {
 }
 
 /// TopRels relation ratio: (resolved absolute offset, raw U16.16). The
-/// control GET answers on 50-series only (Pascal/Turing -103, Ampere/Ada
-/// -1 live) — `None` there. Edge semantics (GPC→XBAR vs MSVDD:memory)
+/// control GET answers with live ratio payloads on 50-series/Blackwell and
+/// GB10 (GB10 live ratio rows 3-6) — `None` when no sane ratio exists.
+/// Windows 621.40 Ada RTX 4060 Laptop returns 11 relation records whose
+/// GetInfo payloads are all 0 and whose GetControl records are zero-payload,
+/// so no ratio is reported there. Edge semantics (GPC→XBAR vs MSVDD:memory)
 /// remain under adjudication (xocd audit contradiction ③).
 pub struct QueryNvapiTopRelsRatio;
 
@@ -3415,7 +3439,9 @@ impl GpuOperation for QueryNvapiTopRelsRatio {
 /// TopRels relation-ratio write (0.7–1.2 envelope; 0.9 keeps the exact
 /// hardware literal 0xE660). DANGEROUS driver-wide clock-tree write with
 /// the full snapshot/rollback recipe inside nvapi-rs; returns the
-/// readback ratio. 50-series only.
+/// readback ratio. Documented on 50-series/Blackwell; GB10 exposes TopRels
+/// relations (live ratio rows 3-6) but its write path is not live-verified;
+/// Windows 621.40 Ada exposes 11 zero-payload relation records (no carrier).
 #[derive(Clone, Copy, Debug)]
 pub struct SetNvapiTopRelsRatio {
     pub ratio: f64,
@@ -3574,9 +3600,11 @@ impl GpuOperation for SetSubdomainFreqRatio {
 }
 
 /// Full TopRels relation table (GetInfo): index, src, dst, dir, default
-/// payload, and the LIVE GetControl ratio per populated relation (the
-/// regime-variant slots 10-13 carry non-zero live records even though only
-/// slot 0 is engine-tracked).
+/// payload, and the LIVE GetControl ratio per populated relation. GB10's
+/// live ratios are rows 3-6; on 50-series the regime-variant slots 10-13
+/// carry non-zero live records, while only slot 0 is engine-tracked.
+/// Windows 621.40 Ada returns 11 rows (0..10) with payload 0 and live
+/// control dwords 0 (no ratio carrier).
 /// One TopRels relation row: (index, src, dst, dir, default payload, live
 /// control ratio).
 pub type TopRelsRelationRow = (usize, u32, u32, u32, u32, Option<u32>);
@@ -4361,9 +4389,12 @@ impl GpuOperation for DisableNvapiThermalSim {
 // variable-length and remain raw). The nvapi-rs layer keeps the full
 // wrap + tests; re-expose here only after per-type field decoding lands.
 
-/// Batch-measure physical clocks for a set of domains via the V3
-/// MEASURE_FREQ (RM 0x20809006, magic 0x30178) — one RM round-trip per
-/// sample for the whole set, with per-domain V1/V2 fallback.
+/// Measure physical clocks for a set of domains: safe direct one-call
+/// MEASURE_FREQ first (0x527FC458, RM 0x20809006), then per-domain V1/V2
+/// counter fallback where permitted. The multi-entry V3 counter batch
+/// (magic 0x30178) is intentionally not called: its handler has no arch gate,
+/// passes raw per-entry domains to RM 0x20809018 and is tied to RM stalls/TDRs
+/// (Windows 621.40 Ada rejects domains >=3 and poisons in-process measures).
 #[derive(Clone, Debug)]
 pub struct QueryNvapiClkDomainFreqsBatch {
     /// sequential domain indices (GPC=0, XBAR=1, SYS=2, MCLK=4, …)
@@ -4379,29 +4410,16 @@ impl GpuOperation for QueryNvapiClkDomainFreqsBatch {
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
         let gpu = target.nvapi()?;
-        // The multi-entry V3 batch is only live-verified on Ada/50-series.
-        // Pre-Ada branches — notably the ServerTuringTesla GRID/vGPU stack —
-        // must use the per-domain V1/V2 measure: an unsupported V3 batch
-        // there stalls the clock-measurement path and marks the GPU lost
-        // (live T10 ERR!; the per-domain path reads gpc fine).
-        let allow_batch = !gpu.inner().is_gb10_soc()
-            && gpu.info().ok().is_some_and(|info| {
-                // Explicit SoC guard in addition to GpuType: GB10/GB20B must
-                // never take the V3 counter-measure batch path (PMU halt hazard).
-                // `is_gb10_soc()` above is nvapi-rs's fail-closed identity gate
-                // (Unknown → treated as SoC); this name/codename check is the
-                // core-side belt-and-braces guard.
-                !super::gpu_type::is_gb10_soc_identity(&info.name, &info.codename)
-                    && fetch_gpu_type(&info)
-                        .is_ok_and(|gpu_type| gpu_type.supports_clk_measure_batch())
-            });
-        gpu.clk_domain_freqs_batch(&self.domains, allow_batch)
+        // V3 counter batch is disabled in nvapi-rs; the wrapper tries direct
+        // MEASURE_FREQ first and uses per-domain V1/V2 counter fallback only
+        // for non-GB10 domains direct cannot read.
+        gpu.clk_domain_freqs_batch(&self.domains, false)
             .map_err(Error::from)
     }
 }
 
 /// Per-domain legal frequency enumeration (ClockClkDomainFreqsEnum
-/// ID 0x40BDDDB36, MHz). Selector = the ClkDomains READ-universe domain
+/// ID 0x40BDDB36, MHz). Selector = the ClkDomains READ-universe domain
 /// id (cross-certified: 0=Gpc 1=Xbar 2=M 3=Sys 4=Hub 5=Msd 7=Disp).
 /// Few returned points = the domain's pstate-bin table; many = the full
 /// legal range on the domain's minimum granularity (tracks applied OC).
@@ -4485,7 +4503,7 @@ impl GpuOperation for QueryNvapiClkVfControl {
 }
 
 /// Read the full VBIOS image via `NvAPI_GPU_GetVbiosImage` (0xFC13EE11,
-/// escape 0x0700004F). On legacy drivers (391.35) this escape succeeds where
+/// escape 0x0700003E). On legacy drivers (391.35) this escape succeeds where
 /// the VFP-curve escape 0x0700004A is kernel-unimplemented, making this the
 /// viable path to the V/F curve (BIT VoltageTable) on old GPUs.
 #[derive(Clone, Copy, Debug)]
@@ -4541,22 +4559,29 @@ impl GpuOperation for QueryVbiosVersion {
     }
 }
 
-/// Read the VBIOS security configuration word via
-/// `NvAPI_GPU_GetVbiosSecurityInfo` (0x8d3ac6b9, struct stamp 0x1000C).
-/// Raw flags dword — P100 server/TCC reads 0x0203; bit semantics
-/// driver-opaque (compare across SKUs before assigning meaning).
+/// Read the VBIOS security info block via `NvAPI_GPU_GetVbiosSecurityInfo`
+/// (0x8d3ac6b9, struct stamp 0x1000C). Returns the raw flags dword plus the
+/// decoded V1 status/mode/day/month/year fields.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryVbiosSecurityInfo;
 
 impl GpuOperation for QueryVbiosSecurityInfo {
-    type Output = u32;
+    type Output = super::result::VbiosSecurityInfo;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryVbiosSecurityInfo
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target.nvapi()?.vbios_security_flags().map_err(Error::from)
+        let info = target.nvapi()?.vbios_security_info().map_err(Error::from)?;
+        Ok(super::result::VbiosSecurityInfo {
+            flags: info.flags,
+            status: info.status,
+            mode: info.mode,
+            day: info.day,
+            month: info.month,
+            year: info.year,
+        })
     }
 }
 
@@ -4579,7 +4604,9 @@ impl GpuOperation for QueryVbiosStatusString {
 }
 
 /// Measure one clock-domain's physical clock (private ClockClient
-/// MEASURE_FREQ, RM 0x20809006) via two-sample Δcounter/Δtimestamp.
+/// counter-based MEASURE_FREQ, RM 0x20809018, ID 0xFB8F61EC) via two-sample
+/// Δcounter/Δtimestamp. The direct one-call path is
+/// [`QueryNvapiClkDomainFreqDirect`] (RM 0x20809006, ID 0x527FC458).
 /// `domain_bit` is the sequential domain index (GPC=0, XBAR=1, SYS=2, MCLK=4).
 #[derive(Clone, Copy, Debug)]
 pub struct QueryNvapiClkDomainFreq {
@@ -5054,7 +5081,8 @@ impl GpuOperation for QueryNvapiPstates20Private {
 /// RMW write of one delta in the private pstates-2.0 table
 /// (SetPstates20Private 0x4C0B519A): GET → locate the exact (pstate, domain)
 /// clock slot → snapshot the pre-write table → patch the delta dword → SET →
-/// GET verify at the echoed stamp tier. `delta` is in the table's native
+/// GET verify at the accepted caller-seeded stamp tier (the 621.40 handler
+/// does not write the stamp back). `delta` is in the table's native
 /// percent-of-domainMax units. `domain_raw`/`pstate_id` use the raw ids found
 /// by [`QueryNvapiPstates20Private`]; both are matched exactly (no wildcard).
 /// On a readback mismatch or a failed/inconsistent verification GET, the
@@ -5145,14 +5173,14 @@ impl GpuOperation for SetNvapiPstates20PrivateDelta {
                 buf.len()
             )));
         }
-        // The driver's echoed stamp at +0 selects the continuation tier
-        // (81044 base or 146840 extended). nvapi-rs validates the echo, but
-        // re-check here so error/provenance strings always name the actual
-        // tier and verification GETs use the same stamp.
-        let echoed_stamp = pstates20_private_u32_at(&buf, 0);
-        if !ACCEPTED_STAMPS.contains(&echoed_stamp) {
+        // The caller-seeded stamp at +0 selects the continuation tier (81044
+        // base or 146840 extended). The 621.40 handler does not write it back,
+        // so re-checking only guards the prefill invariant and gives error/
+        // provenance strings the tier actually used by the verification GET.
+        let accepted_stamp = pstates20_private_u32_at(&buf, 0);
+        if !ACCEPTED_STAMPS.contains(&accepted_stamp) {
             return Err(Error::from(format!(
-                "private pstates GET echoed unexpected stamp {echoed_stamp} (expected 81044 or 146840)"
+                "private pstates GET returned unexpected caller-seeded stamp {accepted_stamp} (expected 81044 or 146840)"
             )));
         }
         // Full pre-write snapshot (including original flags word) for rollback
@@ -5171,35 +5199,35 @@ impl GpuOperation for SetNvapiPstates20PrivateDelta {
         let rollback = |reason: String| -> Error {
             match gpu.set_pstates20_private_raw(&snapshot) {
                 Ok(()) => Error::from(format!(
-                    "{reason}; pre-write snapshot at stamp {echoed_stamp} restored"
+                    "{reason}; pre-write snapshot at stamp {accepted_stamp} restored"
                 )),
                 Err(rb) => Error::from(format!(
-                    "{reason}; ROLLBACK FAILED restoring pre-write snapshot at stamp {echoed_stamp}: {rb}"
+                    "{reason}; ROLLBACK FAILED restoring pre-write snapshot at stamp {accepted_stamp}: {rb}"
                 )),
             }
         };
 
-        // Verify via a fresh GET at the write's echoed stamp tier.
-        let verify = match gpu.pstates20_private_raw(echoed_stamp) {
+        // Verify via a fresh GET at the write's accepted caller-seeded stamp tier.
+        let verify = match gpu.pstates20_private_raw(accepted_stamp) {
             Ok(v) => v,
             Err(e) => {
                 return Err(rollback(format!(
-                    "private pstates delta write succeeded at echoed stamp {echoed_stamp} \
+                    "private pstates delta write succeeded at accepted stamp {accepted_stamp} \
                      but the verification GET failed: {e}"
                 )));
             }
         };
         if verify.len() < 4 {
             return Err(rollback(format!(
-                "private pstates verification GET returned {} bytes (no echoed stamp)",
+                "private pstates verification GET returned {} bytes (no stamped buffer)",
                 verify.len()
             )));
         }
         let verify_stamp = pstates20_private_u32_at(&verify, 0);
-        if verify_stamp != echoed_stamp {
+        if verify_stamp != accepted_stamp {
             return Err(rollback(format!(
-                "private pstates verification GET echoed stamp {verify_stamp}, expected the \
-                 write's echoed stamp {echoed_stamp} (layout tier changed)"
+                "private pstates verification GET returned stamp {verify_stamp}, expected the \
+                 write's accepted stamp {accepted_stamp} (layout tier changed)"
             )));
         }
         if off + 4 > verify.len() {
@@ -5212,7 +5240,7 @@ impl GpuOperation for SetNvapiPstates20PrivateDelta {
         let got = pstates20_private_u32_at(&verify, off) as i32;
         if got != self.delta {
             return Err(rollback(format!(
-                "driver did not retain the delta at stamp {echoed_stamp} (wrote {}, read back {})",
+                "driver did not retain the delta at stamp {accepted_stamp} (wrote {}, read back {})",
                 self.delta, got
             )));
         }
@@ -6429,14 +6457,14 @@ pub fn set_private_vf_oc_offset(
 pub struct QueryNvapiFramerateLimit;
 
 impl GpuOperation for QueryNvapiFramerateLimit {
-    type Output = Option<u32>;
+    type Output = ::nvapi::FramerateLimitProbe;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryNvapiFramerateLimit
     }
 
     fn run(&self, _target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        nvapi::framerate_limit().map_err(Error::from)
+        ::nvapi::framerate_limit_probe().map_err(Error::from)
     }
 }
 

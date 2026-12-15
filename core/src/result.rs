@@ -164,12 +164,15 @@ pub enum OperationKind {
     /// power-cap request — the caller owns the baseline. HIGH RISK on 0xFE.
     SetNvapiPowerCommand,
     /// TopRels relation-ratio read (0xCBFF71D0, U16.16 at the resolved
-    /// offset). Control GET only answers on 50-series (Pascal/Turing
-    /// -103, Ampere/Ada -1 live).
+    /// offset). Control GET exposes live ratios on 50-series/GB10; Windows
+    /// 621.40 Ada returns 11 relation records with payload 0 and zero live
+    /// control dwords (no ratio carrier), so no ratio is reported.
     QueryNvapiTopRelsRatio,
     /// TopRels relation-ratio write (0xEF3D20EA, 0.7–1.2 envelope; 0.9 =
-    /// the exact hardware literal 0xE660). DANGEROUS driver-wide
-    /// clock-tree write, 50-series only, full snapshot/rollback recipe.
+    /// the exact hardware literal 0xE660). DANGEROUS driver-wide clock-tree
+    /// write, documented on 50-series/Blackwell; GB10 relations rows 3-6 exist
+    /// but its write path is not live-verified; Windows 621.40 Ada exposes 11
+    /// zero-payload relation records (no carrier); full snapshot/rollback recipe.
     SetNvapiTopRelsRatio,
     /// Restore the TopRels GPC:XBAR ratio from the DRIVER-REPORTED default
     /// (GetInfo relation payload — not a hard-coded value). No-op output
@@ -223,7 +226,7 @@ pub enum OperationKind {
     /// SetControl 0xFEC00D04 writes. All-zero at stock.
     QueryNvapiClkVfControl,
     /// Read the full VBIOS image via `NvAPI_GPU_GetVbiosImage`
-    /// (0xFC13EE11, escape 0x0700004F). On legacy drivers this escape
+    /// (0xFC13EE11, escape 0x0700003E). On legacy drivers this escape
     /// succeeds where the VFP-curve escape 0x0700004A is
     /// kernel-unimplemented, making it the viable path to the V/F curve
     /// (BIT VoltageTable) on old GPUs.
@@ -286,7 +289,7 @@ pub enum OperationKind {
     /// (ID 0x527FC458). One call returns `freq_khz` (no two-sample Δt).
     QueryNvapiClkDomainFreqDirect,
     /// Per-domain legal frequency enumeration (ClockClkDomainFreqsEnum
-    /// ID 0x40BDDDB36) — a MHz table per selector. Few points = pstate-bin
+    /// ID 0x40BDDB36) — a MHz table per selector. Few points = pstate-bin
     /// table; many = the domain's full legal range on its minimum
     /// granularity (moves with applied OC). `Ok(None)` = selector
     /// unsupported on this part (e.g. selector 6 on TU116).
@@ -396,7 +399,8 @@ pub enum OperationKind {
     QueryNvapiCoolerInfo,
     /// Query fan-policy capabilities via the private
     /// ClientFanPoliciesGetInfo (NDA 0x52B76D12): V2 raw block on modern
-    /// drivers, legacy V1 (policy list + active + flag bits) on R391-era.
+    /// drivers, legacy V1 (policy list + active + flag bits) on older drivers
+    /// including R391-era and legacy Windows/Turing fallback.
     QueryNvapiFanPolicyInfo,
     /// Set fan speed by RPM via the private FanCoolerSetControl (NDA
     /// 0xEB44E8AA): RMW the control block, patch enable+level per cooler
@@ -583,7 +587,7 @@ pub struct FanCurveReadout {
 /// `supported` is true only for a V2 curve table; `layout == "legacy_v1"`
 /// means the driver exposed only the 0x10038 policy-ID/enable-flag table
 /// (no curve points), and `layout == "none"` means no table at all
-/// (fanless/SoC GPU).
+/// (fanless/SoC GPU or EC-managed mobile GPU with no NVAPI-visible fan policy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FanCurvesReadout {
     pub supported: bool,
@@ -609,6 +613,34 @@ pub struct VbiosImageReadout {
     pub driver_capped: bool,
     pub checksums_ok: bool,
     pub warnings: Vec<String>,
+}
+
+/// Decoded V1 VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VbiosSecurityInfo {
+    pub flags: u32,
+    pub status: u8,
+    pub mode: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+}
+
+impl VbiosSecurityInfo {
+    /// `YYYY-MM-DD` when the driver filled a plausible date, else None.
+    pub fn date_string(&self) -> Option<String> {
+        if (2000..=2200).contains(&self.year)
+            && (1..=12).contains(&self.month)
+            && (1..=31).contains(&self.day)
+        {
+            Some(format!(
+                "{:04}-{:02}-{:02}",
+                self.year, self.month, self.day
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// NVIDIA App power-mode view (均衡/高性能): the App's Balanced/Max toggle via
@@ -855,8 +887,9 @@ pub struct NvapiCoolerInfoEntry {
 
 /// Fan-policy capabilities (private ClientFanPoliciesGetInfo 0x52B76D12).
 /// `layout` distinguishes the modern V2 block (raw payload for offline
-/// decoding) from the legacy R391-era V1 block (decoded policy entries:
-/// which fan policies exist, which is active, two capability flag bits).
+/// decoding) from the legacy V1 block (decoded policy entries:
+/// which fan policies exist, which is active, two capability flag bits;
+/// older drivers include R391-era and legacy Windows/Turing fallback).
 #[derive(Debug, Clone)]
 pub struct NvapiFanPolicyInfo {
     /// "v2" (0x2004C raw) or "v1" (0x1003C decoded)
@@ -866,7 +899,8 @@ pub struct NvapiFanPolicyInfo {
     /// V1 only: decoded per-policy entries.
     pub entries: Vec<NvapiFanPolicyEntry>,
     /// False when the driver answered with an all-zero V2 block / zero-count
-    /// V1 block (fanless SoC GPU) — callers must render unsupported + reason.
+    /// V1 block (fanless SoC GPU or EC-managed mobile GPU with no
+    /// NVAPI-visible fan policy) — callers must render unsupported + reason.
     pub supported: bool,
     /// Human-readable reason when `supported` is false.
     pub reason: Option<&'static str>,

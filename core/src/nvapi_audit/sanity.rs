@@ -200,7 +200,12 @@ pub fn run_sanity_checks(
                 if number_is_sentinel(value, &path, &key, probe_power_context) {
                     sentinel_paths.push(path.clone());
                 }
-                if value_number(value) == Some(4294967295.0) {
+                // `value: 4294967295` paired with top-level `unset: true`
+                // is the documented power-command lease sentinel (xOCD
+                // 0xFFFFFFFF), not an unclassified leak of the raw sentinel.
+                let documented_unset =
+                    key == "value" && output.get("unset").and_then(Value::as_bool) == Some(true);
+                if value_number(value) == Some(4294967295.0) && !documented_unset {
                     u32max_paths.push(path.clone());
                 }
                 if key.ends_with("_mhz") {
@@ -478,7 +483,18 @@ pub fn run_sanity_checks(
                     };
                     let active = matches!(level_map.get("active"), Some(Value::Bool(true)));
                     let watts_null = matches!(level_map.get("watts"), None | Some(Value::Null));
-                    if active && watts_null {
+                    let is_d1_unlimited = match level_map.get("level") {
+                        Some(Value::String(text)) => matches!(
+                            text.trim().to_ascii_uppercase().as_str(),
+                            "D1" | "1" | "UNLIMITED"
+                        ),
+                        Some(Value::Number(number)) => number.as_u64() == Some(1),
+                        _ => false,
+                    };
+                    // D1 is the Unlimited level: a null cap is its documented
+                    // semantics (only D2..D5 carry finite caps). Flagging it
+                    // turns a healthy mobile table into a false SUSPICIOUS.
+                    if active && watts_null && !is_d1_unlimited {
                         let level_name = match level_map.get("level") {
                             Some(v) if python_truthy(v) => python_display_value(v),
                             _ => "?".to_string(),

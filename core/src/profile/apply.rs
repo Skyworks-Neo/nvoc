@@ -739,13 +739,23 @@ fn apply_domain(
             if writes.toprels_ratios.is_empty() {
                 return Ok(DomainWriteStatus::Applied);
             }
-            // Availability gate: the plane is 50-series-only. A card without
-            // it makes the domain Unavailable — the rest of the profile
-            // still applies.
+            // Availability gate: a writable relation needs a ratio carrier
+            // (GetInfo payload > 1). Windows 621.40 Ada returns 11 relation
+            // records whose payloads are all 0 (and live control dwords 0):
+            // no carrier makes this domain Unavailable — the rest of the
+            // profile still applies.
             let relations = run(target, QueryTopRelsRelations)?.output;
             if relations.is_empty() {
                 return Ok(DomainWriteStatus::Unavailable(
-                    "TopRels plane not exposed by this driver (50-series only)".to_owned(),
+                    "TopRels plane not exposed by this driver (no relation records)".to_owned(),
+                ));
+            }
+            if !relations
+                .iter()
+                .any(|(_, _, _, _, payload, _)| *payload > 1)
+            {
+                return Ok(DomainWriteStatus::Unavailable(
+                    "TopRels relation table has no ratio carrier (all GetInfo payloads <= 1; Windows 621.40 Ada returns 11 zero-payload records)".to_owned(),
                 ));
             }
             for record in &writes.toprels_ratios {

@@ -5,9 +5,12 @@
 //! * every `NVOC_*` environment variable is stripped from the child env,
 //! * probes run in their own process group and are killed on timeout while
 //!   retaining partial stdout/stderr,
-//! * kernel log (`journalctl -k` / `dmesg` fallback) is scanned for
-//!   `Xid` / `PMU has halted` / `RESET_REQUIRED` before and after probes.
+//! * kernel log (`journalctl -k` / `dmesg` fallback) or, on Windows, the
+//!   Event Log (`nvlddmkm` TDR/FECS events) is scanned before and after probes.
 
+use super::windows_events::{
+    SystemWindowsGpuEventSource, WindowsGpuEventSource, current_unix_millis,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -407,8 +410,12 @@ pub fn extract_cli_xid_lines(stdout: &str, stderr: &str) -> Vec<String> {
     hits
 }
 
-/// Kernel-log Xid/PMU-halt/RESET_REQUIRED scanner with dmesg fallback.
-#[derive(Debug, Clone)]
+/// Auto-optimizer's instability baseline/recovery window (seconds before a
+/// stress run). Used for the initial Windows Event Log baseline query.
+pub const WINDOWS_EVENT_BASELINE_SECONDS: i64 = 30;
+
+/// Kernel-log / Windows Event Log Xid-TDR-FECS scanner.
+#[derive(Clone)]
 pub struct XidGuard {
     pub enabled: bool,
     pub backend: String,
@@ -416,18 +423,40 @@ pub struct XidGuard {
     journalctl: Option<PathBuf>,
     dmesg: Option<PathBuf>,
     scan_env: ChildEnv,
+    windows_events: Option<Arc<dyn WindowsGpuEventSource>>,
+    windows_baseline_start_ms: Option<i128>,
+    windows_baseline_end_ms: Option<i128>,
+    windows_target_gpu_id: Option<u32>,
+}
+
+impl std::fmt::Debug for XidGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XidGuard")
+            .field("enabled", &self.enabled)
+            .field("backend", &self.backend)
+            .field("baseline_hits", &self.baseline_hits)
+            .field("journalctl", &self.journalctl)
+            .field("dmesg", &self.dmesg)
+            .field("windows_target_gpu_id", &self.windows_target_gpu_id)
+            .finish()
+    }
 }
 
 impl XidGuard {
-    /// Construct a guard resolving `journalctl`/`dmesg` from `PATH`.
+    /// Construct a guard resolving `journalctl`/`dmesg` from `PATH` and
+    /// wiring the real Windows Event Log source on Windows hosts.
     pub fn new(enabled: bool) -> Self {
         let scan_env: ChildEnv = std::env::vars_os().collect();
-        Self::with_binaries(
+        let mut guard = Self::with_binaries(
             enabled,
             find_in_path("journalctl"),
             find_in_path("dmesg"),
             scan_env,
-        )
+        );
+        if cfg!(windows) {
+            guard.set_windows_event_source(Some(Arc::new(SystemWindowsGpuEventSource)));
+        }
+        guard
     }
 
     pub(crate) fn with_binaries(
@@ -448,10 +477,69 @@ impl XidGuard {
             journalctl,
             dmesg,
             scan_env,
+            windows_events: None,
+            windows_baseline_start_ms: None,
+            windows_baseline_end_ms: None,
+            windows_target_gpu_id: None,
         }
     }
 
-    /// Establish the kernel-log backend and capture baseline Xid lines.
+    /// Attach/replace the Windows Event Log query backend.
+    pub fn set_windows_event_source(&mut self, source: Option<Arc<dyn WindowsGpuEventSource>>) {
+        self.windows_events = source;
+    }
+
+    /// Restrict Windows Event Log hits to one GPU id (`pci_bus * 256`).
+    /// `None` matches system-wide events and every GPU.
+    pub fn set_target_gpu_id(&mut self, target_gpu_id: Option<u32>) {
+        self.windows_target_gpu_id = target_gpu_id;
+    }
+
+    pub fn target_gpu_id(&self) -> Option<u32> {
+        self.windows_target_gpu_id
+    }
+
+    pub fn uses_windows_event_log(&self) -> bool {
+        self.backend == "windows_event_log"
+    }
+
+    fn windows_hits(&self, events: &[super::windows_events::WindowsGpuEvent]) -> Vec<String> {
+        let mut hits: Vec<String> = events
+            .iter()
+            .filter(|event| event.matches_target_gpu(self.windows_target_gpu_id))
+            .map(|event| event.report_line())
+            .collect();
+        hits.sort();
+        hits.dedup();
+        hits.truncate(XID_LINE_LIMIT);
+        hits
+    }
+
+    /// Re-run the initial 30s Windows Event Log baseline query after the
+    /// target GPU id was refined (e.g. from `nvidia-smi` `pci.bus_id`).
+    pub fn refresh_windows_baseline(&mut self) -> Result<Vec<String>, String> {
+        if !self.enabled || self.backend != "windows_event_log" {
+            return Ok(Vec::new());
+        }
+        let source = self
+            .windows_events
+            .as_ref()
+            .ok_or_else(|| "Windows Event Log backend is not configured".to_string())?;
+        let start_ms = self.windows_baseline_start_ms.unwrap_or_else(|| {
+            current_unix_millis() - WINDOWS_EVENT_BASELINE_SECONDS as i128 * 1000
+        });
+        let end_ms = self
+            .windows_baseline_end_ms
+            .unwrap_or_else(current_unix_millis);
+        let events = source.query(start_ms, end_ms).ok_or_else(|| {
+            "Windows Event Log query failed (System / DriverFrameworks-UserMode/Operational)"
+                .to_string()
+        })?;
+        self.baseline_hits = self.windows_hits(&events);
+        Ok(self.baseline_hits.clone())
+    }
+
+    /// Establish the guard backend and capture baseline fault/event hits.
     pub fn initialize(&mut self, exec: &dyn ProcessExecutor) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -481,14 +569,29 @@ impl XidGuard {
                 return Ok(());
             }
         }
-        Err(
+        if let Some(source) = self.windows_events.clone() {
+            let end_ms = current_unix_millis();
+            let start_ms = end_ms - WINDOWS_EVENT_BASELINE_SECONDS as i128 * 1000;
+            if let Some(events) = source.query(start_ms, end_ms) {
+                self.windows_baseline_start_ms = Some(start_ms);
+                self.windows_baseline_end_ms = Some(end_ms);
+                self.backend = "windows_event_log".to_string();
+                self.baseline_hits = self.windows_hits(&events);
+                return Ok(());
+            }
+        }
+        let message = if self.windows_events.is_some() {
+            "cannot read Windows Event Log (System / DriverFrameworks nvlddmkm events); \
+             rerun with --no-xid-check to explicitly disable the Xid guard"
+        } else {
             "cannot read kernel log via `journalctl -k` or `dmesg`; rerun with \
              --no-xid-check to explicitly disable the Xid guard"
-                .to_string(),
-        )
+        };
+        Err(message.to_string())
     }
 
-    /// Scan kernel log lines, optionally since an epoch timestamp.
+    /// Scan kernel-log or Windows Event Log fault lines since an epoch
+    /// timestamp (or the run baseline start for the Windows final scan).
     pub fn scan_since(
         &self,
         since_epoch: Option<f64>,
@@ -535,6 +638,24 @@ impl XidGuard {
                 }
                 return Ok(extract_xid_lines(&res.stdout));
             }
+        }
+        if self.backend == "windows_event_log" {
+            let source = self
+                .windows_events
+                .as_ref()
+                .ok_or_else(|| "Windows Event Log backend is not configured".to_string())?;
+            let end_ms = current_unix_millis();
+            let start_ms = match since_epoch {
+                Some(epoch) => (epoch * 1000.0).floor() as i128,
+                None => self
+                    .windows_baseline_start_ms
+                    .unwrap_or_else(|| end_ms - WINDOWS_EVENT_BASELINE_SECONDS as i128 * 1000),
+            };
+            let events = source.query(start_ms, end_ms).ok_or_else(|| {
+                "Windows Event Log query failed (System / DriverFrameworks-UserMode/Operational)"
+                    .to_string()
+            })?;
+            return Ok(self.windows_hits(&events));
         }
         Ok(Vec::new())
     }

@@ -8,11 +8,11 @@
       "backend": "none",
       "needs_gpu": false,
       "mode": "read-only",
-      "nvapi_api": "nvapi_QueryInterface (81 curated probes + platform-aware 688-entry matrix)",
+      "nvapi_api": "nvapi_QueryInterface (62 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)",
       "nvapi_id": null,
-      "sanity": "QI null-check only; no GPU needed. Curated 81 probes plus full 688-entry matrix. Linux 620 expects Wrapped/Unwrapped present and LinuxAbsent absent; Windows treats LinuxAbsent as platform-optional and expects the three curated Linux-only IDs (NvAPI_SYS_GetDriverAndBranchVersionEx 0xBF75A81E, Unknown_4E0B05ED, Unknown_7B9681DA) absent (589 expected shim rows on Windows vs 592 on Linux). compat_ok/all_expected_resolved/matrix_drift are platform-aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
-      "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620 reference: legacy 52/53 resolved; Windows 621.01: compat_ok=true despite Linux-only missing IDs.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "QI null-check only; no GPU needed. Curated 62 probes (58 unique read-only commands), 90 curated doctor entries, and the full 688-entry matrix. Linux 620 expects Wrapped/Unwrapped present and LinuxAbsent absent; Windows treats LinuxAbsent as platform-optional and expects the Linux-only IDs absent (one curated NvAPI_SYS_GetDriverAndBranchVersionEx 0xBF75A81E plus two matrix-only rows Unknown_4E0B05ED / Unknown_7B9681DA; 589 expected shim rows on Windows vs 592 on Linux). compat_ok/all_expected_resolved/matrix_drift/matrix_summary are platform-aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
+      "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620 reference: legacy 52/53 resolved; Windows 621.01: compat_ok=true despite Linux-only missing IDs; Windows 621.40 RTX 4060 Laptop: 90 curated entries (89 resolved), matrix 688 total / 683 resolved / 589-589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent (94 resolved), unexpected arrays empty, compat_ok=true, matrix_drift=false.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "all_resolved",
         "interface_version",
@@ -21,7 +21,8 @@
         "compat_ok",
         "all_expected_resolved",
         "matrix_drift",
-        "expected_missing"
+        "expected_missing",
+        "matrix_summary"
       ]
     },
     {
@@ -36,7 +37,7 @@
       "nvapi_id": null,
       "sanity": "Raw JSON groups[]; expect 10 groups / 145 commands; `list info` filters one group. Ignores backend/GPU flags.",
       "notes": "Audit OK; meta command absent from 145-command inventory; no execution envelope.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -54,7 +55,7 @@
       "nvapi_id": null,
       "sanity": "Runner writes two 64-B temp fixtures differing at offsets 20 and 40; expect runs_total=2, common_prefix_len=20, common_suffix_len=23.",
       "notes": "Offline file parser (no GPU/NVAPI); audit OK.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "left_len",
         "right_len",
@@ -75,7 +76,7 @@
       "nvapi_id": "0xD8265D24; 0xC7026A87; 0xCA1DDAF3",
       "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted; unsupported compute_caps counters serialize null. Windows 621.01 RTX 2070: compute_caps reports total_tpc_count=0 (driver 0 placeholder) and total_sm_count=-104 (NVAPI_NOT_SUPPORTED status; JSON value null) — truthful driver quirks, not audit drift.",
       "notes": "Audit SUSPICIOUS (GB10 identity caveats); Windows compute_caps total_tpc_count=0/total_sm_count=-104 observations documented.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "id",
         "name",
@@ -107,7 +108,7 @@
       "nvapi_id": "0xDC95673D",
       "sanity": "Omit -g (enumeration). Expect gpu_id/gpu_id_hex matching --gpu, name, uuid (bare without GPU- prefix), backend_nvapi/backend_nvml.",
       "notes": "Audit OK (forced-backend semantics); UUID format noted.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "gpu_id",
         "gpu_id_hex",
@@ -131,7 +132,7 @@
       "nvapi_id": "0xDC95673D",
       "sanity": "Output is a bare UUID string; NVML/nvidia-smi//proc prefix GPU-. --nvml rejected rc=2.",
       "notes": "Audit SUSPICIOUS (UUID format differs from NVML).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -144,9 +145,9 @@
       "mode": "read-only",
       "nvapi_api": "sysfs ROM / NVML VBIOS version",
       "nvapi_id": null,
-      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict.",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict. Windows 621.40 handler 0x1801A9B50 accepts V2 only with exact 1,024,000 B capacity (escape 0x0700003E); wrapper tries that exact cap first then larger historical rungs and sets driver_capped only when a larger cap was needed. VBIOS security V1 is decoded (status/mode/day/month/year); GetVbiosStatusString returns the trailing-space 'Unexpected value ' sentinel when called with a GPU handle and is flagged status_string_known_sentinel.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning. Windows 621.40 Ada: exact-cap-first read with driver_capped=false; structured security decode; status sentinel flagged.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "version",
         "checksums_ok",
@@ -154,7 +155,11 @@
         "image_cap",
         "requested_image_cap",
         "driver_capped",
-        "warnings"
+        "warnings",
+        "security_flags",
+        "security_decoded",
+        "status_string",
+        "status_string_known_sentinel"
       ]
     },
     {
@@ -169,7 +174,7 @@
       "nvapi_id": null,
       "sanity": "Windows-only read-only registry/vix lane; Linux returns explicit Windows-only error. Avoid --dump-dir in survey (writes files).",
       "notes": "Audit UNAVAILABLE-ON-GB10 (accurate).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "error",
         "adapters"
@@ -187,7 +192,7 @@
       "nvapi_id": null,
       "sanity": "Linux-only lane (GSP override payload + kernel-module patch; no Windows registry equivalent). On Windows the CLI refuses with an explicit Linux-only error -> audit verdict UNSUPPORTED, status linux-only. On Linux real filesystem/parse failures remain ERROR. Raw flat JSON (no envelope); GB10: power_summary null because query fields power.min/power.max are invalid; module marker/conf/payloads synced with /proc, sysfs, modinfo.",
       "notes": "Audit UNAVAILABLE-ON-WINDOWS (linux-only, accurate); Linux audit SUSPICIOUS when power_summary is always null.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "kernel",
         "driver_version",
@@ -209,9 +214,9 @@
       "mode": "read-only",
       "nvapi_api": "GetConnectedDisplayIds / GetAllDisplayIds",
       "nvapi_id": "0x0078DBA2 / 0x785210A2",
-      "sanity": "Both IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); Windows 621.01 RTX 2070 returns connected display ID 0x80061086, which is fed dynamically to get-edid. Output is a JSON array of display objects (display_id/connector/flags).",
-      "notes": "Audit MISSING-ON-LINUX; usable connected display enumeration on Windows.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "Both IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); Windows 621.01 RTX 2070 returns connected display ID 0x80061086, which is fed dynamically to get-edid. Output is a JSON array of display objects (display_id/connector/flags). Windows 621.40 RTX 4060 Laptop hybrid dGPU: handler Accepts stamps {0x10010,0x30010,0x3E70010}; GetConnectedDisplayIds legitimately returns [] because the internal display is not NVIDIA-connected (--all returns 4 disconnected entries); audit now reports this as OK with 'no NVIDIA-connected display' instead of generic EMPTY.",
+      "notes": "Audit MISSING-ON-LINUX; usable connected display enumeration on Windows; empty array is a legitimate hybrid-dGPU success.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -226,9 +231,9 @@
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_GetEDID",
       "nvapi_id": "0x37D32E69",
-      "sanity": "Display ID resolved dynamically from get-display-list connected display when available (e.g. Windows 0x80061086), falling back to 0x00010001 so Linux behavior is preserved. Linux 620 QI NULL -> -3.",
+      "sanity": "Display ID resolved dynamically from get-display-list connected display when available (e.g. Windows 0x80061086), falling back to 0x00010001 when enumeration is unavailable/unsupported (Linux 620 QI NULL -> -3). A successful display-list result with no NVIDIA-connected display (empty list / all entries disconnected) skips the probe as an explained no-nvidia-display capability refusal instead of spawning a doomed 0x00010001 call.",
       "notes": "Audit MISSING-ON-LINUX.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "display_id",
         "bytes",
@@ -248,7 +253,7 @@
       "nvapi_id": "0x2FDE12C5 / 0x4D7B0709",
       "sanity": "Default read port 0 addr 0x2F len 1; Linux 620 all 4 I2C IDs QI NULL -> -3; native i2c-dev root-only. Read-only only.",
       "notes": "Audit SUSPICIOUS (read unavailable; scan false-OK).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "bytes",
         "data",
@@ -273,7 +278,7 @@
       "nvapi_id": "0x2FDE12C5 / 0x4D7B0709",
       "sanity": "Variant: scan 0x50..0x50. Linux 620 returns ok=true count=0 even though all I2C IDs are QI NULL (false-OK).",
       "notes": "Variant of get-i2c: audit found --scan/--scan-ports fake-OK.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "count",
         "responding",
@@ -292,7 +297,7 @@
       "nvapi_id": "RM ioctl 0xc9; RM 0x20801301/0x20801213/0x2080121B",
       "sanity": "NVML-only (rejects --nvapi rc=2); Linux /dev/nvidiactl + NVOS54 RM control. Live GB10 after WT fixes: rc0; FB_INFO RAM size/bus width/type/vendor are null on unified-memory SoC (fb_ram_note); L2=25165824 B, ROP 8/8/64, SM 48, TPC 24. --nvapi rejected (NVML-only).",
       "notes": "Fixed (WT): REGISTER_FD ABI, FB element pointer and 10,264 B SM_ORDER; get-rm-info surfaces ram_size_kb/l2_cache_size/sm_count/num_tpc. GB10 FB RAM fields stay null by design (unified memory).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "ram_type",
         "ram_vendor",
@@ -316,7 +321,7 @@
       "nvapi_id": null,
       "sanity": "Pstates/deltas/power/coolers/vfp_locks. GB10: P0/P8, deltas P0/Graphics 0, power [] coolers {}, 7 vfp_locks mode None all labeled Graphics; full settings() RM path (~39 RM controls).",
       "notes": "Audit OK (minor vfp_locks.clock labeling).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "pstates",
         "pstate_deltas",
@@ -340,7 +345,7 @@
       "nvapi_id": null,
       "sanity": "Cross-check clocks/temp/power vs nvidia-smi. WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits.",
       "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "clocks",
         "effective_clocks",
@@ -370,7 +375,7 @@
       "nvapi_id": null,
       "sanity": "NVML-only (rejects --nvapi). Maps 9 legacy reasons; check active mask vs nvidia-smi (GB10 active 0x400 Reliability & Board Limit not represented).",
       "notes": "Audit SUSPICIOUS (reason-set gap).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "reasons",
         "violation"
@@ -386,9 +391,9 @@
       "mode": "read-only",
       "nvapi_api": "ClientPowerPoliciesGetInfoPrivate v15 D-Notifier tail",
       "nvapi_id": "0x67F31384",
-      "sanity": "Mobile D-Notifier level + D1..D5 cap table. WT GB10: supported=false, active=null, reason emitted; levels D1-D5 watts=null and per-level active=null (unpopulated private tail; raw D1 code is not a usable table).",
+      "sanity": "Mobile D-Notifier level + D1..D5 cap table. WT GB10: supported=false, active=null, reason emitted; levels D1-D5 watts=null and per-level active=null (unpopulated private tail; raw D1 code is not a usable table). Populated mobile tables (e.g. Windows 621.40 RTX 4060 Laptop) legitimately report active D1 with watts=null (D1=Unlimited); only active D2..D5 with null watts are flagged.",
       "notes": "Fixed (WT): clean refusal; no fabricated D1 active state or zero-watt caps.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "active",
         "levels"
@@ -406,7 +411,7 @@
       "nvapi_id": "0x67F31384 / 0x8B3E7343",
       "sanity": "Effective power wall: requested TGP + D-Notifier cap. WT GB10: policy_index 11 row (19,8) default 140 W, row_max sentinel/unbounded=true, requested_watt read live from ClientTgpWattGetStatus (140 W), dnotify_watt null, ceiling_watt=min(requested,dnotify)=140 W; ceiling_note reconciles unbounded row max with numeric ceiling; no 5001 W rendered.",
       "notes": "Fixed (WT): sentinel row 2 no longer selected; row 11 140 W hypothesis retained; unbounded now means policy row max sentinel, documented in ceiling_note.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "policy_index",
         "default_watt",
@@ -427,9 +432,9 @@
       "mode": "read-only",
       "nvapi_api": "ClientPwrPoliciesGetControl",
       "nvapi_id": "0x33AB0353",
-      "sanity": "ExtendedLimits lease cell; --channel 0..31, --command observed|request. Known GB10 limitation: all 96 channel x selector GETs return NVAPI_ERROR (-1) with RM 0x2080A632 rmStatus 0x1f; CLI accepts only observed/request.",
+      "sanity": "ExtendedLimits lease cell; --channel 0..31, --command observed|request. Known GB10 limitation: all 96 channel x selector GETs return NVAPI_ERROR (-1) with RM 0x2080A632 rmStatus 0x1f; CLI accepts only observed/request. Windows 621.47 returns value=u32::MAX with unset:true for an unset lease cell; that documented sentinel is exempt from the u32::MAX suspicious-output heuristic.",
       "notes": "Known GB10 RM 0x2080A632 rmStatus 0x1F limitation (surfaced as generic NVAPI_ERROR -1); not expected to succeed on GB10.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "channel",
         "command",
@@ -449,7 +454,7 @@
       "nvapi_id": "0x8B3E7343",
       "sanity": "Control big-packet rows; class1/class2 geometry. GB10 class1 rows ch2..13; phantom ch255 identity 0xFFFFFFFF request 0 is filtered from output; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false. Windows 621.01 RTX 2070 rows annotate raw request values via request_raw plus explanatory display strings (e.g. unbounded sentinel 5001000 raw) — *_raw/display/control.values sentinel text is exempt from audit suspicious heuristics.",
       "notes": "Audit WRONG-VALUE legacy phantom/identity issue fixed; Windows display/raw sentinel annotations are truthful, not SUSPICIOUS.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "class",
         "rows"
@@ -464,10 +469,10 @@
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "ClientPowerModesGetInfo/GetControl",
-      "nvapi_id": null,
-      "sanity": "NVIDIA App power mode (Balanced/Max). 0xFFFF mode_mask/max_mode_idx means unsupported (clean supported:false).",
-      "notes": "Audit OK (clean capability refusal on GB10).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "nvapi_id": "0xF21C2D56 / 0x180A9468",
+      "sanity": "NVIDIA App power mode (Balanced/Max). 0xFFFF mode_mask/max_mode_idx means unsupported (clean supported:false). QI maps GetInfo 0xF21C2D56 and GetControl 0x180A9468; SetControl 0x3CC8C552 exists but is deliberately excluded from read-only probes.",
+      "notes": "Audit OK (clean capability refusal on GB10). Windows 621.40 Ada: mode_mask 65535 / max_mode_idx 65535 -> supported:false.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "active",
@@ -487,7 +492,7 @@
       "nvapi_id": "0x34206D86 / 0x70916171 / 0x67F31384",
       "sanity": "--nvapi: public TDP percent range + private TGP watt range. GB10: all TDP percent fields null; tgp_range policy_index 2 min 0 / default 5001 / max 5001 W sentinel; nvidia-smi power limits N/A.",
       "notes": "Audit WRONG-VALUE (sentinel range, null percents).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "min_tdp_percent",
         "default_tdp_percent",
@@ -505,9 +510,9 @@
       "mode": "read-only",
       "nvapi_api": "ClientPowerPoliciesGetInfoPrivate v4 (0x40A70)",
       "nvapi_id": "0x67F31384",
-      "sanity": "PowerChannels info table. control.values is positional (values[i] pairs with policies[i], NOT keyed by policy index). GB10 compact_geometry true, 12 rows idx2..13; sentinel rows are annotated/raw instead of rendering 5001 W; row11 (19,8) 140 W default; current rails (25,10)/(25,12) classified current-like; index-keyed set fix verified. Windows 621.01 RTX 2070: zeroed/uninstantiated rows (min/default/max all 0, e.g. index 11 (11,0)) report write_rule zeroed_uninstantiated_row and accept no writes; *display*/*_raw/control.values sentinel annotations are exempt from suspicious heuristics.",
+      "sanity": "PowerChannels info table. control.values is positional (values[i] pairs with policies[i], NOT keyed by policy index). GB10 compact_geometry true, 12 rows idx2..13; sentinel rows are annotated/raw instead of rendering 5001 W; row11 (19,8) 140 W default; current rails (25,10)/(25,12) classified current-like; index-keyed set fix verified. Windows 621.01 RTX 2070: zeroed/uninstantiated rows (min/default/max all 0, e.g. index 11 (11,0)) report write_rule zeroed_uninstantiated_row and accept no writes; *display*/*_raw/control.values sentinel annotations are exempt from suspicious heuristics. Windows 621.40 RTX 4060 Laptop: top-level nvvdd_ocp/msvdd_ocp summaries keep raw values under *_raw and null out sentinel *_mA/*_A (msvdd (14,19) default/max 5001000 -> null A, unbounded=true) instead of rendering 5001.0 A.",
       "notes": "Audit WRONG-VALUE legacy sentinel/role issue fixed; Windows raw/display sentinel annotations are truthful (not SUSPICIOUS); latest index-key write fix validated.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "control.compact_geometry",
         "control.values_order",
@@ -530,7 +535,7 @@
       "nvapi_id": "0xC9E9BB33 / 0xED2BEA09 / 0x87BD35EF / 0xFCBDF642",
       "sanity": "Rated-TDP info/status/control. GB10: control_mode 0, info_capabilities 1, status_raw [2,0,1,0,...]; field order differs from struct comment, semantics TBD.",
       "notes": "Audit SUSPICIOUS (semantics/field order).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "control_mode",
         "info_capabilities",
@@ -547,9 +552,9 @@
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_GetPstates20Private",
       "nvapi_id": "0xC5DDF56E",
-      "sanity": "GetPstates20Private stamp 81044. GB10: caps_editable 1 flags_raw 1, 2 pstates, 4 clocks, 4 domains; 146840 also accepted by handler but not probed; echo unchecked.",
+      "sanity": "GetPstates20Private stamp 81044. GB10: caps_editable 1 flags_raw 1, 2 pstates, 4 clocks, 4 domains; 146840 also accepted by handler but not probed. The 621.40 handler does not write the stamp dword at +0 back; output reports stamp_tier_known/stamp_note (caller-seeded accepted tier, not a driver echo).",
       "notes": "Audit OK (stamp ladder note).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "caps_editable",
         "flags_raw",
@@ -571,7 +576,7 @@
       "nvapi_id": null,
       "sanity": "NVML-only (--nvapi rejected rc=2). GB10: P0 core 208-3003 MHz, P8 core 208-884 MHz; memory 0/0 hides N/A; unsupported errors -> zeros.",
       "notes": "Audit SUSPICIOUS (memory 0/0, error mapping).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -586,7 +591,7 @@
       "nvapi_id": "0x6FF81213",
       "sanity": "Options --domain core|memory|video|processor --pstate Pn. GB10: silently returns offset 0 for absent/non-editable P-State/domains (P8/core, P1, P3, P0/memory|video|processor) while NVML path errors.",
       "notes": "Audit SUSPICIOUS (silent zero).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "domain",
         "pstate",
@@ -606,7 +611,7 @@
       "nvapi_id": "0x7B30AE0D",
       "sanity": "PerfPstatesGetInfoPrivate V4. V4 layout/offset decode fixed; default all-domain read returns available domains and records absent/unsupported domains in missing_domains (e.g. Turing host domain 1 absent) instead of rejecting the whole table; an explicit single-domain unsupported request still reports supported:false with reason. Genuine driver errors for all queried domains propagate as CLI errors.",
       "notes": "Fixed (WT): V4 indexed-record layout + missing_domains tolerance; Windows 621.01 live OK.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "locked_pstates",
@@ -624,9 +629,9 @@
       "mode": "read-only",
       "nvapi_api": "TopRels GetInfo 0xE826E4F0 / GetControl 0xCBFF71D0",
       "nvapi_id": "0xE826E4F0 / 0xCBFF71D0",
-      "sanity": "TopRels GetInfo/GetControl. GB10: 7 relations matching mask 0x7f; GetControl -1 swallowed into supported:false (seed 0xFF not subset of 0x7f); control ratio row ~0.8999, non-carrier rows tiny.",
-      "notes": "Audit SUSPICIOUS (error/unsupported conflation, seed mask).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "TopRels GetInfo/GetControl. GB10: 7 relations matching mask 0x7f, live ratios on rows 3-6, seed mask derived from GetInfo (no 0xFF superset), control ratio row ~0.8999, non-carrier rows tiny. Windows 621.40 RTX 4060 Laptop (Ada): GetInfo returns 11 relation records (indices 0..10) whose payloads are all 0 and whose GetControl dwords are 0 (no ratio carrier); control is reported supported:false with the no-ratio-carrier note (not an 'empty relation table'). Pascal/Turing control return -103; Ampere/Ada -1 live.",
+      "notes": "Fixed (WT): seed mask derived from GetInfo; Windows 621.40 Ada 11 zero-payload records classified as no ratio carrier.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "relations",
         "control"
@@ -644,7 +649,7 @@
       "nvapi_id": null,
       "sanity": "NVML-only; errors swallowed into empty []. GB10: [] while nvidia-smi says Applications Clocks deprecated.",
       "notes": "Audit SUSPICIOUS (empty list hides errors).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -659,7 +664,7 @@
       "nvapi_id": "0x507B4B59 / 0x21537AD4",
       "sanity": "GB10: 127 graphics points all fixed, default==freq, delta 0, memory segment count 0; matches private GPC +0x24 curve point-for-point; --indexed always true. Live range is clock/P-state dynamic: reference 140426 read 208-2619 MHz / 450-1240 mV; verify run read 208-2652 MHz / 450-1240 mV.",
       "notes": "Audit OK; live range drifts with clock state (structure verified).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "domain",
         "segments",
@@ -680,7 +685,7 @@
       "nvapi_id": "0x8895B510 / 0x7FEE9032",
       "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340). Some tables (e.g. Turing/RTX 2070) legitimately lack a sys segment: --domain sys returns empty points/segments with available_domains + domain_note instead of an error.",
       "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity. Empty --domain sys on Turing is legitimate (available_domains/domain_note explain); not suspicious.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "bank",
         "domain",
@@ -705,7 +710,7 @@
       "nvapi_id": "0x8895B510 / 0x7FEE9032",
       "sanity": "Variant: requested --domain sys must select the Sys segment when present. WT GB10 resolves domain=sys, segment 381..507 (104..2119 MHz verify run), GPC/public unaffected; --domain host is rejected rather than aliased to msd. On Turing/older tables sys is legitimately absent: output has empty segments/points plus available_domains and an explanatory domain_note (not an error).",
       "notes": "Fixed (WT): wrong-domain mapping corrected; variant stays as regression probe. Empty sys result on Turing is expected and explained, not suspicious.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "domain",
         "bank",
@@ -727,7 +732,7 @@
       "nvapi_id": "0xF58938F5",
       "sanity": "GB10: controllable_mask 0x1F, bits 0-4 types 15/15/12/15/15 (Gpc/Xbar/Mem/Sys/Hub), slot values 0, value_modifiable false bit2; mask discovered per-bit (64 RM 0x2080901b probes).",
       "notes": "Audit OK (slot label semantics misleading for type 0x0F).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "controllable_mask",
         "entries"
@@ -743,13 +748,16 @@
       "mode": "read-only",
       "nvapi_api": "Direct MeasureFreq 0x527FC458 (RM 0x20809006); Counter 0xFB8F61EC (RM 0x20809018)",
       "nvapi_id": "0x527FC458 / 0xFB8F61EC",
-      "sanity": "No-arg measures controllable domains via safe direct RM 0x20809006. GB10: Gpc ~2565 MHz, Xbar ~2265 MHz; skipped M/Sys/Hub cleanly (RM 0x56). Positional <domain> returns supported:false with zero RM calls. Never issue counter 0xFB8F61EC / RM 0x20809018 on GB10/SoC.",
-      "notes": "Audit SUSPICIOUS (positional domain guard hides refusal).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "No-arg attempts the safe one-call direct MEASURE_FREQ path (0x527FC458, stamp 0x1000C, handler sub_1802230B0, RM 0x20809006) FIRST for every mapped domain; a non-empty direct result skips the counter batch entirely and reports supported:true, source=direct_measure with the measured frequencies. On GB10 this is the mandated safe path (Gpc ~2565 MHz, Xbar ~2265 MHz; skipped M/Sys/Hub cleanly); never issue counter 0xFB8F61EC / RM 0x20809018 on GB10/SoC. On Windows 621.40 RTX 4060 Laptop the V3 counter handler rejects domain indices >=3 with NVAPI_ERROR and poisons subsequent in-process measure calls with -104; the V3 batch (stamp 0x30178 / ID 0xFB8F61EC) is therefore removed from the nvapi-rs runtime wrapper entirely (cross-GPU TDR/RM-stall hazard), and direct-first measures all 7 domains (Gpc/Xbar/Sys/Hub/M/Host/Disp). Only when direct yields nothing does the per-domain V1/V2 counter fallback run; if both yield nothing the command reports supported:false + reason instead of silent OK-empty. Positional <domain> keeps counter detail and returns supported:false with reason on refusal.",
+      "notes": "Fixed (WT): no-arg measures direct MEASURE_FREQ first (verified handler; avoids 621.40 Ada V3 domain>=3 error/poisoning and GB10 counter hazard); all-skipped/empty result is an explained supported:false refusal instead of silent OK-empty.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "freqs",
         "freq_ranges",
-        "skipped_unreadable"
+        "skipped_unreadable",
+        "supported",
+        "reason",
+        "source"
       ]
     },
     {
@@ -766,7 +774,7 @@
       "nvapi_id": "0x527FC458 / 0xFB8F61EC",
       "sanity": "Variant: positional domain 0 (GPC). WT GB10 returns ok:true supported:false with reason: counter-based MEASURE_FREQ detail (RM 0x20809018) is blocked on GB10/GB20B because it halts the PMU; no-arg path uses safe direct RM 0x20809006.",
       "notes": "Fixed (WT): explicit reason added for the GB10 counter-measure guard (clean UNSUPPORTED refusal instead of silent SUSPICIOUS).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "domain_bit",
         "supported",
@@ -785,7 +793,7 @@
       "nvapi_id": "0xE3640A56",
       "sanity": "GB10: 1 sensor Gpu 45 C range -40..150 matching nvidia-smi; help says 3-sensor but SoC exposes 1. V2 struct.",
       "notes": "Audit OK.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -800,7 +808,7 @@
       "nvapi_id": "0x0D258BB5",
       "sanity": "GB10: INFO returns 0 entries; all four fields null (latent zip(sensors, sensor_limits) bug); no supported:false/reason; compare NVML GpuMax 99 / private slot0 99.",
       "notes": "Audit SUSPICIOUS (all-null response).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "min_temp_c",
         "max_temp_c",
@@ -818,9 +826,9 @@
       "mode": "read-only",
       "nvapi_api": "Private TARGET 0xC4554575; ClientThermalPoliciesGetStatus 0xE9C425A1; NVML thresholds",
       "nvapi_id": "0xC4554575 / 0xE9C425A1 / 0x2F69F8E5",
-      "sanity": "Runner forces --nvapi (flat NVAPI arrays). WT GB10: slot0 0 (TargetTemp) 99 C; min_c 0/default 99/max 99 with range_note explaining min_c=0 is the raw private policy range floor (unconstrained/unknown), not a measured limit; auto path merges NVML thresholds + NVAPI views.",
+      "sanity": "Runner forces --nvapi (flat NVAPI arrays). WT GB10: slot0 0 (TargetTemp) 99 C; min_c 0/default 99/max 99 with range_note explaining min_c=0 is the raw private policy range floor (unconstrained/unknown), not a measured limit; auto path merges NVML thresholds + NVAPI views. Windows 621.40 Ada: ClientThermalPoliciesGetStatus returns policy_id 0, decoded as ThermalPolicyId::Unspecified instead of failing the vector; private policy-info ladder adds handler-accepted V1 0x1034C with unmodeled-field guards.",
       "notes": "Fixed (WT): TargetTemp tag restored; raw min_c=0 documented via range_note.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
     {
@@ -835,7 +843,7 @@
       "nvapi_id": "0xAF97FE75",
       "sanity": "GB10: rc0 supported:false last_error NVAPI_NOT_SUPPORTED (-104), clean capability refusal; ID present in QI table.",
       "notes": "Audit UNAVAILABLE-ON-GB10 (clean).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "last_error"
@@ -853,7 +861,7 @@
       "nvapi_id": "0x0BC8163D / 0x65FE3AAD / 0xA933CE98 / 0x2EB3C140",
       "sanity": "GB10: GPU_AVG ch2 ~45 C populated, channel_mask 0xFFFF; inputs mask 0x3F; non-root register_views.blackwell_hotspot_register_c null, root reads poison 0xBADF1100 decoded as 17 C (wrong vs GPU_AVG).",
       "notes": "Audit WRONG-VALUE (hotspot poison/different decode).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "channels",
         "primary",
@@ -872,9 +880,9 @@
       "mode": "read-only",
       "nvapi_api": "ClientFanPoliciesGetControl",
       "nvapi_id": "0xE543C540 / 0xC181947A",
-      "sanity": "ClientFanPoliciesGetControl ladder: V2 0x200DC -> 0x2004C -> legacy V1 0x10038 metadata. Turing/RTX 2070 exposes only the legacy policy-id/enable-flag table -> clean supported:false, layout=\"legacy_v1\", legacy_policy_ids; no fake empty success. Fanless/SoC with both V2 absent and no legacy table -> layout=\"none\"/supported:false.",
-      "notes": "Fixed: explicit supported/layout/reason metadata; legacy V1 is policy-id-only (no temperature/RPM points); GB10/fanless absent surfaces degrade cleanly.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "ClientFanPoliciesGetControl ladder: V2 0x200DC -> conditional small 0x2004C -> legacy V1 0x10038 metadata. The 621.40 handler 0x1801F4010 accepts only 0x10038/0x200DC and rejects 0x2004C with -9; the small probe is now attempted only when the big status is -9/-3 (IncompatibleStructVersion/NoImplementation), skipped on -104/other errors (Windows 621.40 Ada: both V2 probes -104 -> layout none). Turing/RTX 2070 exposes only the legacy policy-id/enable-flag table -> clean supported:false, layout=\"legacy_v1\", legacy_policy_ids; no fake empty success. Fanless/SoC/EC-managed mobile with both V2 absent and no legacy table -> layout=\"none\"/supported:false.",
+      "notes": "Fixed: explicit supported/layout/reason metadata; legacy V1 is policy-id-only (no temperature/RPM points); GB10/fanless or EC-managed mobile absent surfaces degrade cleanly with wording covering both.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "layout",
@@ -895,7 +903,7 @@
       "nvapi_id": "0x65CE5BFC / 0xCF86B990 / 0x3CC2D181",
       "sanity": "--nvapi: GB10 fanless rc1 NVAPI_NOT_SUPPORTED (-104). --nvml: rc0 count 0. Auto falls back NVML with warning and drops -104.",
       "notes": "Audit SUSPICIOUS (inconsistent surfaces; fanless SoC).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "count",
         "current_percent",
@@ -916,7 +924,7 @@
       "nvapi_id": null,
       "sanity": "Variant: NVML backend. GB10 fanless count 0 rc0 vs NVAPI -104; compare both surfaces.",
       "notes": "Variant of get-fan-info: NVML backend comparison.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "count",
         "current_percent",
@@ -936,7 +944,7 @@
       "nvapi_id": "0x52B76D12",
       "sanity": "GB10: supported:true layout v2 with 72-byte all-zero raw and empty entries (no validity/zero check) while GetControl is -104.",
       "notes": "Audit SUSPICIOUS (zero raw block reported supported).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "layout",
@@ -956,7 +964,7 @@
       "nvapi_id": "0xA91F88EB",
       "sanity": "GB10: value_raw 1 is a state/capability word, not voltage (get-status p0_voltage ~1020000 uV); RM 0x2080A030 status 0.",
       "notes": "Audit OK (raw semantics untagged).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "value_raw"
       ]
@@ -971,9 +979,9 @@
       "mode": "read-only",
       "nvapi_api": "GetPstates20 baseVoltages (Core)",
       "nvapi_id": "0x6FF81213",
-      "sanity": "GB10: rc1 accurate refusal — P0/P8 Core baseVoltage entries absent; --pstate P2 reports pstate not found.",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "GB10/Windows 621.40 Ada: rc1 accurate refusal — P0/P8 Core baseVoltage entries absent; --pstate P2 reports pstate not found. Reason text is platform-neutral.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); Windows 621.40 Ada also has no P0 Core baseVoltage entry.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "pstate",
         "overvolt_uv",
@@ -990,9 +998,9 @@
       "mode": "read-only",
       "nvapi_api": "GetPstates20 baseVoltages (Core)",
       "nvapi_id": "0x6FF81213",
-      "sanity": "WT GB10: Pstates20 baseVoltage exposes no Core/GPC entries, so rc0 returns {ranges:[], supported:false, reason:...} instead of a silent [] success; field order pinned by unit test (min/current/max).",
-      "notes": "Fixed (WT): empty result now carries explicit supported:false + reason (UNSUPPORTED clean refusal); no live entries on GB10 to observe min/current order.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "WT GB10: Pstates20 baseVoltage exposes no Core/GPC entries, so rc0 returns {ranges:[], supported:false, reason:...} instead of a silent [] success; field order pinned by unit test (min/current/max). Windows 621.40 Ada also returns supported:false with the platform-neutral reason.",
+      "notes": "Fixed (WT): empty result now carries explicit supported:false + reason (UNSUPPORTED clean refusal); no live entries on GB10/Ada to observe min/current order.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "ranges",
         "supported",
@@ -1009,9 +1017,9 @@
       "mode": "read-only",
       "nvapi_api": "PerfClientLimitsGetStatus via full settings()",
       "nvapi_id": "0xE440B867",
-      "sanity": "GB10: active 0, 7 entries unlocked; display entry ids are 1..7 while get-boost-locks uses raw 0..6 (documented in code); domain labels derived from PerfLimitId; full 39-RM settings() path.",
-      "notes": "Documented nuance (display ids 1..7 vs boost-locks raw 0..6; see code comment); no live semantic mismatch.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "GB10: active 0, 7 entries unlocked; id is the 1..7 display field position while perf_limit_id is the raw 0..6 API/handler enum matching get-boost-locks; domain labels derived from PerfLimitId; full 39-RM settings() path. Windows 621.40 Ada: active 0, 7 unlocked entries, perf_limit_id 0..6.",
+      "notes": "Fixed (WT): added perf_limit_id (0..6) while keeping id (1..7) for compatibility.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "active",
         "entries"
@@ -1029,7 +1037,7 @@
       "nvapi_id": "0x9DF23CA1",
       "sanity": "GB10: voltage_boost_percent 0 consistent with target wall 1025000 uV; executes full 39-RM settings() path for one field.",
       "notes": "Audit OK.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "voltage_boost_percent"
       ]
@@ -1046,7 +1054,7 @@
       "nvapi_id": "0x8D49471C / 0x4C75C9FE / 0xB9DA41D6 / 0x5D387298",
       "sanity": "WT GB10: all four tables succeed (EquInfo 83996, EquControl 1410116, VarInfo 3118440, VarControl 171976), partial=false, failed_tables=[]; per-table errors null. Numeric sentinel heuristics are power-context scoped so legitimate index/mask_bits 1001 are not flagged.",
       "notes": "Fixed (WT): tier pairing/exact masks restored, all tables returned; sentinel 1001 index false positive eliminated.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "meta",
         "partial",
@@ -1069,7 +1077,7 @@
       "nvapi_id": "0x2C73AFDC / 0xA3070DB0 / 0x5D0634EE / 0xA38ACF9D",
       "sanity": "GB10: rail_mask 3, target/effective 1025000 uV, VRM max 1200000, vbios_wall 0, offset_ceiling 175000; current_uV is P-state dynamic (reruns observed 645000/665000 through 955000/975000; reference 140426 915000/925000; earlier golden 1020000/1025000); status type is rail class not control type. VoltDevices dword23 is an opaque driver-reported domain_ref/type_code (4/18/5/19), NOT a VoltRails rail bit, so it is not checked against rail_mask.",
       "notes": "Fixed (WT) V2 status/offset decode; current_uV drifts with P-state. vrm_devices domain_ref/type_code is opaque driver metadata, not rail_mask membership; no SUSPICIOUS rule (previous out-of-mask check was a false positive).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "rail_mask",
         "p0_rails",
@@ -1091,7 +1099,7 @@
       "nvapi_id": null,
       "sanity": "NVML-only (--nvapi rejected rc=2). GB10: rc1 NotSupported (direct NVML error 3); symbols exported.",
       "notes": "Audit UNAVAILABLE-ON-GB10.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "enabled",
         "supported",
@@ -1112,7 +1120,7 @@
       "nvapi_id": null,
       "sanity": "NVML-only; positional <API> required: app-clocks | auto-boost. GB10: rc1 NotSupported for both (direct error 3); --nvapi rejected rc=2.",
       "notes": "Audit UNAVAILABLE-ON-GB10.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "restricted",
@@ -1129,12 +1137,14 @@
       "mode": "read-only",
       "nvapi_api": "PerfClientLimitsGetStatus V2 0x2030C",
       "nvapi_id": "0xE440B867",
-      "sanity": "GB10: 7 entries id 0..6, mode 0, value 0, unlocked; supported field absent; core collapses -9/-1 into supported:false without status.",
-      "notes": "Audit OK (error path suspicious).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "GB10/Windows 621.40: 7 entries id 0..6, mode 0, value 0, unlocked; success now reports supported:true (previously absent), and refusals report supported:false with raw status_code/status_name instead of collapsing -9/-1/-104 into None; handler 0x18028DBC0.",
+      "notes": "Fixed (WT): structured success/refusal status.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "entries",
-        "supported"
+        "supported",
+        "status_code",
+        "status_name"
       ]
     },
     {
@@ -1147,12 +1157,14 @@
       "mode": "read-only",
       "nvapi_api": "NvAPI_DRS_CreateSession + DRS family",
       "nvapi_id": "0x0694D52E",
-      "sanity": "All 8 DRS IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); help has no Windows-only gate.",
-      "notes": "Audit MISSING-ON-LINUX.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "sanity": "All 8 DRS IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3). Windows 621.40: GetSetting handler 0x1803C6060 blacklists legacy setting 0x10834FEE (table index 96 flag 1) returning -160 NVAPI_SETTING_NOT_FOUND; output now preserves raw status_code/status_name with supported:false plus a note; allowed replacement 0x1057EB71 (index 94 flag 0) is unproved and unused.",
+      "notes": "Fixed (WT): raw DRS refusal status exposed instead of collapsing to supported:false; Windows 621.40 live UNSUPPORTED with status_code -160.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "fps",
-        "supported"
+        "supported",
+        "status_code",
+        "status_name"
       ]
     },
     {
@@ -1167,7 +1179,7 @@
       "nvapi_id": "0x409D9841 / 0x3D358A0C / 0x7F7F4600",
       "sanity": "GB10: decrease_reasons bits 0 fabricated because GetPerfDecreaseInfo is QI NULL (doctor missing); active_raw 1 rendered power-limit while nvidia-smi shows active 0x400 Reliability; limits 4; timers[1]/[2] frozen.",
       "notes": "Audit SUSPICIOUS (fabricated decrease bits / flag mapping).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported_raw",
         "supported",
@@ -1191,7 +1203,7 @@
       "nvapi_id": "0x717648FD",
       "sanity": "GB10: rc0 supported:false status_code -104 NotSupported (v1 0x10024 and v2 0x20030 both -104; bad version -9).",
       "notes": "Audit UNAVAILABLE-ON-GB10 (accurate refusal).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "status_code",
         "status_name",
@@ -1210,7 +1222,7 @@
       "nvapi_id": null,
       "sanity": "Read-only profile store listing; requires live identity. Legacy/unreadable snapshot files are reported via stock_loadable/stock_error/backup_last_loadable/backup_last_error and warnings instead of aborting the listing; profile slots are isolated per entry.",
       "notes": "Audit OK (needs synthetic fixture for non-empty store).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "uuid",
         "store",
@@ -1240,7 +1252,7 @@
       "nvapi_id": null,
       "sanity": "Read-only show for slot 'daily'. On clean host returns clear missing-slot error (runner maps to EMPTY); audit verified canonical JSON with synthetic fixture.",
       "notes": "Audit OK (with fixture); requires live identity.",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "profile",
         "slot",
@@ -1261,7 +1273,7 @@
       "nvapi_id": null,
       "sanity": "Read-only diff vs live settings for slot 'daily'. Audit: power/fan/volt_rails/locked_clocks/vfp_locks comparisons are vacuous/in-sync when recorded; only some domains compare live.",
       "notes": "Audit SUSPICIOUS (partial live comparison).",
-      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "slot",
         "in_sync",
@@ -1856,8 +1868,8 @@
       "family": "voltage",
       "nvapi_api": "ClientVoltRailsSetControl",
       "nvapi_id": "0xB9306D9B",
-      "risk": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; stamp comment 0x10048/72B wrong (handler exact 0x10028/40B).",
-      "risk_note": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; stamp comment 0x10048/72B wrong (handler exact 0x10028/40B).",
+      "risk": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; ClientVoltRails Get/SetControl handlers 0x1801CB810/0x1801CC330 validate exact stamp 0x10028/40B.",
+      "risk_note": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; ClientVoltRails Get/SetControl handlers 0x1801CB810/0x1801CC330 validate exact stamp 0x10028/40B.",
       "mode": "mutating",
       "executed": false
     },

@@ -8,9 +8,10 @@
 //! * the 88 mutating commands are catalogued for reference and never executed;
 //! * `--force` is rejected and all `NVOC_*` env overrides are stripped from
 //!   child processes;
-//! * a kernel-log Xid guard (`journalctl -k`, `dmesg` fallback) plus
-//!   `nvidia-smi` health checks abort the run on `Xid` / `PMU has halted` /
-//!   `RESET_REQUIRED` (exit 3) or an unhealthy GPU (exit 4);
+//! * a kernel-log Xid guard (`journalctl -k`, `dmesg` fallback) on Linux and
+//!   a Windows Event Log guard (`nvlddmkm` TDR/FECS events, matching the
+//!   auto-optimizer criteria) on Windows, plus `nvidia-smi` health checks,
+//!   abort the run on fault events (exit 3) or an unhealthy GPU (exit 4);
 //! * verdicts come only from deterministic heuristics, and the JSON/Markdown
 //!   report schema stays compatible with the Python runner and workflow.
 //!
@@ -33,20 +34,21 @@ mod sanity;
 #[cfg(test)]
 mod tests;
 mod util;
+pub(crate) mod windows_events;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 pub use heuristics::{
     DoctorEntry, DoctorInterfaces, DoctorSummary, EnvelopeInfo, ProbeRecord,
     SILENT_SUCCESS_EMPTY_SUSPICIOUS_COMMANDS, analyze_envelope, classify_error, compact_value,
-    evaluate_probe, extract_selected, get_dotted_path, judge_doctor, make_not_run_record,
-    notes_for_md, parse_json_maybe, short_status_from_error, summarize_doctor,
+    evaluate_probe, extract_selected, get_dotted_path, judge_doctor, make_capability_skip_record,
+    make_not_run_record, notes_for_md, parse_json_maybe, short_status_from_error, summarize_doctor,
 };
 pub use process::{
     ChildEnv, DANGEROUS_ENV_EXACT, DANGEROUS_ENV_PREFIXES, HealthReport, ProcessExecutor,
@@ -97,7 +99,7 @@ pub const VERDICTS: [&str; 8] = [
 /// Flags that must never be passed to a probed child command.
 pub const FORBIDDEN_FLAGS: [&str; 1] = ["--force"];
 /// Provenance label for catalog `notes`/`sanity` annotations.
-pub const CATALOG_NOTES_BASIS: &str = "prior manual GB10 audit annotation (reference run); not automatically derived from live output";
+pub const CATALOG_NOTES_BASIS: &str = "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output";
 /// Exit code: completed run.
 pub const EXIT_OK: i32 = 0;
 /// Exit code: usage/baseline/safety refusal error.
@@ -620,6 +622,7 @@ pub(crate) struct AuditDeps<'a> {
     pub executor: &'a dyn ProcessExecutor,
     pub journalctl: Option<PathBuf>,
     pub dmesg: Option<PathBuf>,
+    pub windows_events: Option<Arc<dyn windows_events::WindowsGpuEventSource>>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -637,10 +640,16 @@ impl Drop for TempDirGuard {
 /// report, artifact paths, status and process exit code.
 pub fn run(options: &AuditOptions) -> Result<AuditOutcome, AuditError> {
     let executor = SystemExecutor;
+    let windows_events: Option<Arc<dyn windows_events::WindowsGpuEventSource>> = if cfg!(windows) {
+        Some(Arc::new(windows_events::SystemWindowsGpuEventSource))
+    } else {
+        None
+    };
     let deps = AuditDeps {
         executor: &executor,
         journalctl: process::find_in_path("journalctl"),
         dmesg: process::find_in_path("dmesg"),
+        windows_events,
     };
     run_with_deps(options, &deps)
 }
@@ -865,14 +874,15 @@ pub(crate) fn run_with_deps(
         }
     );
     let stats = catalog_stats();
-    // Kernel-log Xid guard (`journalctl -k` / `dmesg`) is Linux-only. On
-    // non-Linux hosts those binaries do not exist, so auto-disable the
-    // kernel-log backend with an explicit note instead of failing preflight
-    // and forcing every caller to pass --no-xid-check. Injected test binaries
-    // (`run_with_deps` with Some paths) still exercise the Linux path on any
-    // host; explicit --no-xid-check keeps its existing behavior/note.
+    // Kernel-log Xid guard (`journalctl -k` / `dmesg`) is Linux-only; Windows
+    // uses the Event Log (`nvlddmkm` TDR/FECS events). On other non-Linux
+    // hosts without a configured Event Log backend, auto-disable with an
+    // explicit note instead of failing preflight and forcing callers to pass
+    // --no-xid-check. Injected test backends still exercise the Linux path on
+    // any host; explicit --no-xid-check keeps its existing behavior/note.
     let auto_disabled_non_linux = !options.no_xid_check
         && !cfg!(target_os = "linux")
+        && deps.windows_events.is_none()
         && deps.journalctl.is_none()
         && deps.dmesg.is_none();
     let kernel_guard_enabled = !options.no_xid_check && !auto_disabled_non_linux;
@@ -883,7 +893,8 @@ pub(crate) fn run_with_deps(
     };
     let auto_disable_note = format!(
         "auto-disabled on non-linux ({}): kernel-log Xid guard is Linux-only \
-         (journalctl/dmesg absent); CLI output is still scanned for Xid/RESET markers",
+         (journalctl/dmesg absent) and no Windows Event Log source is available; \
+         CLI output is still scanned for Xid/RESET markers",
         std::env::consts::OS
     );
     let mut report = AuditReport {
@@ -962,6 +973,8 @@ pub(crate) fn run_with_deps(
         deps.dmesg.clone(),
         scan_env,
     );
+    guard.set_windows_event_source(deps.windows_events.clone());
+    guard.set_target_gpu_id(windows_events::parse_gpu_selector_id(&options.gpu));
     if !guard.enabled {
         guard.backend = disabled_backend.to_string();
     }
@@ -1004,21 +1017,33 @@ pub(crate) fn run_with_deps(
                             line: line.clone(),
                         });
                     }
-                    report.runner.xid_guard_summary = format!(
-                        "{}: baseline Xid hit ({} lines)",
-                        guard.backend,
-                        guard.baseline_hits.len()
-                    );
+                    let windows_guard = guard.uses_windows_event_log();
+                    report.runner.xid_guard_summary = if windows_guard {
+                        format!(
+                            "{}: baseline GPU event hit ({} lines)",
+                            guard.backend,
+                            guard.baseline_hits.len()
+                        )
+                    } else {
+                        format!(
+                            "{}: baseline Xid hit ({} lines)",
+                            guard.backend,
+                            guard.baseline_hits.len()
+                        )
+                    };
                     let backend = guard.backend.clone();
+                    let reason = if windows_guard {
+                        "baseline Windows Event Log contains target-GPU TDR/FECS events; \
+                         refusing to probe until investigated"
+                    } else {
+                        "baseline kernel log contains Xid / PMU has halted / \
+                         RESET_REQUIRED; refusing to probe until investigated"
+                    };
                     return emit(
                         &mut report,
                         &backend,
                         "ABORTED_XID",
-                        Some(
-                            "baseline kernel log contains Xid / PMU has halted / \
-                             RESET_REQUIRED; refusing to probe until investigated"
-                                .to_string(),
-                        ),
+                        Some(reason.to_string()),
                         EXIT_ABORTED_XID,
                     );
                 }
@@ -1083,6 +1108,57 @@ pub(crate) fn run_with_deps(
             Some(health.reason.clone()),
             EXIT_GPU_UNHEALTHY,
         );
+    }
+    if guard.enabled && guard.uses_windows_event_log() {
+        if let Some(bus_id) = first_device.and_then(|device| device.get("pci_bus_id")) {
+            if let Some(gpu_id) = windows_events::parse_pci_bus_gpu_id(bus_id) {
+                if guard.target_gpu_id() != Some(gpu_id) {
+                    guard.set_target_gpu_id(Some(gpu_id));
+                    match guard.refresh_windows_baseline() {
+                        Ok(hits) if !hits.is_empty() => {
+                            for line in &hits {
+                                report.xid_events.push(XidEvent {
+                                    phase: "baseline".to_string(),
+                                    probe_id: None,
+                                    source: guard.backend.clone(),
+                                    line: line.clone(),
+                                });
+                            }
+                            report.runner.xid_guard_summary = format!(
+                                "{}: baseline GPU event hit ({} lines)",
+                                guard.backend,
+                                hits.len()
+                            );
+                            let backend = guard.backend.clone();
+                            return emit(
+                                &mut report,
+                                &backend,
+                                "ABORTED_XID",
+                                Some(
+                                    "baseline Windows Event Log contains target-GPU TDR/FECS \
+                                     events; refusing to probe until investigated"
+                                        .to_string(),
+                                ),
+                                EXIT_ABORTED_XID,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            report.runner.xid_guard_summary =
+                                format!("{}: baseline rescan failed: {}", guard.backend, err);
+                            let backend = guard.backend.clone();
+                            return emit(
+                                &mut report,
+                                &backend,
+                                "XID_GUARD_FAILED",
+                                Some(err),
+                                EXIT_PREFLIGHT,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let identity = render::capture_identity(
@@ -1149,21 +1225,32 @@ pub(crate) fn run_with_deps(
                         line: line.clone(),
                     });
                 }
-                report.runner.xid_guard_summary = format!(
-                    "{}: preflight Xid hit ({} lines)",
-                    guard.backend,
-                    hits.len()
-                );
+                let windows_guard = guard.uses_windows_event_log();
+                report.runner.xid_guard_summary = if windows_guard {
+                    format!(
+                        "{}: preflight GPU event hit ({} lines)",
+                        guard.backend,
+                        hits.len()
+                    )
+                } else {
+                    format!(
+                        "{}: preflight Xid hit ({} lines)",
+                        guard.backend,
+                        hits.len()
+                    )
+                };
                 let backend = guard.backend.clone();
+                let reason = if windows_guard {
+                    "Windows Event Log TDR/FECS event detected during identity/preflight"
+                } else {
+                    "Xid / PMU has halted / RESET_REQUIRED detected during \
+                     identity/preflight"
+                };
                 return emit(
                     &mut report,
                     &backend,
                     "ABORTED_XID",
-                    Some(
-                        "Xid / PMU has halted / RESET_REQUIRED detected during \
-                         identity/preflight"
-                            .to_string(),
-                    ),
+                    Some(reason.to_string()),
                     EXIT_ABORTED_XID,
                 );
             }
@@ -1192,7 +1279,7 @@ pub(crate) fn run_with_deps(
     };
 
     let mut results: Vec<ProbeRecord> = Vec::new();
-    let mut discovered_display_id: Option<String> = None;
+    let mut display_enumeration = render::DisplayEnumeration::Unavailable;
     let mut aborted = false;
     let mut abort_status: Option<String> = None;
     let mut abort_reason: Option<String> = None;
@@ -1212,11 +1299,41 @@ pub(crate) fn run_with_deps(
             render::resolve_probe_args_with_display_id(
                 probe,
                 &fixtures,
-                discovered_display_id.as_deref(),
+                display_enumeration.connected_id(),
             )
         } else {
             render::resolve_probe_args(probe, &fixtures)
         };
+        if probe.command == "get-edid"
+            && matches!(
+                display_enumeration,
+                render::DisplayEnumeration::NoNvidiaDisplay
+            )
+        {
+            // A successful display enumeration with no NVIDIA-connected
+            // display makes the historical 0x00010001 fallback meaningless
+            // (it produces NVAPI_INVALID_ARGUMENT). Record an explained
+            // capability skip without spawning a doomed probe.
+            let mut record = make_capability_skip_record(
+                probe,
+                &[],
+                "no-nvidia-display",
+                "get-display-list succeeded but reported no NVIDIA-connected display; \
+                 skipped get-edid probe instead of probing the 0x00010001 fallback",
+            );
+            record.xid_check = XidCheck {
+                checked: guard.enabled,
+                backend: Some(if guard.enabled {
+                    guard.backend.clone()
+                } else {
+                    disabled_backend.to_string()
+                }),
+                hits: Vec::new(),
+                error: None,
+            };
+            results.push(record);
+            continue;
+        }
         if let Err(err) = assert_probe_allowed(probe, &resolved_args) {
             let backend = guard.backend.clone();
             return emit(
@@ -1243,13 +1360,12 @@ pub(crate) fn run_with_deps(
         };
         let probe_start = render::epoch_seconds_now();
         let rr = deps.executor.run(&argv, timeout, &child_env);
-        if probe.command == "get-display-list"
-            && let Some(display_id) = render::extract_connected_display_id(&rr.stdout)
-        {
+        if probe.command == "get-display-list" {
             // Feed the real connected display ID to the later `get-edid` probe
-            // on platforms where enumeration works (Windows). On Linux the
-            // enumeration probe fails/empty and `get-edid` keeps the fallback.
-            discovered_display_id = Some(display_id);
+            // on platforms where enumeration works (Windows). A successful
+            // empty/all-disconnected list suppresses the doomed EDID fallback;
+            // unsupported/error responses leave it at the Linux fallback.
+            display_enumeration = render::classify_display_list(&rr.stdout);
         }
         let mut record = evaluate_probe(
             probe,
@@ -1286,10 +1402,14 @@ pub(crate) fn run_with_deps(
             record.xid_check.error = Some(err.clone());
             aborted = true;
             abort_status = Some("XID_GUARD_FAILED".to_string());
-            abort_reason = Some(format!(
-                "kernel log scan failed after probe {}: {}",
-                probe.id, err
-            ));
+            abort_reason = Some(if guard.uses_windows_event_log() {
+                format!(
+                    "Windows Event Log scan failed after probe {}: {}",
+                    probe.id, err
+                )
+            } else {
+                format!("kernel log scan failed after probe {}: {}", probe.id, err)
+            });
             abort_code = EXIT_PREFLIGHT;
             report.runner.xid_guard_summary = format!(
                 "{}: probe scan failed after {}: {}",
@@ -1328,23 +1448,47 @@ pub(crate) fn run_with_deps(
             } else {
                 hit_sources.join(", ")
             };
-            report.runner.xid_guard_summary = format!(
-                "{}: Xid hit after probe {} ({} lines)",
-                source_text,
-                probe.id,
-                combined_hits.len()
-            );
+            let windows_guard = guard.uses_windows_event_log();
+            report.runner.xid_guard_summary = if windows_guard {
+                format!(
+                    "{}: GPU event hit after probe {} ({} lines)",
+                    source_text,
+                    probe.id,
+                    combined_hits.len()
+                )
+            } else {
+                format!(
+                    "{}: Xid hit after probe {} ({} lines)",
+                    source_text,
+                    probe.id,
+                    combined_hits.len()
+                )
+            };
             record.verdict = "ABORTED_XID".to_string();
-            record.verdict_reason = format!(
-                "Xid / PMU has halted / RESET_REQUIRED detected after probe: {}",
-                truncate_text(&combined_hits[0], 140)
-            );
+            record.verdict_reason = if windows_guard {
+                format!(
+                    "Windows GPU event (TDR/FECS) detected after probe: {}",
+                    truncate_text(&combined_hits[0], 140)
+                )
+            } else {
+                format!(
+                    "Xid / PMU has halted / RESET_REQUIRED detected after probe: {}",
+                    truncate_text(&combined_hits[0], 140)
+                )
+            };
             aborted = true;
             abort_status = Some("ABORTED_XID".to_string());
-            abort_reason = Some(format!(
-                "Xid / PMU has halted / RESET_REQUIRED detected after probe {}",
-                probe.id
-            ));
+            abort_reason = Some(if windows_guard {
+                format!(
+                    "Windows GPU event (TDR/FECS) detected after probe {}",
+                    probe.id
+                )
+            } else {
+                format!(
+                    "Xid / PMU has halted / RESET_REQUIRED detected after probe {}",
+                    probe.id
+                )
+            });
             abort_code = EXIT_ABORTED_XID;
         }
         results.push(record);
@@ -1361,11 +1505,16 @@ pub(crate) fn run_with_deps(
                 report.runner.xid_guard_summary =
                     format!("{}: final scan failed: {}", guard.backend, err);
                 let backend = guard.backend.clone();
+                let reason = if guard.uses_windows_event_log() {
+                    format!("final Windows Event Log scan failed: {err}")
+                } else {
+                    format!("final kernel log scan failed: {err}")
+                };
                 return emit(
                     &mut report,
                     &backend,
                     "XID_GUARD_FAILED",
-                    Some(format!("final kernel log scan failed: {err}")),
+                    Some(reason),
                     EXIT_PREFLIGHT,
                 );
             }
@@ -1378,18 +1527,28 @@ pub(crate) fn run_with_deps(
                         line: line.clone(),
                     });
                 }
-                report.runner.xid_guard_summary =
-                    format!("{}: final Xid hit ({} lines)", guard.backend, hits.len());
+                let windows_guard = guard.uses_windows_event_log();
+                report.runner.xid_guard_summary = if windows_guard {
+                    format!(
+                        "{}: final GPU event hit ({} lines)",
+                        guard.backend,
+                        hits.len()
+                    )
+                } else {
+                    format!("{}: final Xid hit ({} lines)", guard.backend, hits.len())
+                };
                 let backend = guard.backend.clone();
+                let reason = if windows_guard {
+                    "Windows Event Log TDR/FECS event detected in final scan"
+                } else {
+                    "Xid / PMU has halted / RESET_REQUIRED detected in final \
+                     kernel log scan"
+                };
                 return emit(
                     &mut report,
                     &backend,
                     "ABORTED_XID",
-                    Some(
-                        "Xid / PMU has halted / RESET_REQUIRED detected in final \
-                         kernel log scan"
-                            .to_string(),
-                    ),
+                    Some(reason.to_string()),
                     EXIT_ABORTED_XID,
                 );
             }

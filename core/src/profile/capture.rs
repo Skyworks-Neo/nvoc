@@ -25,7 +25,9 @@ pub struct CaptureContext {
     /// driver exposes no plane — the degradation is visible, never silent).
     pub volt_rails: Vec<VoltRailLimit>,
     /// TopRels GPC:XBAR ratio records (live control value per populated
-    /// relation; empty when the plane is absent — 50-series only).
+    /// relation with a ratio carrier; empty when the plane is absent or has
+    /// no ratio carrier — e.g. Windows 621.40 Ada 4060 Laptop returns 11
+    /// relation records whose payloads/live dwords are all 0).
     pub toprels_ratios: Vec<TopRelsRatioRecord>,
     /// Private ClkDomains control records (all entries, full 8-slot
     /// arrays; empty when the family is absent).
@@ -189,8 +191,9 @@ pub(crate) fn read_volt_rail_limits(target: &crate::target::GpuTarget<'_>) -> Ve
 /// control payload (melonVolt slots) is carried verbatim and applied on
 /// restore via the slot write path.
 /// Read the TopRels relation table with live control ratios as profile
-/// records. Empty when the plane is absent (non-50-series: the control GET
-/// answers -103/-1) — visible degradation, never an error.
+/// records. Empty when the plane is absent or exposes no ratio carrier (e.g.
+/// Windows 621.40 Ada returns 11 zero-payload records; GB10 control rows
+/// 3-6 carry live ratios) — visible degradation, never an error.
 /// Read the private ClkDomains control records (all entries, full
 /// 8-slot arrays). Empty when the family is absent — visible
 /// degradation, never an error.

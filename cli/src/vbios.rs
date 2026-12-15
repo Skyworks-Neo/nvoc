@@ -1,5 +1,5 @@
 //! VBIOS BIT-table parser — extracts structure from a raw NVIDIA VBIOS image
-//! read via `NvAPI_GPU_GetVbiosImage` (0xFC13EE11, escape 0x0700004F).
+//! read via `NvAPI_GPU_GetVbiosImage` (0xFC13EE11, escape 0x0700003E).
 //!
 //! Layout (validated live against a GT730/GF108 VBIOS, driver 391.35,
 //! image 122368 B — see reverse/tmp-re/vbios/gt730.rom):

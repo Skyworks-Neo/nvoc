@@ -42,6 +42,8 @@ pub struct DoctorSummary {
     pub matrix_drift: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_missing: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_summary: Option<Value>,
     pub entry_count: usize,
     pub resolved_count: usize,
     pub missing: Vec<String>,
@@ -82,6 +84,9 @@ impl DoctorSummary {
         if let Some(expected_missing) = &self.expected_missing {
             map.insert("expected_missing".to_string(), json!(expected_missing));
         }
+        if let Some(matrix_summary) = &self.matrix_summary {
+            map.insert("matrix_summary".to_string(), matrix_summary.clone());
+        }
         map.insert("entry_count".to_string(), json!(self.entry_count));
         map.insert("resolved_count".to_string(), json!(self.resolved_count));
         map.insert("missing".to_string(), json!(self.missing));
@@ -90,12 +95,26 @@ impl DoctorSummary {
 }
 
 /// Top-level `doctor_interfaces` report block (`rc` + [`DoctorSummary`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Platform-aware gate fields and matrix_summary are optional so reports
+/// produced by older binaries still deserialize.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DoctorInterfaces {
     pub rc: Option<i32>,
     pub all_resolved: Option<Value>,
     pub interface_version: Option<Value>,
     pub load_error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_expected_resolved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_drift: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_missing: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_summary: Option<Value>,
     pub entry_count: usize,
     pub resolved_count: usize,
     pub missing: Vec<String>,
@@ -109,6 +128,12 @@ impl DoctorInterfaces {
             all_resolved: summary.all_resolved.clone(),
             interface_version: summary.interface_version.clone(),
             load_error: summary.load_error.clone(),
+            platform: summary.platform.clone(),
+            compat_ok: summary.compat_ok,
+            all_expected_resolved: summary.all_expected_resolved,
+            matrix_drift: summary.matrix_drift,
+            expected_missing: summary.expected_missing.clone(),
+            matrix_summary: summary.matrix_summary.clone(),
             entry_count: summary.entry_count,
             resolved_count: summary.resolved_count,
             missing: summary.missing.clone(),
@@ -121,11 +146,12 @@ impl DoctorInterfaces {
             all_resolved: self.all_resolved.clone(),
             interface_version: self.interface_version.clone(),
             load_error: self.load_error.clone(),
-            platform: None,
-            compat_ok: None,
-            all_expected_resolved: None,
-            matrix_drift: None,
-            expected_missing: None,
+            platform: self.platform.clone(),
+            compat_ok: self.compat_ok,
+            all_expected_resolved: self.all_expected_resolved,
+            matrix_drift: self.matrix_drift,
+            expected_missing: self.expected_missing.clone(),
+            matrix_summary: self.matrix_summary.clone(),
             entry_count: self.entry_count,
             resolved_count: self.resolved_count,
             missing: self.missing.clone(),
@@ -427,6 +453,7 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
             all_expected_resolved: None,
             matrix_drift: None,
             expected_missing: None,
+            matrix_summary: None,
             entry_count: 0,
             resolved_count: 0,
             missing: vec!["<doctor output not a JSON object>".to_string()],
@@ -481,6 +508,10 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
         all_expected_resolved: root.get("all_expected_resolved").and_then(Value::as_bool),
         matrix_drift: root.get("matrix_drift").and_then(Value::as_bool),
         expected_missing,
+        matrix_summary: root
+            .get("matrix_summary")
+            .filter(|value| !value.is_null())
+            .cloned(),
         entry_count: entries.len(),
         resolved_count,
         missing,
@@ -891,6 +922,47 @@ pub fn make_not_run_record(probe: &ProbeCatalogEntry, reason: &str) -> ProbeReco
     }
 }
 
+/// Build an `UNSUPPORTED` record for a probe skipped before spawning because
+/// the runtime environment cannot satisfy its precondition (e.g. `get-edid`
+/// after a successful empty display enumeration). No child process is run.
+pub fn make_capability_skip_record(
+    probe: &ProbeCatalogEntry,
+    resolved_args: &[String],
+    status: &str,
+    reason: &str,
+) -> ProbeRecord {
+    ProbeRecord {
+        id: probe.id.clone(),
+        family: probe.family.clone(),
+        command: probe.command.clone(),
+        args: resolved_args.to_vec(),
+        catalog_args: probe.args.clone(),
+        mode: probe.mode.clone(),
+        backend: probe.backend.clone(),
+        needs_gpu: probe.needs_gpu,
+        nvapi_api: probe.nvapi_api.clone(),
+        nvapi_id: probe.nvapi_id.clone(),
+        sanity: probe.sanity.clone(),
+        notes: probe.notes.clone(),
+        notes_basis: probe.notes_basis.clone(),
+        invocation: Vec::new(),
+        rc: None,
+        ok: Some(false),
+        status: status.to_string(),
+        error: Some(reason.to_string()),
+        selected_fields: Value::Object(Map::new()),
+        elapsed_ms: 0,
+        timed_out: false,
+        verdict: "UNSUPPORTED".to_string(),
+        verdict_reason: format!("clean capability refusal: {reason}"),
+        xid_check: XidCheck::default(),
+        stdout_preview: String::new(),
+        stderr_preview: String::new(),
+        results_count: None,
+        doctor_summary: None,
+    }
+}
+
 /// Evaluate one probe execution into a complete [`ProbeRecord`].
 pub fn evaluate_probe(
     probe: &ProbeCatalogEntry,
@@ -1122,6 +1194,18 @@ pub fn evaluate_probe(
     }
 
     if value_is_empty(output) {
+        // A successful empty `get-display-list` is the legitimate hybrid-dGPU
+        // answer (the internal display is driven by another GPU). Treat it as
+        // an explained OK rather than a generic EMPTY anomaly.
+        if probe.command == "get-display-list"
+            && matches!(output, Value::Array(items) if items.is_empty())
+        {
+            record.verdict = "OK".to_string();
+            record.verdict_reason =
+                "completed rc=0 (display enumeration succeeded; no NVIDIA-connected display)"
+                    .to_string();
+            return record;
+        }
         let (verdict, reason) = empty_output_verdict(probe, "null / [] / {}");
         record.verdict = verdict;
         record.verdict_reason = reason;

@@ -17,18 +17,19 @@ use nvoc_core::{
     QueryAutoBoost, QueryClockOffset, QueryDisplays, QueryDomainVfpPoints, QueryEdid, QueryFanInfo,
     QueryGpuInfo, QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
     QueryNvapiBarInfo, QueryNvapiBoostLocks, QueryNvapiClkDomainFreqDetail,
-    QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum, QueryNvapiClkDomains,
-    QueryNvapiClkVfControl, QueryNvapiClkVfPoints, QueryNvapiCompactThermalPolicies,
-    QueryNvapiComputeCaps, QueryNvapiCoolerInfo, QueryNvapiCoreVoltageControl, QueryNvapiDNotifier,
-    QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit, QueryNvapiI2cRead,
-    QueryNvapiOcScannerIncomplete, QueryNvapiPStateLevels, QueryNvapiPStateLockStatus,
-    QueryNvapiPmgrVoltageArbiter, QueryNvapiPowerCeiling, QueryNvapiPowerChannels,
-    QueryNvapiPowerCommand, QueryNvapiPstates20Private, QueryNvapiRatedTdp,
-    QueryNvapiRegisterThermals, QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies,
-    QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange, QueryNvapiThermalChannels,
-    QueryNvapiThermalInputs, QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings,
-    QueryNvapiThermalSim, QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices,
-    QueryNvapiVoltRails, QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
+    QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum,
+    QueryNvapiClkDomains, QueryNvapiClkVfControl, QueryNvapiClkVfPoints,
+    QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
+    QueryNvapiCoreVoltageControl, QueryNvapiDNotifier, QueryNvapiFanPolicyInfo,
+    QueryNvapiFramerateLimit, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
+    QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
+    QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
+    QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
+    QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex,
+    QueryNvapiTgpWattRange, QueryNvapiThermalChannels, QueryNvapiThermalInputs,
+    QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings, QueryNvapiThermalSim,
+    QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
+    QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
     QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
     QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosOverrideStatus,
     QueryVbiosSecurityInfo, QueryVbiosStatusString, QueryVbiosVersion, QueryViolationStatus,
@@ -882,7 +883,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new("get-info", Group::Info, "Read NVAPI GPU identity and capability information")
                 },
             ),
-            (Command::GetFanPolicyInfo, CommandSpec::new("get-legacy-fan-policy", Group::Fan, "Read fan-policy capabilities (ClientFanPoliciesGetInfo NDA 0x52B76D12: V2 raw block on modern drivers; legacy V1 decoded on R391-era — policy list + active marker + flag bits, no curve points)")),
+            (Command::GetFanPolicyInfo, CommandSpec::new("get-legacy-fan-policy", Group::Fan, "Read fan-policy capabilities (ClientFanPoliciesGetInfo NDA 0x52B76D12: V2 raw block on modern drivers; legacy V1 decoded on older drivers including R391-era and legacy Windows/Turing fallback — policy list + active marker + flag bits, no curve points)")),
             (
                 Command::GetLegacyGpcRailOvervoltLimit,
                 CommandSpec {
@@ -1092,7 +1093,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     options: Box::leak(Box::new(["out", "dump", "verbose", "input"])),
                     formatter: Some(output::format_maxwell_vftable_output),
-                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700004F) on Windows, or the pci-sysfs ROM (root) on Linux. Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
+                    ..CommandSpec::new("get-vbios", Group::Info, "Read and decode a VBIOS image. -i/--input <file> parses a local ROM dump OFFLINE (no GPU/NvAPI needed — works on Linux); without it the live image is read via NvAPI_GPU_GetVbiosImage (0xFC13EE11, escape 0x0700003E) on Windows, or the pci-sysfs ROM (root) on Linux. Live: --out <file> writes the raw image; --dump prints the full BIT token table + Fermi-model raw blocks. Both modes: --verbose runs the full detail decoder — Pascal+ Virtual P-State ladder + profiles + footers, Maxwell/Kepler GPU Boost 2.0 ladder (BIT 'P'+0x34), power/thermal/fan tables, DCB display map + pointer subtables (I2C PMGR ports/GPIO named lines/EXTDEV devices/CONN), BIT 'P' v2 power budget/sense/base-clock, BIT token directory with 'M'/'I'/'C'/'d' tables, memory tables, falcon ucode inventory + FWSEC DMEM interface/FRTS mapper, board identity, plus the structural layer (PCIR/EFI header details) (PCI/NPDS image chain, per-family power policy/channels, rail/VFE voltage limits, clock ranges, fan tables; GB20x SHA384 object-directory integrity and override profiles). --verbose merges the retired --enable-detail-parser / --maxwell-vftable-decode")
                 },
             ),
             (
@@ -1145,7 +1146,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new(
                         "nvapi-audit",
                         Group::Info,
-                        "Deterministic, read-only NVAPI compatibility audit for one GPU generation: runs the hard-whitelisted catalog of read-only nvoc-cli probes (62 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with kernel-log reset/fault marker and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: no GPU target discovery, ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id (default 0xF0100). Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
+                        "Deterministic, read-only NVAPI compatibility audit for one GPU generation: runs the hard-whitelisted catalog of read-only nvoc-cli probes (62 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with Linux kernel-log reset/fault markers or Windows Event Log nvlddmkm TDR/FECS events and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: no GPU target discovery, ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id (default 0xF0100). Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
                     )
                 },
             ),
@@ -5144,7 +5145,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
         "no-xid-check" => Arg::new("no-xid-check")
             .long("no-xid-check")
             .action(ArgAction::SetTrue)
-            .help("nvapi-audit: disable kernel-log fault guard (Linux non-root fallback when journalctl/dmesg are unreadable); CLI output is still scanned for reset markers"),
+            .help("nvapi-audit: disable the Linux kernel-log or Windows Event Log fault guard (Linux non-root fallback when journalctl/dmesg are unreadable); CLI output is still scanned for reset markers"),
         "skip-identity" => Arg::new("skip-identity")
             .long("skip-identity")
             .action(ArgAction::SetTrue)
@@ -6922,8 +6923,10 @@ fn execute_target(
             let mut entries = Vec::new();
             let mut active = 0usize;
             use nvoc_core::PerfLimitId;
-            // Field numbering 1..7 follows the seeded id order (0..6). The
-            // Display names mirror the limit variants (Gpu -> "GpuUpperbound").
+            // `id` is the human-facing field position 1..7 (kept for
+            // compatibility); `perf_limit_id` is the raw API/handler enum
+            // value 0..6 matching get-boost-locks and PerfClientLimits.
+            // The Display names mirror the limit variants (Gpu -> "GpuUpperbound").
             // `domain` is DERIVED from the limit id (0/1 = GPU pair, 2/3 =
             // Memory pair — the id already encodes the plane); the raw
             // clock_id field is NOT shown: on GET the driver does not echo a
@@ -6973,6 +6976,7 @@ fn execute_target(
                 }
                 entries.push(json!({
                     "id": field_id,
+                    "perf_limit_id": limit.repr(),
                     "limit": limit,
                     "display": display,
                     "domain": domain,
@@ -7014,17 +7018,32 @@ fn execute_target(
             }))
         }
         Command::GetFramerateLimit => {
-            let fps = run(target, QueryNvapiFramerateLimit)?.output;
+            let probe = run(target, QueryNvapiFramerateLimit)?.output;
             // AB parity: IsFramerateLimitControlSupported gates the limiter UI
-            // on the DRS setting answering at all — drivers without the legacy
-            // FRL surface report SettingNotFound on Set/GetSetting (-160).
-            let supported = nvoc_core::framerate_limit_supported().unwrap_or(false);
-            Ok(json!({
+            // on the DRS setting answering at all. Preserve the raw status:
+            // 621.40 GetSetting handler 0x1803C6060 blacklists 0x10834FEE
+            // (table 1 index 96 flag 1) and returns -160 SETTING_NOT_FOUND;
+            // the allowed 0x1057EB71 path (index 94 flag 0) is unproved and
+            // intentionally not used here.
+            let supported = probe.status_code == 0;
+            let mut out = json!({
                 "supported": supported,
-                "fps": fps,
+                "status_code": probe.status_code,
+                "status_name": nvoc_core::nvapi_status_name(probe.status_code),
+                "fps": probe.fps,
                 "drs_setting_id": "0x10834FEE",
-                "unset": fps.is_none(),
-            }))
+                "unset": probe.fps.is_none(),
+            });
+            if !supported {
+                out["note"] = json!(if probe.status_code == -160 {
+                    "legacy DRS setting 0x10834FEE is blacklisted by this driver \
+                     (GetSetting -160 NVAPI_SETTING_NOT_FOUND); the allowed 0x1057EB71 \
+                     replacement path is unproved and not used"
+                } else {
+                    "DRS GetSetting refused the legacy framerate-limit setting; raw status preserved"
+                });
+            }
+            Ok(out)
         }
         Command::SetFramerateLimit => {
             let force = invocation.options.contains_key("force");
@@ -7079,8 +7098,10 @@ fn execute_target(
                             break;
                         }
                         Err(e) => {
-                            // NACK / per-address failure = no device at this
-                            // port (only an unavailable API is a scan failure).
+                            // Only an unavailable API is a scan failure. Any
+                            // other error is a failed probe: the DLL collapses
+                            // RM -19 (NACK-like) and unmapped defaults to
+                            // generic -1, so this is NOT proof of no device.
                             probe_errors += 1;
                             last_probe_error = Some(e.to_string());
                         }
@@ -7108,8 +7129,10 @@ fn execute_target(
                 });
                 if responding.is_empty() {
                     out["note"] = json!(
-                        "no port answered (per-port probes failed with non-NACK or NACK errors); \
-                         this is a scan result, not an unimplemented-API success"
+                        "no successful read from any probed port (probes failed with generic \
+                         NVAPI errors; NACK and other DLL/RM errors are not distinguishable); \
+                         this is a scan result, not proof of no device and not an \
+                         unimplemented-API success"
                     );
                     if let Some(err) = &last_probe_error {
                         out["last_probe_error"] = json!(err);
@@ -7141,10 +7164,12 @@ fn execute_target(
                 let mut last_probe_error: Option<String> = None;
                 for address in start..=end {
                     tx.address = address as u8;
-                    // A NACK surfaces as Err — that's the "no device here"
-                    // outcome, not a scan failure. An unimplemented/unsupported
-                    // transport (NoImplementation/NotSupported) is different:
-                    // never report that as ok:true count:0.
+                    // Any Err is a failed read — the DLL collapses RM -19
+                    // (NACK-like) and unmapped defaults to generic -1, so a
+                    // failure is "no successful read (NACK or DLL/driver
+                    // error)", not proof of no device. An unimplemented/
+                    // unsupported transport (NoImplementation/NotSupported) is
+                    // different: never report that as ok:true count:0.
                     match run(target, QueryNvapiI2cRead(tx.clone())) {
                         Ok(report) => {
                             let first = report.output.first().copied().unwrap_or(0xFF);
@@ -7184,8 +7209,10 @@ fn execute_target(
                 });
                 if responding.is_empty() {
                     out["note"] = json!(
-                        "no slave answered (per-address probes failed with NACK/error); \
-                         this is a completed scan, not an unimplemented-API success"
+                        "no successful read from any probed address (probes failed with \
+                         generic NVAPI errors; NACK and other DLL/RM errors are not \
+                         distinguishable); this is a completed scan, not proof of no device \
+                         and not an unimplemented-API success"
                     );
                     if let Some(err) = &last_probe_error {
                         out["last_probe_error"] = json!(err);
@@ -7442,8 +7469,9 @@ fn execute_target(
                     // (2070 desktop observed), not physical RPM; the duty
                     // percent is the cross-checkable observable.
                     let coolers = run(target, QueryNvapiCoolerInfo)?.output;
-                    Ok(json!({
-                        "count": coolers.len(),
+                    let count = coolers.len();
+                    let mut value = json!({
+                        "count": count,
                         "coolers": coolers.iter().map(|c| json!({
                             "index": c.index,
                             "type": c.cooler_type,
@@ -7460,7 +7488,13 @@ fn execute_target(
                             "control_policy": c.control_policy,
                             "default_policy": c.default_policy,
                         })).collect::<Vec<_>>(),
-                    }))
+                    });
+                    if count == 0 {
+                        value["note"] = json!(
+                            "NVAPI exposed no fan coolers (FanCoolerGetInfo presence mask 0); common on EC-managed laptop fans or fanless/SoC GPUs — this is the NVAPI-visible count, not proof of physical fan absence"
+                        );
+                    }
+                    Ok(value)
                 }
                 BackendAdapter::Nvml => {
                     let fan = run(target, QueryFanInfo)?.output;
@@ -7958,13 +7992,14 @@ fn execute_target(
             let ranges = run(target, QueryLegacyCoreOvervoltRanges)?.output;
             let value = legacy_core_overvolt_ranges_json(&ranges, pstate_filter);
             if value.as_array().is_some_and(Vec::is_empty) {
-                // An empty rc=0 array reads like a silent success. On GB10 the
-                // Pstates20 baseVoltage table exposes no Core/GPC entries at
-                // all; emit an explicit unsupported result with a reason so
+                // An empty rc=0 array reads like a silent success. Some
+                // GPUs/drivers (GB10/GB20B, Windows 621.40 Ada) expose no
+                // Pstates20 baseVoltage Core/GPC entries; emit an explicit
+                // unsupported result with a platform-neutral reason so
                 // callers/audit can distinguish "not exposed" from "zero".
                 let reason = if ranges.is_empty() {
                     "Pstates20 baseVoltage exposes no Core/GPC overvolt range entries on this GPU \
-                     (GB10/GB20B does not expose the legacy GPC rail voltage-range table)"
+                     (the legacy GPC rail voltage-range table is not exposed by this driver)"
                 } else {
                     "no legacy Core/GPC overvolt range entry matches the requested --pstate filter"
                 };
@@ -8111,10 +8146,11 @@ fn execute_target(
                 },
             )?
             .output;
-            // Report the stamp the driver actually echoed (the base 81044
-            // tier or the extended 146840 tier; nvapi-rs validates the echo
-            // and retries the other accepted tier on -9). Never claim the
-            // requested stamp when the buffer carries a different echo.
+            // The 621.40 GetPstates20Private handler fills counts/records
+            // but does not write the stamp dword at +0 back: the buffer
+            // value is our caller-seeded candidate. It is accepted by
+            // status 0 (nvapi-rs retries the other tier on -9), not a driver
+            // echo — report it as the accepted caller-seeded tier.
             let stamp_tier = match dump.stamp {
                 81044 => "base",
                 146840 => "extended",
@@ -8127,7 +8163,8 @@ fn execute_target(
                 "stamp_requested": REQUESTED_STAMP,
                 "stamp_tier": stamp_tier,
                 "stamp_fallback_used": dump.stamp != REQUESTED_STAMP,
-                "stamp_echo_verified": matches!(dump.stamp, 81044 | 146840),
+                "stamp_tier_known": matches!(dump.stamp, 81044 | 146840),
+                "stamp_note": "621.40 GetPstates20Private handler does not write the stamp dword back; this is the caller-seeded accepted tier (status 0), not a driver echo",
                 "caps_editable": dump.caps_editable,
                 "flags_raw": dump.flags_raw,
                 "num_pstates": dump.num_pstates,
@@ -8909,22 +8946,28 @@ fn execute_target(
                         resolved_tgp_index == Some(c.index),
                     )
                 }).collect::<Vec<_>>(),
-                "nvvdd_ocp": snap.nvvdd_ocp.map(|c| json!({
-                    "index": c.index,
-                    "identity": format!("({},{})", c.policy_id, c.subtype),
-                    "default_mA": c.default_raw,
-                    "max_mA": c.max_raw,
-                    "default_A": c.default_raw as f64 / 1000.0,
-                    "max_A": c.max_raw as f64 / 1000.0,
-                })),
-                "msvdd_ocp": snap.msvdd_ocp.map(|c| json!({
-                    "index": c.index,
-                    "identity": format!("({},{})", c.policy_id, c.subtype),
-                    "default_mA": c.default_raw,
-                    "max_mA": c.max_raw,
-                    "default_A": c.default_raw as f64 / 1000.0,
-                    "max_A": c.max_raw as f64 / 1000.0,
-                })),
+                "nvvdd_ocp": snap.nvvdd_ocp.map(|c| power_ocp_summary_row(
+                    c.index,
+                    c.policy_id,
+                    c.subtype,
+                    c.default_raw,
+                    c.max_raw,
+                    c.is_current_like(),
+                    c.is_zeroed(),
+                    c.is_unbounded_sentinel(),
+                    c.accepts_write_raw(1000),
+                )),
+                "msvdd_ocp": snap.msvdd_ocp.map(|c| power_ocp_summary_row(
+                    c.index,
+                    c.policy_id,
+                    c.subtype,
+                    c.default_raw,
+                    c.max_raw,
+                    c.is_current_like(),
+                    c.is_zeroed(),
+                    c.is_unbounded_sentinel(),
+                    c.accepts_write_raw(1000),
+                )),
                 "resolved_tgp_row": resolved_tgp_index,
                 "tgp_range": tgp_range.as_ref().map(tgp_range_json),
                 "control": snap.control.map(|(values, compact)| json!({
@@ -9188,11 +9231,9 @@ fn execute_target(
                 "restore_hint": format!("set-power-control {channel} {}", out.previous),
             }))
         }
-        Command::GetBoostLocks => {
-            let Some(entries) = run(target, QueryNvapiBoostLocks)?.output else {
-                return Ok(json!({"supported": false}));
-            };
-            Ok(json!({
+        Command::GetBoostLocks => match run(target, QueryNvapiBoostLocks)?.output {
+            nvoc_core::BoostLockProbe::Entries(entries) => Ok(json!({
+                "supported": true,
                 "entries": entries.iter().map(|e| json!({
                     "id": e.id,
                     "mode": e.mode,
@@ -9201,8 +9242,13 @@ fn execute_target(
                     "voltage_lock": e.is_voltage_lock(),
                 })).collect::<Vec<_>>(),
                 "hint": "id0/1+mode2 = clock-range lock (kHz bounds, -lgc family); id6+mode3 = V/F voltage lock (uV); all mode 0 = unlocked",
-            }))
-        }
+            })),
+            nvoc_core::BoostLockProbe::Unsupported { status_code } => Ok(json!({
+                "supported": false,
+                "status_code": status_code,
+                "status_name": nvoc_core::nvapi_status_name(status_code),
+            })),
+        },
         Command::SetThermalInput => {
             let celsius = parse_i32_unit(&invocation.positionals[0], "c", "celsius")?;
             if celsius == 0 {
@@ -9854,10 +9900,15 @@ fn execute_target(
                 out.insert("relations".into(), json!(rows));
             }
             let Some((offset, raw)) = run(target, QueryNvapiTopRelsRatio)?.output else {
+                let has_ratio_carrier = relations
+                    .iter()
+                    .any(|(_, _, _, _, payload, live)| *payload > 1 || live.is_some_and(|r| r > 1));
                 let note = if relations_empty {
-                    "TopRels GetInfo reports no populated relation records on this GPU/driver; control read skipped because a zero-seeded GetControl response has no valid ratio"
+                    "TopRels GetInfo reports no populated relation records on this GPU/driver; control read skipped because there is no relation mask to seed"
+                } else if !has_ratio_carrier {
+                    "TopRels GetInfo reports relation records but none carries a ratio (all payloads are 0/default and the live GetControl records hold 0); no ratio to report on this GPU/driver"
                 } else {
-                    "TopRels control answers on 50-series only (Pascal/Turing -103, Ampere-only -1 live; Pascal/Turing -103)"
+                    "TopRels ratio not readable on this GPU/driver (no sane GetControl ratio retained; Pascal/Turing control paths return -103)"
                 };
                 out.insert("control".into(), json!({"supported": false, "note": note}));
                 return Ok(Value::Object(out));
@@ -11334,13 +11385,54 @@ fn execute_target(
         )),
         Command::GetVbios => {
             // NvAPI_GPU_GetVbiosImage routes through the WDDM/TCC kernel
-            // escape 0x0700004F on Windows. On Linux the RM has NO
+            // escape 0x0700003E on Windows. On Linux the RM has NO
             // implementation for it (libnvidia-api carries the QI but the
             // control behind it is not implemented in GSP-RM) — the image
             // comes from pci-sysfs instead (root; the same dump channel
             // set-vbios-payload uses).
-            let security_flags = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
-            let status_string = run(target, QueryVbiosStatusString).ok().map(|r| r.output);
+            let security_info = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
+            let security_flags = security_info.map(|s| s.flags);
+            let status_string_raw = run(target, QueryVbiosStatusString).ok().map(|r| r.output);
+            let status_sentinel = status_string_raw
+                .as_deref()
+                .is_some_and(vbios_status_string_is_sentinel);
+            let status_string = status_string_raw.clone().filter(|_| !status_sentinel);
+            let attach_vbios_meta = |value: &mut Value| {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "security_flags".into(),
+                        json!(security_flags.map(|f| format!("{:#010x}", f))),
+                    );
+                    obj.insert(
+                        "security_decoded".into(),
+                        match security_info {
+                            Some(s) => json!({
+                                "status": s.status,
+                                "mode": s.mode,
+                                "day": s.day,
+                                "month": s.month,
+                                "year": s.year,
+                                "date": s.date_string(),
+                            }),
+                            None => Value::Null,
+                        },
+                    );
+                    obj.insert("status_string".into(), json!(status_string));
+                    obj.insert("status_string_raw".into(), json!(status_string_raw));
+                    obj.insert(
+                        "status_string_known_sentinel".into(),
+                        json!(status_sentinel),
+                    );
+                    if status_sentinel {
+                        obj.insert(
+                            "status_string_note".into(),
+                            json!(
+                                "GetVbiosStatusString handler switches on its first argument as a VBIOS status enum; passing the GPU handle hits the default \"Unexpected value \" sentinel (621.40 API contract/implementation quirk)"
+                            ),
+                        );
+                    }
+                }
+            };
             // Brief output by default (version, size, BIT location); --dump
             // prints the full structural dump (BIT token table + Fermi-model
             // raw blocks); --out <file> writes the raw image.
@@ -11407,9 +11499,8 @@ fn execute_target(
                         "source": linux_bdf.as_ref().map_or("nvapi", |_| "sysfs-rom"),
                         "bdf": linux_bdf,
                         "bit_offset": find_bit_signature(&image),
-                        "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
-                        "status_string": status_string,
                     });
+                    attach_vbios_meta(&mut value);
                     attach_readout(&mut value);
                     if detail {
                         value["detail"] = decode_vbios_detail(&image)?;
@@ -11435,9 +11526,8 @@ fn execute_target(
                             "boot_magic": format!("{:02x} {:02x}", image[0], image[1]),
                             "bit": bit_summary.as_ref().map(|s| s.to_json()),
                             "fermi_model": fermi_model,
-                            "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
-                            "status_string": status_string,
                         });
+                        attach_vbios_meta(&mut value);
                         attach_readout(&mut value);
                         Ok(value)
                     } else {
@@ -11454,9 +11544,8 @@ fn execute_target(
                             "bit_offset": bit.as_ref().map(|s| s.bit_offset),
                             "bit_tokens": bit.as_ref().map(|s| s.tokens.len()),
                             "perf_table_layout": perf_layout.map(|b| format!("{:#04x}", b)),
-                            "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
-                            "status_string": status_string,
                         });
+                        attach_vbios_meta(&mut value);
                         attach_readout(&mut value);
                         Ok(value)
                     }
@@ -11499,8 +11588,9 @@ fn execute_target(
                              MEASURE_FREQ (RM 0x20809006)"
                         } else {
                             "driver refused the counter-based MEASURE_FREQ detail read for this \
-                             domain (not measurable or unsupported); try the no-argument direct \
-                             MEASURE path"
+                             domain (RM 0x20809018; not measurable or unsupported); the \
+                             no-argument path measures via direct MEASURE_FREQ (RM 0x20809006) first \
+                             and only falls back to per-domain V1/V2 counter reads if direct yields nothing"
                         };
                         json!({
                             "supported": false,
@@ -11528,14 +11618,46 @@ fn execute_target(
                 .iter()
                 .filter_map(|&bit| record_bit_to_measure_domain(bit))
                 .collect();
-            let freqs = run(
-                target,
-                QueryNvapiClkDomainFreqsBatch {
-                    domains: domains.clone(),
-                },
-            )?
-            .output;
-            // Legal-frequency enumeration (FreqsEnum 0x40BDDDB36, MHz):
+            // Direct one-call MEASURE_FREQ pre-pass (ID 0x527FC458, stamp
+            // 0x1000C, RM 0x20809006; read-only, safe on GB10/SoC):
+            // - The multi-entry V3 counter batch is disabled/removed from
+            //   nvapi-rs: its handler has no arch gate, forwards raw per-entry
+            //   domains to RM 0x20809018 and is tied to RM stalls/TDRs
+            //   (621.40 Ada rejects domain>=3 with -1 and poisons later
+            //   in-process measure calls with -104).
+            // - On GB10 this is the mandated safe path and leaves RM
+            //   0x20809018 untouched.
+            let mut direct_freqs: Vec<Value> = Vec::new();
+            let mut direct_bits: Vec<u32> = Vec::new();
+            for &bit in &domains {
+                let direct = run(target, QueryNvapiClkDomainFreqDirect { domain_bit: bit })
+                    .ok()
+                    .and_then(|report| report.output)
+                    .filter(|d| d.freq_khz > 0);
+                if let Some(d) = direct {
+                    direct_bits.push(bit);
+                    direct_freqs.push(json!({
+                        "domain_bit": bit,
+                        "domain": format!("{:?}", d.domain),
+                        "freq_mhz": (d.freq_khz as f64).round() / 1000.0,
+                    }));
+                }
+            }
+            nvoc_core::clear_status_error();
+            // Only invoke the legacy per-domain V1/V2 counter fallback
+            // wrapper when direct yielded nothing (unsupported on this GPU).
+            let freqs = if direct_freqs.is_empty() && !domains.is_empty() {
+                run(
+                    target,
+                    QueryNvapiClkDomainFreqsBatch {
+                        domains: domains.clone(),
+                    },
+                )?
+                .output
+            } else {
+                None
+            };
+            // Legal-frequency enumeration (FreqsEnum 0x40BDDB36, MHz):
             // ≤7 points = the domain's pstate-bin table; ≥8 points = the
             // full legal range on the domain's minimum granularity (tracks
             // applied OC). The documented selector window is 0..=9 (the
@@ -11583,28 +11705,83 @@ fn execute_target(
                     }
                 })
                 .collect();
-            Ok(match freqs {
-                Some(fs) => {
-                    // readability census: requested domains that don't come
-                    // back were skipped by the per-domain fallback (the
-                    // driver refuses their measure — e.g. Pascal gpc/xbar)
-                    let returned: Vec<u32> = fs.iter().map(|f| f.domain as u32).collect();
-                    let skipped: Vec<String> = domains
-                        .iter()
-                        .filter(|b| !returned.contains(b))
-                        .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
-                        .collect();
-                    json!({
-                        "freqs": fs.iter().map(|f| json!({
-                            "domain_bit": f.domain as u32,
-                            "domain": format!("{:?}", f.domain),
-                            "freq_mhz": (f.freq_mhz * 1000.0).round() / 1000.0,
-                        })).collect::<Vec<_>>(),
-                        "skipped_unreadable": skipped,
+            // The direct pass, FreqsEnum sweep, and batch fallback may leave
+            // an unrelated shared status error behind; clear it so the
+            // explained supported:false refusal (or measured result) does not
+            // inherit a stale last_error from an optional enrichment read.
+            nvoc_core::clear_status_error();
+            Ok(if domains.is_empty() {
+                json!({
+                    "supported": false,
+                    "freqs": [],
+                    "skipped_unreadable": [],
+                    "freq_ranges": freq_ranges,
+                    "reason": "no controllable clock domains mapped to the \
+                               MEASURE_FREQ universe; nothing to measure",
+                })
+            } else if !direct_freqs.is_empty() {
+                let direct_skipped: Vec<String> = domains
+                    .iter()
+                    .filter(|b| !direct_bits.contains(b))
+                    .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
+                    .collect();
+                json!({
+                    "supported": true,
+                    "source": "direct_measure",
+                    "freqs": direct_freqs,
+                    "skipped_unreadable": direct_skipped,
+                    "freq_ranges": freq_ranges,
+                    "reason": "measured via direct MEASURE_FREQ (0x527FC458, \
+                               RM 0x20809006); counter batch not needed",
+                })
+            } else {
+                let skipped_all: Vec<String> = domains
+                    .iter()
+                    .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
+                    .collect();
+                match freqs {
+                    Some(fs) => {
+                        // readability census: requested domains that don't
+                        // come back were skipped by the per-domain fallback
+                        // (the driver refuses their measure — e.g. Pascal
+                        // gpc/xbar)
+                        let returned: Vec<u32> = fs.iter().map(|f| f.domain as u32).collect();
+                        let skipped: Vec<String> = domains
+                            .iter()
+                            .filter(|b| !returned.contains(b))
+                            .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
+                            .collect();
+                        if fs.is_empty() || skipped.len() == domains.len() {
+                            json!({
+                                "supported": false,
+                                "freqs": [],
+                                "skipped_unreadable": skipped,
+                                "freq_ranges": freq_ranges,
+                                "reason": "MEASURE_FREQ returned no frequencies: direct \
+                                           MEASURE_FREQ yielded none and the counter-based \
+                                           batch/per-domain reads returned none",
+                            })
+                        } else {
+                            json!({
+                                "freqs": fs.iter().map(|f| json!({
+                                    "domain_bit": f.domain as u32,
+                                    "domain": format!("{:?}", f.domain),
+                                    "freq_mhz": (f.freq_mhz * 1000.0).round() / 1000.0,
+                                })).collect::<Vec<_>>(),
+                                "skipped_unreadable": skipped,
+                                "freq_ranges": freq_ranges,
+                            })
+                        }
+                    }
+                    None => json!({
+                        "supported": false,
+                        "freqs": [],
+                        "skipped_unreadable": skipped_all,
                         "freq_ranges": freq_ranges,
-                    })
+                        "reason": "MEASURE_FREQ returned no frequencies: direct MEASURE_FREQ \
+                                   yielded none and the counter batch returned no result",
+                    }),
                 }
-                None => json!({"supported": false, "freq_ranges": freq_ranges}),
             })
         }
         Command::SetPrivateVftablePointOffset => {
@@ -15760,7 +15937,7 @@ fn set_fan_percent(
                     "applied": false,
                     "supported": false,
                     "fan_indices": [],
-                    "reason": "NVML reports no controllable fans on this GPU (fanless / integrated SoC)",
+                    "reason": "NVML reports no controllable fans on this GPU (fanless / integrated SoC or EC-managed mobile GPU)",
                 }));
             }
             for fan_index in &fan_indices {
@@ -15871,7 +16048,7 @@ fn reset_fan(
                     "applied": false,
                     "supported": false,
                     "fan_indices": [],
-                    "reason": "NVML reports no controllable fans on this GPU (fanless / integrated SoC)",
+                    "reason": "NVML reports no controllable fans on this GPU (fanless / integrated SoC or EC-managed mobile GPU)",
                 }));
             }
             for fan_index in &fan_indices {
@@ -15898,7 +16075,7 @@ fn resolve_nvml_fan_indices(raw: &str, fan_count: u32) -> CliResult<Vec<u32>> {
     let index = parse_u32(raw, "fan")?;
     if index >= fan_count {
         let detail = if fan_count == 0 {
-            "NVML reports no controllable fans on this GPU (fanless / integrated SoC)"
+            "NVML reports no controllable fans on this GPU (fanless / integrated SoC or EC-managed mobile GPU)"
         } else {
             "valid fan indices start at 0"
         };
@@ -16679,7 +16856,7 @@ fn parse_clk_domain_write(raw: &str) -> CliResult<u32> {
         "msd" => Ok(5),
         // DISP record bit is 7 (NOT RTSS 6): live-certified by driving a
         // slot-1 voltage offset into the bit-7 record and observing the
-        // display clock respond; FreqsEnum (0x40BDDDB36) independently
+        // display clock respond; FreqsEnum (0x40BDDB36) independently
         // serves Disp at selector 7 and rejects 6 — the two universes
         // AGREE on disp here.
         "disp" | "display" => Ok(7),
@@ -16956,7 +17133,7 @@ fn parse_clk_domain_table(trimmed: &str) -> CliResult<u32> {
     }
 }
 
-/// FreqsEnum (0x40BDDDB36) selector → domain label — its OWN universe,
+/// FreqsEnum (0x40BDDB36) selector → domain label — its OWN universe,
 /// cross-certified 2026-09-06 against the returned frequency-point tables
 /// on TU116/462.96: 0=Gpc (141 pts 30..2130 step15), 1=Xbar (135 pts),
 /// 2=M (mem pstates [405,810,5001,5751,6001]), 3=Sys (142 pts), 4=Hub
@@ -17830,6 +18007,78 @@ fn tgp_range_json(range: &nvoc_core::TgpWattRangeInfo) -> Value {
     })
 }
 
+/// Compact OCP summary entry for `get-pwr-cur-info`'s top-level
+/// `nvvdd_ocp`/`msvdd_ocp` fields. Uses the same sentinel taxonomy as
+/// [`power_channel_policy_row`]: raw driver values stay under `*_raw`, while
+/// sentinel values (`0`/`1_001_000`/`5_001_000`) never masquerade as
+/// `5001.0 A`/`5001000 mA` limits. `*_mA`/`*_A` become null for sentinels.
+#[allow(clippy::too_many_arguments)]
+fn power_ocp_summary_row(
+    index: u32,
+    policy_id: u32,
+    subtype: u32,
+    default_raw: u32,
+    max_raw: u32,
+    is_current_like: bool,
+    is_zeroed: bool,
+    is_unbounded_sentinel: bool,
+    accepts_write_1000: bool,
+) -> Value {
+    let default_sentinel = power_raw_is_sentinel(default_raw);
+    let max_sentinel = power_raw_is_sentinel(max_raw);
+    let default_ma = (!default_sentinel).then_some(default_raw);
+    let max_ma = (!max_sentinel).then_some(max_raw);
+    let default_a = default_ma.map(|raw| raw as f64 / 1000.0);
+    let max_a = max_ma.map(|raw| raw as f64 / 1000.0);
+    let unbounded = is_unbounded_sentinel || (max_sentinel && !is_zeroed);
+    let unit = if is_current_like { "A" } else { "W" };
+    let unit_kind = if is_current_like { "current" } else { "power" };
+    let display = if is_zeroed {
+        format!("zeroed row (not instantiated): default {default_raw} raw / max {max_raw} raw")
+    } else if is_unbounded_sentinel {
+        format!(
+            "unbounded sentinel (no real limit): default {default_raw} raw (sentinel) / \
+             max {max_raw} raw (sentinel/unbounded)"
+        )
+    } else {
+        format!(
+            "default {:.3} {unit} / max {:.3} {unit}",
+            default_raw as f64 / 1000.0,
+            max_raw as f64 / 1000.0
+        )
+    };
+    let write_rule = if is_zeroed {
+        "zeroed_uninstantiated_row"
+    } else if is_current_like {
+        "current_like_ocp_envelope_1000_5001000_mA"
+    } else if is_unbounded_sentinel {
+        "unbounded_sentinel_row"
+    } else {
+        "power_row_nonzero_nonmax_driver_window_clamped"
+    };
+    json!({
+        "index": index,
+        "identity": format!("({policy_id},{subtype})"),
+        "unit": unit,
+        "unit_kind": unit_kind,
+        "is_current_like": is_current_like,
+        "is_zeroed": is_zeroed,
+        "is_unbounded_sentinel": is_unbounded_sentinel,
+        "unbounded": unbounded,
+        "default_raw": default_raw,
+        "max_raw": max_raw,
+        "default_mA": default_ma,
+        "max_mA": max_ma,
+        "default_A": default_a,
+        "max_A": max_a,
+        "default_is_sentinel": default_sentinel,
+        "max_is_sentinel": max_sentinel,
+        "accepts_write_raw_1000": accepts_write_1000,
+        "write_rule": write_rule,
+        "display": display,
+    })
+}
+
 /// Render one PowerChannels policy row using the nvapi-rs
 /// `PowerChannelPolicy` classifications (passed in as booleans so this view is
 /// pure and testable without constructing the foreign type):
@@ -18175,7 +18424,8 @@ fn linux_sysfs_pci_attrs(_target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Op
 }
 
 /// True when an NVAPI error indicates the interface/implementation is absent
-/// rather than a per-address NACK from an implemented I2C bus.
+/// rather than a generic per-address read failure (the DLL collapses RM -19
+/// and unmapped defaults to -1, so a failure is not provably NACK).
 fn error_is_nvapi_unavailable(err: &nvoc_core::Error) -> bool {
     let text = err.to_string();
     [
@@ -18206,6 +18456,14 @@ fn parse_instance_pci_ids(instance_id: &str) -> Option<(u16, u16)> {
 /// enumerated display adapter. Returns `Ok(None)` on match, `Ok(Some(note))`
 /// when an explicit `--force` overrides a mismatch, and an error otherwise.
 #[cfg_attr(not(windows), allow(dead_code))]
+/// 621.40 `GetVbiosStatusString` treats its first argument as a VBIOS status
+/// enum; a GPU handle hits the default branch and returns `"Unexpected value "`.
+/// Recognize the exact trailing-space sentinel (and bare variant) without
+/// normalizing legitimate enum strings such as `"OK "`.
+fn vbios_status_string_is_sentinel(s: &str) -> bool {
+    s.trim_end() == "Unexpected value"
+}
+
 fn validate_vbios_image_adapter_identity(
     image_vendor: u16,
     image_device: u16,
@@ -20449,6 +20707,15 @@ mod fixer_regression_tests {
     }
 
     #[test]
+    fn vbios_status_sentinel_detection() {
+        assert!(vbios_status_string_is_sentinel("Unexpected value "));
+        assert!(vbios_status_string_is_sentinel("Unexpected value"));
+        assert!(!vbios_status_string_is_sentinel("OK "));
+        assert!(!vbios_status_string_is_sentinel("EXPIRED "));
+        assert!(!vbios_status_string_is_sentinel(""));
+    }
+
+    #[test]
     fn vbios_image_adapter_identity_validation() {
         let adapter = r"PCI\VEN_10DE&DEV_1F02&SUBSYS_12345678&BUS_01&DEV_00&FUNC_0\abcdef";
         assert_eq!(parse_instance_pci_ids(adapter), Some((0x10DE, 0x1F02)));
@@ -20547,7 +20814,7 @@ mod fixer_regression_tests {
         assert_eq!(tx.length, 4096);
         assert_eq!(tx.speed_khz, 400);
         assert_eq!(tx.display_mask, 1);
-        // scan modes classify unavailable APIs separately from NACKs.
+        // scan modes classify unavailable APIs separately from generic read failures.
         assert!(error_is_nvapi_unavailable(&nvoc_core::Error::Custom(
             "NVAPI_NO_IMPLEMENTATION (-3)".to_string()
         )));
@@ -20943,6 +21210,33 @@ mod fixer_regression_tests {
         let populated = dnotifier_levels_json(&levels, Some(2), true);
         assert_eq!(populated[0]["active"], json!(false));
         assert_eq!(populated[1]["active"], json!(true));
+    }
+    #[test]
+    fn power_ocp_summary_sanitizes_sentinels_and_keeps_raw_values() {
+        let sentinel =
+            power_ocp_summary_row(12, 14, 19, 5_001_000, 5_001_000, true, false, true, true);
+        assert_eq!(sentinel["identity"], "(14,19)");
+        assert_eq!(sentinel["default_raw"], 5_001_000);
+        assert_eq!(sentinel["max_raw"], 5_001_000);
+        assert!(sentinel["default_mA"].is_null());
+        assert!(sentinel["max_mA"].is_null());
+        assert!(sentinel["default_A"].is_null());
+        assert!(sentinel["max_A"].is_null());
+        assert_eq!(sentinel["is_unbounded_sentinel"], true);
+        assert_eq!(sentinel["unbounded"], true);
+        assert_eq!(sentinel["default_is_sentinel"], true);
+        assert_eq!(sentinel["max_is_sentinel"], true);
+        let display = sentinel["display"].as_str().unwrap();
+        assert!(display.contains("unbounded sentinel"), "{display}");
+        assert!(!display.contains("5001.0"), "{display}");
+
+        let real = power_ocp_summary_row(13, 13, 19, 135_000, 135_000, true, false, false, true);
+        assert_eq!(real["default_mA"], 135_000);
+        assert_eq!(real["max_mA"], 135_000);
+        assert_eq!(real["default_A"], 135.0);
+        assert_eq!(real["max_A"], 135.0);
+        assert_eq!(real["unbounded"], false);
+        assert_eq!(real["display"], "default 135.000 A / max 135.000 A");
     }
     #[test]
     fn merge_vbios_readout_warnings_preserves_detail_and_dedupes() {

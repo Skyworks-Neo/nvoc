@@ -32,10 +32,10 @@ pub mod vbios_override;
 pub use self::nvapi::{
     CoolerTarget, GpuTdpTempLimits, VfpLockRequest, nvapi_overvolt_reported, set_nvapi_overvolt,
 };
-pub use ::nvapi::framerate_limit_supported;
 pub use ::nvapi::sys::gpu::power::undocumented::Wm2AcousticMode;
 pub use ::nvapi::{CelsiusShifted, PffCurve, PffPoint};
 pub use ::nvapi::{ClockDomainControl, P0VoltageBounds, VoltRails};
+pub use ::nvapi::{FramerateLimitProbe, framerate_limit_probe, framerate_limit_supported};
 pub use ::nvapi::{
     POWER_COMMAND_ENVELOPE_FLOOR_MW, POWER_COMMAND_ENVELOPE_MULTIPLE, power_command_envelope_max_mw,
 };
@@ -51,7 +51,7 @@ pub use gpu_type::{
     GpuVoltageLockParams, OcPriorPoint,
 };
 pub use operation::{
-    CheckVoltageFrequency, ClearEdid, ClearVbiosOverride, ClkDomainFieldSlotsInfo,
+    BoostLockProbe, CheckVoltageFrequency, ClearEdid, ClearVbiosOverride, ClkDomainFieldSlotsInfo,
     DisableNvapiThermalSim, GetFanCurves, GetPowerMode, GpuOperation, NvapiI2cTransaction,
     NvapiThermalChannelSnapshot, NvapiThermalInputChannel, NvapiThermalInputState, OemOcScanner,
     OemOcScannerAction, PmgrArbiterProbe, PrivateVfPairPlane, PrivateVfPairReport,
@@ -121,8 +121,8 @@ pub use result::{
     TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
     VbiosDirectPatchApply, VbiosDirectPatchEntry, VbiosImageReadout, VbiosOverrideAdapterStatus,
     VbiosOverrideApply, VbiosOverrideClear, VbiosOverridePowerPatch, VbiosRomOverrideFragment,
-    VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport, VoltageBoostState,
-    VoltageFrequencyCheck, VoltageLimits,
+    VbiosSecurityInfo, VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport,
+    VoltageBoostState, VoltageFrequencyCheck, VoltageLimits,
 };
 pub use target::{
     BackendSet, GpuId, GpuTarget, PciAddress, TargetInventory, discover_targets,

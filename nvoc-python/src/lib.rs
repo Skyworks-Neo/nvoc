@@ -2683,13 +2683,20 @@ fn query_target_temp_policies(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> 
 fn query_framerate_limit(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
     let value = with_target(gpu, "nvapi", |target| {
         // DRS is driver-global; the target only anchors the standard pipeline.
-        let fps = run(target, QueryNvapiFramerateLimit)
+        let probe = run(target, QueryNvapiFramerateLimit)
             .map_err(to_py_err)?
             .output;
+        let supported = probe.status_code == 0;
         Ok(value_object([
-            ("fps", fps.map(Value::from).unwrap_or(Value::Null)),
+            ("supported", Value::from(supported)),
+            ("status_code", Value::from(probe.status_code)),
+            (
+                "status_name",
+                Value::from(nvapi_status_name(probe.status_code)),
+            ),
+            ("fps", probe.fps.map(Value::from).unwrap_or(Value::Null)),
             ("drs_setting_id", Value::from("0x10834FEE")),
-            ("unset", Value::from(fps.is_none())),
+            ("unset", Value::from(probe.fps.is_none())),
         ]))
     })?;
     py_value(py, &value)

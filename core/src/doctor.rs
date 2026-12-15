@@ -929,7 +929,8 @@ mod tests {
     #[test]
     fn report_windows_expectations_tolerate_linux_absent_and_exempt_linux_only() {
         // RTX 2070 / 621.01 observation: every wrapped/unwrapped ID except
-        // the three curated Linux-only IDs resolves, and the Linux-absent rows
+        // the Linux-only IDs (one curated 0xBF75A81E plus two matrix-only
+        // rows 0x4E0B05ED/0x7B9681DA) resolves, and the Linux-absent rows
         // resolve too (94 observed; simulate all 96 to prove Linux-absent
         // resolution never registers as Windows drift).
         let linux_only = INTERFACE_VERSION_EX_ID;
@@ -942,7 +943,8 @@ mod tests {
         assert_eq!(report.platform, DoctorPlatform::Windows);
         assert!(!report.matrix_drift());
         assert!(report.all_expected_resolved());
-        // 592 Linux shim rows minus the three curated Linux-only IDs.
+        // 592 Linux shim rows minus the three Linux-only IDs (1 curated +
+        // 2 matrix-only).
         assert_eq!(report.matrix_summary.shim_total, 589);
         assert_eq!(report.matrix_summary.shim_resolved, 589);
         assert_eq!(report.matrix_summary.linux_absent_resolved, 96);

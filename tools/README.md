@@ -7,8 +7,9 @@ two-step process that works for any GPU generation:
    implemented in `core/src/nvapi_audit.rs` + `core/src/nvapi_audit/` with the
    embedded catalog `core/src/nvapi_audit_catalog.json`): runs a
    hard-whitelisted catalog of read-only `nvoc-cli` probes on one GPU, captures
-   identity/health/doctor state, guards every probe with a kernel-log Xid
-   check, and writes JSON + Markdown summary tables.
+   identity/health/doctor state, guards every probe with a Linux kernel-log
+   Xid scan or Windows Event Log `nvlddmkm` TDR/FECS check, and writes JSON +
+   Markdown summary tables.
 2. **Step 2 — agentic deep audit workflow** (`nvapi-rs-compat-audit.workflow.js`):
    consumes the runner JSON and runs the 8-family static + struct-version + RE
    + read-only live audit with dual-lens adversarial verification and synthesis.
@@ -66,15 +67,25 @@ choice, using `-g/--gpu` as the NVAPI GPU selector, default `0xF0100`):
 - `--list` — print the read-only probe catalog and non-executed mutating
   catalog, then exit without touching the GPU.
 - `--compare BASELINE_JSON` — diff verdicts/status against a previous report.
-- `--no-xid-check` — Linux non-root fallback when kernel logs are unreadable;
-  CLI output is still scanned for Xid markers.
+- `--no-xid-check` — explicitly disable the Linux kernel-log or Windows Event
+  Log fault guard (Linux non-root fallback when logs are unreadable); CLI
+  output is still scanned for Xid markers.
 - `--skip-identity` — skip `get-info`/`doctor` identity capture and use a
   GPU-selector slug (`nvidia-smi` health check still runs).
 
-**Windows / non-Linux behavior:** the kernel-log Xid guard is Linux-only. On
-Windows the runner auto-disables it with backend `disabled (non-linux)` and an
-explicit report note (CLI stdout/stderr is still scanned for Xid/PMU/RESET
-markers), so `--no-xid-check` is optional rather than mandatory. `doctor` is
+**Windows / non-Linux behavior:** Linux uses the kernel-log Xid guard
+(`journalctl -k`, `dmesg` fallback). Windows uses the Windows Event Log guard
+(backend `windows_event_log`): it queries the `System` log and
+`Microsoft-Windows-DriverFrameworks-UserMode/Operational` for event IDs
+13/14/153/4101/10110/10111, keeps providers `nvlddmkm` (and `Display` 4101)
+to avoid unrelated System-provider ID collisions, classifies FECS/TDR text,
+and matches `GPUID:` against the target GPU (`pci_bus * 256`, accepting the
+driver's hex rendering and decimal). A 30-second baseline window mirrors the
+auto-optimizer instability baseline; any new target-GPU event at baseline or
+after a probe aborts the run (`ABORTED_XID`, exit 3). Non-Linux hosts without a
+configured Event Log source (e.g. macOS) auto-disable the guard with backend
+`disabled (non-linux)` and an explicit report note (CLI stdout/stderr is still
+scanned for Xid/PMU/RESET markers). `doctor` is
 platform-aware: Linux-only shim interfaces (`0xBF75A81E`, `0x4E0B05ED`,
 `0x7B9681DA`) are expected absent and Linux-absent matrix rows are optional on
 Windows, giving `compat_ok=true` on a healthy Windows driver despite
@@ -102,9 +113,10 @@ Outputs are written to `--out-dir`:
   domain status, I2C scan, private VFT `--domain sys`, NVML fan-info). Every
   entry has a stable `id`, `family`, `command`, exact `args`, `backend`
   (`nvapi`/`nvml`/`none`), `needs_gpu`, `nvapi_api`, `nvapi_id`, `sanity` hint
-  and `notes`. `sanity` and `notes` are **prior manual-audit annotations** from
-  the reference GB10 run (labelled via `notes_basis`); they are not
-  automatically derived from live output and do not by themselves set verdicts.
+  and `notes`. `sanity` and `notes` are **manual audit annotations** from the
+  GB10 620.73.04 reference run plus Windows 621.01/621.40 findings (labelled
+  via `notes_basis`); they are not automatically derived from live output and
+  do not by themselves set verdicts.
 - **Mutating catalog**: all 88 mutating commands are listed with family, NVAPI
   API/ID and risk note. They are shown in the report table but are **never
   executed**.
@@ -258,15 +270,19 @@ a new GPU/driver generation differs from a known baseline before the deep audit.
 - **GPU health check**: `nvidia-smi` and a `--query-gpu` call are checked for
   failure / "requires reset" / "GPU is lost" markers before probing; unhealthy
   GPU aborts with exit code 4.
-- **Xid guard**: kernel log (`journalctl -k -b`, `dmesg` fallback) is scanned
-  for `Xid`, `PMU has halted`, `RESET_REQUIRED` at baseline and after every
-  probe (also scanning CLI stdout/stderr, including partial output retained
-  from a timed-out probe's initial timeout and post-kill drain). Any hit stops
-  the run immediately: remaining probes are `NOT_RUN`, run status becomes
-  `ABORTED_XID`, exit code 3, and `runner.xid_guard_summary` records the
-  failing phase/source. If neither kernel log source is readable, the runner
-  fails closed unless `--no-xid-check` is passed explicitly (Linux non-root
-  fallback; CLI output is still scanned).
+- **Xid / Windows Event Log guard**: on Linux, kernel log (`journalctl -k -b`,
+  `dmesg` fallback) is scanned for `Xid`, `PMU has halted`, `RESET_REQUIRED`;
+  on Windows, the Event Log guard queries `nvlddmkm` TDR/FECS events
+  (`System` IDs 13/14/153/4101 and `DriverFrameworks-UserMode/Operational` IDs
+  10110/10111, provider-filtered, `GPUID:` matched to the target GPU) with a
+  30-second baseline window. Both run at baseline, preflight, after every
+  probe, and in a final scan (CLI stdout/stderr is also scanned, including
+  partial output retained from a timed-out probe's initial timeout and
+  post-kill drain). Any hit stops the run immediately: remaining probes are
+  `NOT_RUN`, run status becomes `ABORTED_XID`, exit code 3, and
+  `runner.xid_guard_summary` records the failing phase/source. If no guard
+  backend is readable, the runner fails closed unless `--no-xid-check` is
+  passed explicitly (Linux non-root fallback; CLI output is still scanned).
 - **No mutating/raw probes**: the runner only invokes catalogued read-only CLI
   commands; it never issues raw NVAPI writes, RM writes, or counter-measure
   paths. `get-private-freq-domain-status` relies on the CLI's existing GB10

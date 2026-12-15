@@ -3,6 +3,7 @@
 use super::heuristics::*;
 use super::process::*;
 use super::render::*;
+use super::windows_events::{WindowsGpuEvent, WindowsGpuEventSource};
 use super::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -195,6 +196,7 @@ fn catalog_fields_match_live_shapes() {
                 "all_expected_resolved",
                 "matrix_drift",
                 "expected_missing",
+                "matrix_summary",
             ],
         ),
         (
@@ -207,6 +209,10 @@ fn catalog_fields_match_live_shapes() {
                 "requested_image_cap",
                 "driver_capped",
                 "warnings",
+                "security_flags",
+                "security_decoded",
+                "status_string",
+                "status_string_known_sentinel",
             ],
         ),
         (
@@ -273,7 +279,14 @@ fn catalog_fields_match_live_shapes() {
         ),
         (
             "vfp.get-private-freq-domain-status",
-            &["freqs", "freq_ranges", "skipped_unreadable"],
+            &[
+                "freqs",
+                "freq_ranges",
+                "skipped_unreadable",
+                "supported",
+                "reason",
+                "source",
+            ],
         ),
         (
             "power.get-pwr-cur-info",
@@ -809,6 +822,49 @@ fn judge_doctor_recognizes_platform_aware_compat_ok() {
 }
 
 #[test]
+fn doctor_summary_preserves_matrix_summary_through_interfaces() {
+    let payload = json!({
+        "all_resolved": false,
+        "interface_version": "r621_20 (driver 621.40)",
+        "load_error": null,
+        "platform": "windows",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "matrix_summary": {
+            "total": 688,
+            "resolved": 683,
+            "shim_total": 589,
+            "shim_resolved": 589,
+            "wrapped": 192,
+            "unwrapped": 400,
+            "linux_absent": 96,
+            "linux_absent_resolved": 94,
+            "unexpected_missing": [],
+            "unexpected_present": [],
+        },
+        "entries": [
+            {"id": "0xBF75A81E", "name": "NvAPI_SYS_GetDriverAndBranchVersionEx", "resolved": false}
+        ],
+    });
+    let summary = summarize_doctor(&payload);
+    let matrix = summary
+        .matrix_summary
+        .as_ref()
+        .expect("matrix_summary parsed");
+    assert_eq!(matrix["total"], json!(688));
+    assert_eq!(matrix["shim_resolved"], json!(589));
+    assert_eq!(
+        summary.value_without_entries()["matrix_summary"]["linux_absent_resolved"],
+        json!(94)
+    );
+    let interfaces = DoctorInterfaces::from_summary(Some(0), &summary);
+    assert_eq!(interfaces.matrix_summary, summary.matrix_summary);
+    assert_eq!(interfaces.summary().matrix_summary, summary.matrix_summary);
+}
+
+#[test]
 fn judge_doctor_rejects_contradictory_compat_ok() {
     let coherent = json!({
         "all_resolved": false,
@@ -980,6 +1036,9 @@ fn classify_error_scoped_and_general_patterns() {
 
 #[test]
 fn deterministic_sanity_rules() {
+    // D1 Unlimited legitimately has watts:null (live RTX 4060 Laptop:
+    // D1 active/null, D2=55W, D3=40W, D4=33W, D5=10W). Only active finite
+    // levels (D2..D5) with null caps indicate an unpopulated table.
     let dnotifier = run_sanity_checks(
         probe("power.get-dnotifier"),
         &json!({
@@ -991,7 +1050,24 @@ fn deterministic_sanity_rules() {
         }),
         None,
     );
-    assert!(dnotifier.iter().any(|check| check.contains("null watts")));
+    assert!(dnotifier.is_empty(), "{dnotifier:?}");
+    let dnotifier_unpopulated = run_sanity_checks(
+        probe("power.get-dnotifier"),
+        &json!({
+            "active": "D2",
+            "levels": [
+                {"active": false, "level": "D1", "watts": null},
+                {"active": true, "level": "D2", "watts": null},
+            ],
+        }),
+        None,
+    );
+    assert!(
+        dnotifier_unpopulated
+            .iter()
+            .any(|check| check.contains("null watts")),
+        "{dnotifier_unpopulated:?}"
+    );
 
     // VoltDevices dword23 is an opaque driver-reported domain/rail reference
     // (now emitted as domain_ref/type_code), NOT a VoltRails rail_mask bit.
@@ -1040,6 +1116,7 @@ fn deterministic_sanity_rules() {
             name: Some(json!("NvAPI_GPU_GetPerfDecreaseInfo")),
             resolved: false,
         }],
+        ..Default::default()
     };
     let checks = run_sanity_checks(perf, &perf_output, Some(&doctor_missing));
     assert!(
@@ -1146,6 +1223,26 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
             .any(|check| check.contains("u32::MAX sentinel"))
     );
     assert!(checks.iter().any(|check| check.contains("<1 MHz")));
+
+    // power.get-power-command exposes the xOCD 0xFFFFFFFF lease sentinel as
+    // value=u32::MAX with unset:true — documented, not an unclassified leak.
+    let checks = run_sanity_checks(
+        probe("power.get-power-command"),
+        &json!({
+            "channel": 0,
+            "command": "request",
+            "command_raw": 254,
+            "value": 4294967295u64,
+            "unset": true,
+        }),
+        None,
+    );
+    assert!(
+        !checks
+            .iter()
+            .any(|check| check.contains("u32::MAX sentinel")),
+        "{checks:?}"
+    );
 
     // Unknown architecture decode.
     let checks = run_sanity_checks(
@@ -1684,6 +1781,247 @@ fn xid_guard_baseline_hit_dmesg_fallback_and_unavailable() {
     assert!(err.contains("permission denied"), "{err}");
 }
 
+#[test]
+fn xid_guard_windows_event_log_baseline_scan_and_target_filter() {
+    let now_ms = super::windows_events::current_unix_millis();
+    let source = FakeWindowsEvents::new(vec![
+        windows_gpu_event(153, Some("100"), now_ms, "Restarting TDR occurred"),
+        windows_gpu_event(13, Some("100"), now_ms, "Graphics FECS Exception"),
+        windows_gpu_event(153, Some("200"), now_ms, "Reset TDR occurred on other GPU"),
+    ]);
+    let exec = FakeExecutor::new(|_argv, _env| panic!("Windows Event Log guard must not spawn"));
+    let mut guard = XidGuard::with_binaries(true, None, None, Vec::new());
+    guard.set_windows_event_source(Some(Arc::new(source.clone())));
+    guard.set_target_gpu_id(Some(0x100));
+    guard.initialize(&exec).unwrap();
+    assert_eq!(guard.backend, "windows_event_log");
+    assert!(guard.uses_windows_event_log());
+    assert_eq!(guard.baseline_hits.len(), 2, "{:?}", guard.baseline_hits);
+    assert!(guard.baseline_hits.iter().any(|line| line.contains("TDR")));
+    assert!(guard.baseline_hits.iter().any(|line| line.contains("FECS")));
+    assert!(
+        guard
+            .baseline_hits
+            .iter()
+            .all(|line| !line.contains("GPUID=200"))
+    );
+
+    let queries = source.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].1 - queries[0].0, 30_000);
+
+    let since = (now_ms as f64) / 1000.0 - 1.0;
+    let hits = guard.scan_since(Some(since), &exec).unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let hits = guard.scan_since(None, &exec).unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let queries = source.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[2].0, queries[0].0, "final scan starts at baseline");
+
+    guard.set_target_gpu_id(Some(0x200));
+    let refreshed = guard.refresh_windows_baseline().unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert!(refreshed[0].contains("GPUID=200"));
+    assert_eq!(guard.baseline_hits.len(), 1);
+}
+
+#[test]
+fn xid_guard_windows_event_log_unavailable_and_scan_error() {
+    let exec = FakeExecutor::new(|_argv, _env| panic!("no process for Windows Event Log guard"));
+    let mut failing = XidGuard::with_binaries(true, None, None, Vec::new());
+    failing.set_windows_event_source(Some(Arc::new(FakeWindowsEvents::failing())));
+    let err = failing.initialize(&exec).unwrap_err();
+    assert!(err.contains("cannot read Windows Event Log"), "{err}");
+    assert!(err.contains("--no-xid-check"), "{err}");
+
+    struct FailAfterInit {
+        calls: AtomicUsize,
+    }
+    impl WindowsGpuEventSource for FailAfterInit {
+        fn query(&self, _start_ms: i128, _end_ms: i128) -> Option<Vec<WindowsGpuEvent>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+    }
+    let mut guard = XidGuard::with_binaries(true, None, None, Vec::new());
+    guard.set_windows_event_source(Some(Arc::new(FailAfterInit {
+        calls: AtomicUsize::new(0),
+    })));
+    guard.initialize(&exec).unwrap();
+    assert_eq!(guard.backend, "windows_event_log");
+    let err = guard.scan_since(None, &exec).unwrap_err();
+    assert!(err.contains("Windows Event Log query failed"), "{err}");
+}
+
+#[test]
+fn run_uses_windows_event_log_guard_for_clean_run() {
+    let dir = TestDir::new("run-win-event-clean");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = "0x0100".to_string();
+    let source = FakeWindowsEvents::new(Vec::new());
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("Windows Event Log backend must not spawn journalctl/dmesg");
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source.clone())),
+    };
+    let outcome = run_with_deps(&options, &deps).expect("clean windows guard run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.run_status, "COMPLETED");
+    let report = &outcome.report;
+    assert!(report.runner.xid_check_enabled);
+    assert_eq!(report.runner.xid_guard_backend, "windows_event_log");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "windows_event_log: baseline clean"
+    );
+    assert!(report.probes.iter().all(|record| record.verdict == "OK"
+        && record.xid_check.checked
+        && record.xid_check.backend.as_deref() == Some("windows_event_log")));
+    assert!(report.xid_events.is_empty());
+    assert!(!source.queries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn run_windows_event_log_guard_aborts_on_probe_tdr() {
+    let dir = TestDir::new("run-win-event-tdr");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = "0x0100".to_string();
+    let source = FakeWindowsEvents::new(Vec::new());
+    let source_for_exec = source.clone();
+    let doctor_calls = Arc::new(AtomicUsize::new(0));
+    let doctor_calls_clone = Arc::clone(&doctor_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("Windows Event Log backend must not spawn journalctl/dmesg");
+        }
+        if command_of(argv) == "doctor" && doctor_calls_clone.fetch_add(1, Ordering::SeqCst) == 1 {
+            // Identity capture calls doctor first; the meta.doctor probe is
+            // call #1 and is where the simulated TDR occurs.
+            source_for_exec.push(windows_gpu_event(
+                153,
+                Some("100"),
+                super::windows_events::current_unix_millis(),
+                "Restarting TDR occurred on GPUID:100",
+            ));
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source)),
+    };
+    let outcome = run_with_deps(&options, &deps).expect("windows event abort report");
+    assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    let report = &outcome.report;
+    assert_eq!(report.runner.xid_guard_backend, "windows_event_log");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "windows_event_log 1: GPU event hit after probe meta.doctor (1 lines)"
+    );
+    assert_eq!(report.probes[0].id, "meta.doctor");
+    assert_eq!(report.probes[0].verdict, "ABORTED_XID");
+    assert_eq!(
+        report.probes[0].xid_check.backend.as_deref(),
+        Some("windows_event_log")
+    );
+    assert_eq!(report.probes[0].xid_check.hits.len(), 1);
+    assert!(
+        report.probes[0].xid_check.hits[0].contains("nvlddmkm EventID=153 TDR GPUID=100"),
+        "{:?}",
+        report.probes[0].xid_check.hits
+    );
+    assert!(
+        report.probes[0]
+            .verdict_reason
+            .starts_with("Windows GPU event (TDR/FECS) detected after probe:")
+    );
+    assert_eq!(report.xid_events.len(), 1);
+    assert_eq!(report.xid_events[0].phase, "probe");
+    assert_eq!(
+        report.xid_events[0].probe_id.as_deref(),
+        Some("meta.doctor")
+    );
+    assert_eq!(report.xid_events[0].source, "windows_event_log");
+    assert_eq!(report.probes[1].verdict, "NOT_RUN");
+    assert_eq!(
+        report.abort_reason.as_deref(),
+        Some("Windows GPU event (TDR/FECS) detected after probe meta.doctor")
+    );
+}
+
+#[test]
+fn run_windows_event_log_guard_aborts_on_baseline_tdr() {
+    let dir = TestDir::new("run-win-event-baseline");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = "0x0100".to_string();
+    let source = FakeWindowsEvents::new(vec![windows_gpu_event(
+        153,
+        Some("100"),
+        super::windows_events::current_unix_millis(),
+        "Restarting TDR occurred on GPUID:100",
+    )]);
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            panic!("CLI/health probes must not run after baseline Windows TDR event");
+        }
+        panic!("no process should run after baseline Windows TDR event: {argv:?}");
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source)),
+    };
+    let outcome = run_with_deps(&options, &deps).expect("windows baseline abort report");
+    assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    let report = &outcome.report;
+    assert_eq!(report.runner.xid_guard_backend, "windows_event_log");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "windows_event_log: baseline GPU event hit (1 lines)"
+    );
+    assert_eq!(report.xid_events.len(), 1);
+    assert_eq!(report.xid_events[0].phase, "baseline");
+    assert_eq!(report.xid_events[0].source, "windows_event_log");
+    assert_eq!(
+        report.abort_reason.as_deref(),
+        Some(
+            "baseline Windows Event Log contains target-GPU TDR/FECS events; \
+             refusing to probe until investigated"
+        )
+    );
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Compare, markdown and catalog listing
 // ---------------------------------------------------------------------------
@@ -1817,6 +2155,7 @@ fn sample_report(probes: Vec<ProbeRecord>) -> AuditReport {
             resolved_count: 16,
             missing: vec!["NvAPI_Test (0x1)".to_string()],
             entries: Vec::new(),
+            ..Default::default()
         }),
         summary: AuditSummary {
             total_probes: count,
@@ -1987,10 +2326,10 @@ fn load_baseline_validates_file_json_and_probes() {
 fn render_catalog_text_matches_listing_shape() {
     let text = render_catalog_text(None);
     assert!(text.starts_with("READ-ONLY CATALOG: 62 probes / 58 commands (mode=read-only)\n"));
-    assert!(text.contains("ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (prior manual audit)"));
+    assert!(text.contains("ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (manual audit annotations)"));
     assert!(
         text.contains(
-            "meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (81 curated probes + platform-aware 688-entry matrix)\t-\t"
+            "meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (62 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)\t-\t"
         )
     );
     assert!(text.contains(
@@ -2083,8 +2422,8 @@ fn slug_fixtures_versions_and_time_helpers() {
     ])
     .to_string();
     assert_eq!(
-        extract_connected_display_id(&display_list_stdout).as_deref(),
-        Some("0x80061086")
+        classify_display_list(&display_list_stdout),
+        DisplayEnumeration::Connected("0x80061086".to_string())
     );
     let envelope_stdout = json!({
         "ok": true,
@@ -2095,21 +2434,40 @@ fn slug_fixtures_versions_and_time_helpers() {
     })
     .to_string();
     assert_eq!(
-        extract_connected_display_id(&envelope_stdout).as_deref(),
-        Some("0x80061086")
+        classify_display_list(&envelope_stdout),
+        DisplayEnumeration::Connected("0x80061086".to_string())
     );
-    // Linux unsupported/empty responses keep the fallback.
+    // Unsupported/error/malformed responses keep the Linux fallback.
     assert_eq!(
-        extract_connected_display_id(
+        classify_display_list(
             &json!({"ok": false, "error": "NVAPI_NO_IMPLEMENTATION (-3)"}).to_string()
         ),
-        None
+        DisplayEnumeration::Unavailable
     );
-    assert_eq!(extract_connected_display_id("[]"), None);
-    // Explicitly disconnected entries (flags present, all false) must not be
-    // selected as a fallback; unflagged entries retain the historical fallback.
     assert_eq!(
-        extract_connected_display_id(
+        classify_display_list("not json"),
+        DisplayEnumeration::Unavailable
+    );
+    // A successful empty list is authoritative: no NVIDIA-connected display.
+    assert_eq!(
+        classify_display_list("[]"),
+        DisplayEnumeration::NoNvidiaDisplay
+    );
+    let empty_envelope = json!({
+        "backend": "nvapi",
+        "ok": true,
+        "results": [{"ok": true, "output": []}],
+        "warnings": []
+    })
+    .to_string();
+    assert_eq!(
+        classify_display_list(&empty_envelope),
+        DisplayEnumeration::NoNvidiaDisplay
+    );
+    // Explicitly disconnected entries (flags present, all false) are also a
+    // known no-display result; unflagged entries retain the historical fallback.
+    assert_eq!(
+        classify_display_list(
             &json!([{
                 "display_id": "0x80061086",
                 "connected": false,
@@ -2119,11 +2477,11 @@ fn slug_fixtures_versions_and_time_helpers() {
             }])
             .to_string()
         ),
-        None
+        DisplayEnumeration::NoNvidiaDisplay
     );
     assert_eq!(
-        extract_connected_display_id(&json!([{"display_id": "0x80061086"}]).to_string()).as_deref(),
-        Some("0x80061086")
+        classify_display_list(&json!([{"display_id": "0x80061086"}]).to_string()),
+        DisplayEnumeration::Connected("0x80061086".to_string())
     );
 
     assert_eq!(
@@ -2260,6 +2618,70 @@ fn deps_with_journal<'a>(exec: &'a dyn ProcessExecutor, journalctl: bool) -> sup
             None
         },
         dmesg: None,
+        windows_events: None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeWindowsEvents {
+    events: Arc<Mutex<Vec<WindowsGpuEvent>>>,
+    queries: Arc<Mutex<Vec<(i128, i128)>>>,
+    fail: bool,
+}
+
+impl FakeWindowsEvents {
+    fn new(events: Vec<WindowsGpuEvent>) -> Self {
+        Self {
+            events: Arc::new(Mutex::new(events)),
+            queries: Arc::new(Mutex::new(Vec::new())),
+            fail: false,
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+            queries: Arc::new(Mutex::new(Vec::new())),
+            fail: true,
+        }
+    }
+
+    fn push(&self, event: WindowsGpuEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl WindowsGpuEventSource for FakeWindowsEvents {
+    fn query(&self, start_ms: i128, end_ms: i128) -> Option<Vec<WindowsGpuEvent>> {
+        self.queries.lock().unwrap().push((start_ms, end_ms));
+        if self.fail {
+            return None;
+        }
+        let events = self.events.lock().unwrap();
+        Some(
+            events
+                .iter()
+                .filter(|event| event.timestamp_ms >= start_ms && event.timestamp_ms <= end_ms)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+fn windows_gpu_event(
+    event_id: u32,
+    gpu_id: Option<&str>,
+    timestamp_ms: i128,
+    detail: &str,
+) -> WindowsGpuEvent {
+    WindowsGpuEvent {
+        event_id,
+        provider: "nvlddmkm".to_string(),
+        gpu_id_raw: gpu_id.map(str::to_string),
+        is_fecs: detail.contains("FECS"),
+        is_tdr: event_id == 153 || detail.contains("TDR"),
+        timestamp_ms,
+        detail: detail.to_string(),
     }
 }
 
@@ -2576,6 +2998,104 @@ fn run_resolves_get_edid_display_id_from_display_list() {
         .expect("get-edid probe");
     assert_eq!(edid_record.args, ["0x80061086"]);
     assert_eq!(edid_record.catalog_args, ["{display_id}"]);
+    assert_eq!(edid_record.verdict, "OK");
+}
+
+#[test]
+fn run_skips_edid_when_display_list_succeeds_empty() {
+    let dir = TestDir::new("run-edid-display-empty");
+    let mut options = meta_options(dir.path(), None);
+    options.only_family = vec!["info".to_string()];
+    let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let commands_clone = Arc::clone(&commands);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        let command = command_of(argv).to_string();
+        commands_clone.lock().unwrap().push(command.clone());
+        match command.as_str() {
+            "get-display-list" => ok_envelope(json!([])),
+            "get-edid" => panic!("get-edid must not be spawned when no display is connected"),
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("info run");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(
+        !commands.lock().unwrap().iter().any(|c| c == "get-edid"),
+        "{:?}",
+        commands.lock().unwrap()
+    );
+    let edid_record = outcome
+        .report
+        .probes
+        .iter()
+        .find(|record| record.id == "info.get-edid")
+        .expect("get-edid record");
+    assert_eq!(edid_record.verdict, "UNSUPPORTED");
+    assert_eq!(edid_record.status, "no-nvidia-display");
+    assert!(edid_record.args.is_empty(), "{:?}", edid_record.args);
+    assert!(edid_record.invocation.is_empty());
+    let reason = edid_record.verdict_reason.as_str();
+    assert!(reason.contains("no NVIDIA-connected display"), "{reason}");
+}
+
+#[test]
+fn run_keeps_edid_fallback_when_display_list_is_unavailable() {
+    let dir = TestDir::new("run-edid-display-unavailable");
+    let mut options = meta_options(dir.path(), None);
+    options.only_family = vec!["info".to_string()];
+    let edid_args: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let edid_args_clone = Arc::clone(&edid_args);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        match command_of(argv) {
+            "get-display-list" => cmd_result(
+                &json!({"ok": false, "error": "NVAPI_NO_IMPLEMENTATION (-3)"}).to_string(),
+                1,
+                "",
+            ),
+            "get-edid" => {
+                if let Some(pos) = argv.iter().position(|arg| arg == "get-edid")
+                    && let Some(arg) = argv.get(pos + 1)
+                {
+                    edid_args_clone.lock().unwrap().push(arg.clone());
+                }
+                ok_envelope(json!({
+                    "display_id": "0x00010001",
+                    "bytes": 0,
+                    "edid_hex": "",
+                    "interpreted": []
+                }))
+            }
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("info run");
+    assert_eq!(
+        edid_args.lock().unwrap().as_slice(),
+        [DEFAULT_EDID_DISPLAY_ID.to_string()]
+    );
+    let edid_record = outcome
+        .report
+        .probes
+        .iter()
+        .find(|record| record.id == "info.get-edid")
+        .expect("get-edid probe");
+    assert_eq!(edid_record.args, [DEFAULT_EDID_DISPLAY_ID.to_string()]);
     assert_eq!(edid_record.verdict, "OK");
 }
 
@@ -3133,6 +3653,65 @@ fn numeric_sentinels_are_scoped_to_power_context_and_skip_indices() {
         &run_result(raw_pwr_cur, 0, true, None),
     );
     assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+
+    // Fixed top-level OCP summaries: sentinel mA/A fields are null, raw
+    // driver values stay under *_raw, and the explanatory display is exempt.
+    let sanitized_pwr_cur = json!({
+        "nvvdd_ocp": {
+            "index": 13,
+            "identity": "(13,19)",
+            "default_raw": 135000,
+            "max_raw": 135000,
+            "default_mA": 135000,
+            "max_mA": 135000,
+            "default_A": 135.0,
+            "max_A": 135.0,
+            "is_unbounded_sentinel": false,
+            "unbounded": false,
+            "display": "default 135.000 A / max 135.000 A",
+        },
+        "msvdd_ocp": {
+            "index": 12,
+            "identity": "(14,19)",
+            "default_raw": 5001000,
+            "max_raw": 5001000,
+            "default_mA": null,
+            "max_mA": null,
+            "default_A": null,
+            "max_A": null,
+            "is_unbounded_sentinel": true,
+            "unbounded": true,
+            "display": "unbounded sentinel (no real limit): default 5001000 raw (sentinel) / max 5001000 raw (sentinel/unbounded)",
+        },
+        "control": {"values": [5001000], "compact_geometry": true},
+    });
+    let checks = run_sanity_checks(probe("power.get-pwr-cur-info"), &sanitized_pwr_cur, None);
+    assert!(checks.is_empty(), "{checks:?}");
+    let record = evaluate(
+        probe("power.get-pwr-cur-info"),
+        &run_result(sanitized_pwr_cur, 0, true, None),
+    );
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+
+    // All-skipped no-arg freq status is now an explained capability refusal.
+    let freq_status = probe("vfp.get-private-freq-domain-status");
+    let record = evaluate(
+        freq_status,
+        &run_result(
+            json!({
+                "supported": false,
+                "freqs": [],
+                "skipped_unreadable": ["Gpc(bit 0)", "Xbar(bit 1)"],
+                "freq_ranges": [],
+                "reason": "MEASURE_FREQ returned no frequencies: all requested clock domains were skipped",
+            }),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert!(record.verdict_reason.contains("clean capability refusal"));
 
     let raw_power_control = json!({
         "class": 1,

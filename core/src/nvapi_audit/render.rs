@@ -602,36 +602,76 @@ fn display_entry_has_connection_flags(entry: &Value) -> bool {
         .any(|flag| map.contains_key(*flag))
 }
 
-/// Extract a usable display ID from `get-display-list` output. Prefers a
-/// connected/active entry; if the output reports entries without flags it falls
-/// back to the first valid ID. Returns `None` for unsupported/error/empty
-/// responses (Linux), letting `get-edid` keep the historical fallback ID.
-pub fn extract_connected_display_id(stdout: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(stdout.trim()).ok()?;
+/// Outcome of parsing `get-display-list` for the later `get-edid` probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayEnumeration {
+    /// A usable connected/active display ID was found.
+    Connected(String),
+    /// The display enumeration succeeded but reported no NVIDIA-connected
+    /// display (empty list, or entries explicitly flagged disconnected).
+    /// Probing the historical `0x00010001` fallback would only produce a
+    /// misleading NVAPI_INVALID_ARGUMENT, so `get-edid` is reported as an
+    /// explained capability skip instead.
+    NoNvidiaDisplay,
+    /// The enumeration probe was unavailable, unsupported, failed, or returned
+    /// a shape we could not interpret. Preserve the historical Linux fallback
+    /// to `DEFAULT_EDID_DISPLAY_ID`.
+    Unavailable,
+}
+
+impl DisplayEnumeration {
+    pub fn connected_id(&self) -> Option<&str> {
+        match self {
+            Self::Connected(id) => Some(id),
+            Self::NoNvidiaDisplay | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Classify `get-display-list` output for `get-edid` argument resolution.
+/// Prefers a connected/active entry; entries without connection flags retain
+/// the historical first-ID fallback. An empty successfully-parsed list or an
+/// explicitly all-disconnected list yields [`DisplayEnumeration::NoNvidiaDisplay`];
+/// unsupported/error/malformed responses yield
+/// [`DisplayEnumeration::Unavailable`].
+pub fn classify_display_list(stdout: &str) -> DisplayEnumeration {
+    let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return DisplayEnumeration::Unavailable;
+    };
     let env = analyze_envelope(&parsed);
     if env.ok == Some(false) || env.error_text.is_some() {
-        return None;
+        return DisplayEnumeration::Unavailable;
     }
     let output = &env.output;
     let entries: Vec<&Value> = match output {
-        Value::Array(items) => items.iter().collect(),
+        Value::Array(items) => {
+            if items.is_empty() {
+                return DisplayEnumeration::NoNvidiaDisplay;
+            }
+            items.iter().collect()
+        }
         Value::Object(map) => {
             if let Some(Value::Array(items)) = map
                 .get("displays")
                 .or_else(|| map.get("results"))
                 .or_else(|| map.get("entries"))
+                .or_else(|| map.get("display_ids"))
             {
-                items.iter().collect()
-            } else if let Some(Value::Array(items)) = map.get("display_ids") {
+                if items.is_empty() {
+                    return DisplayEnumeration::NoNvidiaDisplay;
+                }
                 items.iter().collect()
             } else {
                 vec![output]
             }
         }
-        _ => return None,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            return DisplayEnumeration::Unavailable;
+        }
     };
     let mut fallback = None;
     let mut saw_connection_flags = false;
+    let mut saw_valid_id = false;
     for entry in entries {
         let Some(id) = display_entry_id(entry) else {
             continue;
@@ -639,8 +679,9 @@ pub fn extract_connected_display_id(stdout: &str) -> Option<String> {
         if id == 0 {
             continue;
         }
+        saw_valid_id = true;
         if display_entry_connected(entry) {
-            return Some(format!("0x{id:08X}"));
+            return DisplayEnumeration::Connected(format!("0x{id:08X}"));
         }
         if display_entry_has_connection_flags(entry) {
             saw_connection_flags = true;
@@ -649,7 +690,14 @@ pub fn extract_connected_display_id(stdout: &str) -> Option<String> {
             fallback = Some(format!("0x{id:08X}"));
         }
     }
-    if saw_connection_flags { None } else { fallback }
+    if !saw_valid_id {
+        return DisplayEnumeration::Unavailable;
+    }
+    if saw_connection_flags {
+        DisplayEnumeration::NoNvidiaDisplay
+    } else {
+        DisplayEnumeration::Connected(fallback.expect("saw_valid_id guarantees a fallback"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1228,34 @@ pub fn render_markdown(report: &super::AuditReport) -> String {
             "- all_resolved: `{}`",
             render_json_value_opt(doctor.all_resolved.as_ref())
         ));
+        if let Some(platform) = &doctor.platform {
+            lines.push(format!("- platform: `{platform}`"));
+        }
+        if let Some(compat_ok) = doctor.compat_ok {
+            lines.push(format!("- compat_ok: `{compat_ok}`"));
+        }
+        if let Some(all_expected_resolved) = doctor.all_expected_resolved {
+            lines.push(format!(
+                "- all_expected_resolved: `{all_expected_resolved}`"
+            ));
+        }
+        if let Some(matrix_drift) = doctor.matrix_drift {
+            lines.push(format!("- matrix_drift: `{matrix_drift}`"));
+        }
+        if let Some(expected_missing) = &doctor.expected_missing {
+            lines.push(format!(
+                "- expected_missing: {}",
+                if expected_missing.is_empty() {
+                    "none".to_string()
+                } else {
+                    expected_missing
+                        .iter()
+                        .map(|item| format!("`{item}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
         lines.push(format!(
             "- interface_version: `{}`",
             render_json_value_opt(doctor.interface_version.as_ref())
@@ -1192,6 +1268,12 @@ pub fn render_markdown(report: &super::AuditReport) -> String {
             lines.push(format!(
                 "- load_error: `{}`",
                 md_cell_str(&python_display_value(load_error), 300)
+            ));
+        }
+        if let Some(matrix) = &doctor.matrix_summary {
+            lines.push(format!(
+                "- matrix_summary: `{}`",
+                md_cell_str(&python_display_value(matrix), 400)
             ));
         }
         lines.push(format!(
@@ -1429,7 +1511,7 @@ pub fn render_catalog_text(families: Option<&[String]>) -> String {
         unique_commands.len()
     ));
     lines.push(
-        "ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (prior manual audit)"
+        "ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (manual audit annotations)"
             .to_string(),
     );
     for entry in &selected {
