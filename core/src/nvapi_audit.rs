@@ -865,6 +865,27 @@ pub(crate) fn run_with_deps(
         }
     );
     let stats = catalog_stats();
+    // Kernel-log Xid guard (`journalctl -k` / `dmesg`) is Linux-only. On
+    // non-Linux hosts those binaries do not exist, so auto-disable the
+    // kernel-log backend with an explicit note instead of failing preflight
+    // and forcing every caller to pass --no-xid-check. Injected test binaries
+    // (`run_with_deps` with Some paths) still exercise the Linux path on any
+    // host; explicit --no-xid-check keeps its existing behavior/note.
+    let auto_disabled_non_linux = !options.no_xid_check
+        && !cfg!(target_os = "linux")
+        && deps.journalctl.is_none()
+        && deps.dmesg.is_none();
+    let kernel_guard_enabled = !options.no_xid_check && !auto_disabled_non_linux;
+    let disabled_backend = if auto_disabled_non_linux {
+        "disabled (non-linux)"
+    } else {
+        "disabled"
+    };
+    let auto_disable_note = format!(
+        "auto-disabled on non-linux ({}): kernel-log Xid guard is Linux-only \
+         (journalctl/dmesg absent); CLI output is still scanned for Xid/RESET markers",
+        std::env::consts::OS
+    );
     let mut report = AuditReport {
         schema: SCHEMA_VERSION.to_string(),
         generated_at: started_local.clone(),
@@ -881,14 +902,18 @@ pub(crate) fn run_with_deps(
             timeout_s: options.timeout_s,
             out_dir: render::clean_path_display(&out_dir),
             only_family: families.clone(),
-            xid_check_enabled: !options.no_xid_check,
+            xid_check_enabled: kernel_guard_enabled,
             xid_guard_backend: if options.no_xid_check {
                 "disabled".to_string()
+            } else if auto_disabled_non_linux {
+                disabled_backend.to_string()
             } else {
                 "uninitialised".to_string()
             },
             xid_guard_summary: if options.no_xid_check {
                 "disabled (--no-xid-check)".to_string()
+            } else if auto_disabled_non_linux {
+                auto_disable_note.clone()
             } else {
                 "pending".to_string()
             },
@@ -932,11 +957,14 @@ pub(crate) fn run_with_deps(
 
     let scan_env: ChildEnv = std::env::vars_os().collect();
     let mut guard = XidGuard::with_binaries(
-        !options.no_xid_check,
+        kernel_guard_enabled,
         deps.journalctl.clone(),
         deps.dmesg.clone(),
         scan_env,
     );
+    if !guard.enabled {
+        guard.backend = disabled_backend.to_string();
+    }
 
     let emit = |report: &mut AuditReport,
                 guard_backend: &str,
@@ -1010,9 +1038,11 @@ pub(crate) fn run_with_deps(
                 );
             }
         }
-    } else {
+    } else if options.no_xid_check {
         report.runner.xid_guard_summary =
-            "disabled (--no-xid-check; CLI output still scanned)".to_string();
+            "disabled (--no-xid-check; CLI output still scanned for Xid/RESET markers)".to_string();
+    } else if auto_disabled_non_linux {
+        report.runner.xid_guard_summary = auto_disable_note.clone();
     }
 
     let preflight_start = render::epoch_seconds_now();
@@ -1162,6 +1192,7 @@ pub(crate) fn run_with_deps(
     };
 
     let mut results: Vec<ProbeRecord> = Vec::new();
+    let mut discovered_display_id: Option<String> = None;
     let mut aborted = false;
     let mut abort_status: Option<String> = None;
     let mut abort_reason: Option<String> = None;
@@ -1177,7 +1208,15 @@ pub(crate) fn run_with_deps(
             ));
             continue;
         }
-        let resolved_args = render::resolve_probe_args(probe, &fixtures);
+        let resolved_args = if probe.command == "get-edid" {
+            render::resolve_probe_args_with_display_id(
+                probe,
+                &fixtures,
+                discovered_display_id.as_deref(),
+            )
+        } else {
+            render::resolve_probe_args(probe, &fixtures)
+        };
         if let Err(err) = assert_probe_allowed(probe, &resolved_args) {
             let backend = guard.backend.clone();
             return emit(
@@ -1204,6 +1243,14 @@ pub(crate) fn run_with_deps(
         };
         let probe_start = render::epoch_seconds_now();
         let rr = deps.executor.run(&argv, timeout, &child_env);
+        if probe.command == "get-display-list"
+            && let Some(display_id) = render::extract_connected_display_id(&rr.stdout)
+        {
+            // Feed the real connected display ID to the later `get-edid` probe
+            // on platforms where enumeration works (Windows). On Linux the
+            // enumeration probe fails/empty and `get-edid` keeps the fallback.
+            discovered_display_id = Some(display_id);
+        }
         let mut record = evaluate_probe(
             probe,
             &rr,
@@ -1230,7 +1277,7 @@ pub(crate) fn run_with_deps(
             backend: Some(if guard.enabled {
                 guard.backend.clone()
             } else {
-                "disabled".to_string()
+                disabled_backend.to_string()
             }),
             hits: combined_hits.clone(),
             error: None,

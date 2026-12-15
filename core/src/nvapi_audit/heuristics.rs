@@ -25,12 +25,23 @@ pub struct DoctorEntry {
     pub resolved: bool,
 }
 
-/// Summarized `doctor` output (fields match the Python reference).
+/// Summarized `doctor` output (fields match the Python reference, plus the
+/// platform-aware gate fields emitted by the current CLI).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorSummary {
     pub all_resolved: Option<Value>,
     pub interface_version: Option<Value>,
     pub load_error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_expected_resolved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_drift: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_missing: Option<Vec<String>>,
     pub entry_count: usize,
     pub resolved_count: usize,
     pub missing: Vec<String>,
@@ -53,6 +64,24 @@ impl DoctorSummary {
             "load_error".to_string(),
             self.load_error.clone().unwrap_or(Value::Null),
         );
+        if let Some(platform) = &self.platform {
+            map.insert("platform".to_string(), json!(platform));
+        }
+        if let Some(compat_ok) = self.compat_ok {
+            map.insert("compat_ok".to_string(), json!(compat_ok));
+        }
+        if let Some(all_expected_resolved) = self.all_expected_resolved {
+            map.insert(
+                "all_expected_resolved".to_string(),
+                json!(all_expected_resolved),
+            );
+        }
+        if let Some(matrix_drift) = self.matrix_drift {
+            map.insert("matrix_drift".to_string(), json!(matrix_drift));
+        }
+        if let Some(expected_missing) = &self.expected_missing {
+            map.insert("expected_missing".to_string(), json!(expected_missing));
+        }
         map.insert("entry_count".to_string(), json!(self.entry_count));
         map.insert("resolved_count".to_string(), json!(self.resolved_count));
         map.insert("missing".to_string(), json!(self.missing));
@@ -92,6 +121,11 @@ impl DoctorInterfaces {
             all_resolved: self.all_resolved.clone(),
             interface_version: self.interface_version.clone(),
             load_error: self.load_error.clone(),
+            platform: None,
+            compat_ok: None,
+            all_expected_resolved: None,
+            matrix_drift: None,
+            expected_missing: None,
             entry_count: self.entry_count,
             resolved_count: self.resolved_count,
             missing: self.missing.clone(),
@@ -388,6 +422,11 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
             all_resolved: None,
             interface_version: None,
             load_error: None,
+            platform: None,
+            compat_ok: None,
+            all_expected_resolved: None,
+            matrix_drift: None,
+            expected_missing: None,
             entry_count: 0,
             resolved_count: 0,
             missing: vec!["<doctor output not a JSON object>".to_string()],
@@ -421,10 +460,27 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
         })
         .collect();
     let resolved_count = entries.iter().filter(|entry| entry.resolved).count();
+    let expected_missing = root
+        .get("expected_missing")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(python_display_value)
+                .collect::<Vec<String>>()
+        });
     DoctorSummary {
         all_resolved: get_opt(root, "all_resolved"),
         interface_version: get_opt(root, "interface_version"),
         load_error: get_opt(root, "load_error"),
+        platform: root
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        compat_ok: root.get("compat_ok").and_then(Value::as_bool),
+        all_expected_resolved: root.get("all_expected_resolved").and_then(Value::as_bool),
+        matrix_drift: root.get("matrix_drift").and_then(Value::as_bool),
+        expected_missing,
         entry_count: entries.len(),
         resolved_count,
         missing,
@@ -459,6 +515,37 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
             "UNSUPPORTED".to_string(),
             format!("0/{total} interfaces resolved"),
         );
+    }
+    // Current CLI emits a platform-aware `compat_ok` gate. When it is true,
+    // unresolved curated entries are expected-absent/optional on this
+    // platform (e.g. Linux-only SYS_GetDriverAndBranchVersionEx on Windows,
+    // or Linux-absent IDs on Linux), so legacy `all_resolved:false` / partial
+    // resolution is not a doctor fault.
+    if summary.compat_ok == Some(true) {
+        let load_error_present = summary.load_error.as_ref().is_some_and(python_truthy);
+        let version_present = summary
+            .interface_version
+            .as_ref()
+            .is_some_and(python_truthy);
+        let matrix_drift = summary.matrix_drift == Some(true);
+        let expected_missing = summary
+            .expected_missing
+            .as_ref()
+            .is_some_and(|missing| !missing.is_empty());
+        let all_expected_failed = summary.all_expected_resolved == Some(false);
+        if !load_error_present
+            && version_present
+            && !matrix_drift
+            && !expected_missing
+            && !all_expected_failed
+        {
+            return (
+                "OK".to_string(),
+                format!(
+                    "{resolved}/{total} interfaces resolved (compat_ok=true; expected-absent/platform-optional entries ignored)"
+                ),
+            );
+        }
     }
     let mut parts = vec![format!("{resolved}/{total} resolved")];
     if resolved < total {
@@ -495,6 +582,12 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
             }
         };
         parts.push(format!("all_resolved={rendered}"));
+    }
+    if let Some(compat_ok) = summary.compat_ok {
+        parts.push(format!("compat_ok={compat_ok}"));
+    }
+    if let Some(matrix_drift) = summary.matrix_drift {
+        parts.push(format!("matrix_drift={matrix_drift}"));
     }
     if parts.len() == 1 {
         return (
@@ -558,6 +651,9 @@ pub fn short_status_from_error(error_text: Option<&str>, rc: Option<i32>) -> Str
             if let Some(token) = find_nvapi_status_token(&collapsed) {
                 return token;
             }
+            if collapsed.to_ascii_lowercase().contains("linux-only") {
+                return "linux-only".to_string();
+            }
             let without_prefix = collapsed
                 .strip_prefix("NVAPI error:")
                 .map(str::trim_start)
@@ -579,7 +675,7 @@ fn is_word_char(ch: char) -> bool {
 
 fn matches_unsupported_pattern(message: &str) -> bool {
     let lower = message.to_lowercase();
-    const NEEDLES: [&str; 19] = [
+    const NEEDLES: [&str; 20] = [
         "not supported",
         "not_supported",
         "notsupported",
@@ -589,6 +685,7 @@ fn matches_unsupported_pattern(message: &str) -> bool {
         "no_implementation",
         "noimplementation",
         "windows-only",
+        "linux-only",
         "does not support",
         "unsupported",
         "may not support",
@@ -637,6 +734,15 @@ pub fn classify_error(probe: &ProbeCatalogEntry, message: &str) -> (String, Stri
                 ),
             );
         }
+    }
+    if command == "get-vbios-payload-status" && low.contains("linux-only") {
+        // Platform gate refusal (Windows has no registry equivalent for the
+        // GSP override payload lane). Do not mask real Linux failures: that
+        // path reports filesystem/parse errors without the "Linux-only" tag.
+        return (
+            "UNSUPPORTED".to_string(),
+            format!("linux-only: {}", truncate_text(message, 160)),
+        );
     }
     if command == "get-legacy-gpc-rail-overvolt-limit" {
         const SCOPED: [&str; 5] = [
@@ -894,12 +1000,16 @@ pub fn evaluate_probe(
         let summary = summarize_doctor(output);
         let (verdict, reason) = judge_doctor(&summary);
         record.ok = Some(verdict == "OK");
-        record.status = format!(
+        let base_status = format!(
             "all_resolved={}; {}/{} resolved",
             python_bool_lower(summary.all_resolved.as_ref()),
             summary.resolved_count,
             summary.entry_count
         );
+        record.status = match summary.compat_ok {
+            Some(compat_ok) => format!("compat_ok={compat_ok}; {base_status}"),
+            None => base_status,
+        };
         record.error = summary
             .load_error
             .as_ref()

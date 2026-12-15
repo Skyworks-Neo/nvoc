@@ -319,6 +319,17 @@ mVolt slot→var 模型 `var_slot = 4·rail + map[3,0,1,2]`(staged 序
   +4/+6 u16 = var 关联对,@172·equ+1092 有 (min,max,0,1,0) float 组。
   早期"19 条目 @296 步进 276"解析 = 在第 0 条记录内部打转(误读)。
 
+> **2026-12-15 correction (Windows 621.01 handler RE)**: EquInfo/EquControl
+> geometry is per-stamp (see `oc-gap-layouts-r610-74.md` correction and
+> `gb10-gb20b-620.73.04-nvapi-compat-audit.md` §5.2): EquControl 1410116 uses
+> 1024 B mask / base 1092 / **stride 172** / 8192 slots, while 85016/209092/
+> 221508 use stride 76. The `@76·equ+1092` assumption above is only valid for
+> the 76-B tiers; `75016`-style/`+44` payload offsets must be interpreted per
+> tier. `VoltVoltDevicesGetInfo` on 621.01 is a plain equality gate on
+> `0x10F48`; `0x7A118` is the internal 499,992 B buffer capacity and is
+> rejected `-9`. Entry dword23 is an opaque domain/rail reference, not a
+> VoltRails mask bit.
+
 ### 14.3 待办(下一段)
 
 1. **5060 Ti 跑 V9-1 扫描**(GET-only)→ 按签名+关联对定 8 个 offset var

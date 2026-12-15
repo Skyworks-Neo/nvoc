@@ -2078,8 +2078,22 @@ fn query_vbios_vf_curve(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
     // GIL released: the image read is a multi-escape loop (2 KB chunks).
     let value = py.detach(|| {
         with_target(&gpu, "nvapi", |target| {
-            let image = run(target, QueryVbiosImage).map_err(to_py_err)?.output;
-            bios_vf_curve_value(&image).map_err(to_py_err)
+            let readout = run(target, QueryVbiosImage).map_err(to_py_err)?.output;
+            let mut value = bios_vf_curve_value(&readout.bytes).map_err(to_py_err)?;
+            if let Some(map) = value.as_object_mut() {
+                map.insert(
+                    "checksums_ok".to_string(),
+                    Value::from(readout.checksums_ok),
+                );
+                map.insert("image_len".to_string(), u64_value(readout.image_len as u64));
+                if !readout.warnings.is_empty() {
+                    map.insert(
+                        "warnings".to_string(),
+                        Value::Array(readout.warnings.into_iter().map(text).collect()),
+                    );
+                }
+            }
+            Ok(value)
         })
     })?;
     py_value(py, &value)
@@ -2900,10 +2914,19 @@ fn nvapi_doctor(py: Python<'_>) -> PyResult<Py<PyAny>> {
         ("driver_version", opt_text(&report.driver_version)),
         ("build_branch", opt_text(&report.build_branch)),
         ("load_error", opt_text(&report.load_error)),
+        ("platform", text(report.platform.as_str())),
         ("all_resolved", Value::from(report.all_resolved())),
         (
             "all_expected_resolved",
             Value::from(report.all_expected_resolved()),
+        ),
+        (
+            "compat_ok",
+            Value::from(
+                report.interface_version.is_some()
+                    && report.all_expected_resolved()
+                    && report.matrix_summary.unexpected_present.is_empty(),
+            ),
         ),
         ("matrix_drift", Value::from(report.matrix_drift())),
         (
@@ -5235,8 +5258,9 @@ fn set_fan_rpm(
 fn query_fan_curve(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
     let value = py.detach(|| {
         with_target(gpu, "nvapi", |target| {
-            let curves = run(target, GetFanCurves).map_err(to_py_err)?.output;
-            let items: Vec<Value> = curves
+            let readout = run(target, GetFanCurves).map_err(to_py_err)?.output;
+            let items: Vec<Value> = readout
+                .curves
                 .iter()
                 .map(|c| {
                     value_object([
@@ -5258,7 +5282,21 @@ fn query_fan_curve(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                     ])
                 })
                 .collect();
-            Ok(value_object([("curves", Value::Array(items))]))
+            let legacy_policy_ids: Vec<Value> = readout
+                .legacy_policy_ids
+                .iter()
+                .map(|id| Value::from(*id as u64))
+                .collect();
+            Ok(value_object([
+                ("supported", Value::from(readout.supported)),
+                ("layout", Value::from(readout.layout)),
+                (
+                    "reason",
+                    readout.reason.map(Value::from).unwrap_or(Value::Null),
+                ),
+                ("curves", Value::Array(items)),
+                ("legacy_policy_ids", Value::Array(legacy_policy_ids)),
+            ]))
         })
     })?;
     py_value(py, &value)
@@ -5795,25 +5833,46 @@ fn profile_list(
             let (_, identity) = profile_err(nvoc_core::profile::live_identity(target))?;
             let listed = profile_err(store.list_profiles(&identity))?;
             let active = profile_err(store.active_name(&identity))?;
+            let mut listable = 0usize;
+            // The CLI reports presence/loadability non-fatally; mirror that
+            // shape so a legacy/unreadable snapshot does not abort listing.
             let mut slots = Vec::new();
             for entry in listed {
                 match entry {
-                    Ok(doc) => slots.push(json!({
-                        "name": doc.name,
-                        "domains": doc.domains.present().iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-                        "created_utc": doc.created_utc,
-                        "updated_utc": doc.updated_utc,
-                        "note": doc.note,
-                        "active": active.as_deref() == Some(doc.name.as_str()),
-                    })),
+                    Ok(doc) => {
+                        listable += 1;
+                        slots.push(json!({
+                            "name": doc.name,
+                            "domains": doc.domains.present().iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+                            "created_utc": doc.created_utc,
+                            "updated_utc": doc.updated_utc,
+                            "note": doc.note,
+                            "active": active.as_deref() == Some(doc.name.as_str()),
+                        }));
+                    }
                     Err(reason) => slots.push(json!({"error": reason})),
                 }
+            }
+            let stock = store.stock_status(&identity);
+            let backup = store.backup_last_status(&identity);
+            let mut warnings = Vec::new();
+            if let Some(err) = &stock.error {
+                warnings.push(format!("stock.json unreadable: {err}"));
+            }
+            if let Some(err) = &backup.error {
+                warnings.push(format!("backup-last.json unreadable: {err}"));
             }
             Ok(json!({
                 "identity": profile_identity_value(&identity),
                 "store": store.gpu_dir(&identity).display().to_string(),
-                "stock_present": profile_err(store.load_stock(&identity))?.is_some(),
-                "backup_last_present": profile_err(store.load_backup_last(&identity))?.is_some(),
+                "stock_present": stock.present,
+                "stock_loadable": stock.loadable,
+                "stock_error": stock.error,
+                "backup_last_present": backup.present,
+                "backup_last_loadable": backup.loadable,
+                "backup_last_error": backup.error,
+                "listable_profiles": listable,
+                "warnings": warnings,
                 "active": active,
                 "slots": slots,
             }))

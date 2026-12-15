@@ -267,6 +267,19 @@ pub(crate) fn value_is_sentinel_string(value: &Value) -> bool {
     }
 }
 
+/// True when a key holds human-readable diagnostic/annotation text rather
+/// than a measured field. Sentinel wording inside notes/reasons/hints must not
+/// be reported as a suspicious measured value.
+pub(crate) fn key_is_descriptive(key: &str) -> bool {
+    let key_lower = key.to_ascii_lowercase();
+    key_lower == "note"
+        || key_lower.ends_with("_note")
+        || matches!(
+            key_lower.as_str(),
+            "reason" | "hint" | "message" | "description"
+        )
+}
+
 /// True when a JSON value equals `0` in Python comparison terms.
 pub(crate) fn value_equals_zero(value: &Value) -> bool {
     match value {

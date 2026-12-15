@@ -903,6 +903,7 @@ fn verify_domain(
                 for (index, points) in &writes.fan_curves {
                     let read = readouts
                         .output
+                        .curves
                         .iter()
                         .find(|r| r.index == *index)
                         .ok_or_else(|| format!("fan curve {index} not reported back"))?;
@@ -1080,6 +1081,7 @@ pub fn capture_backup_now(
         .map(|report| {
             report
                 .output
+                .curves
                 .iter()
                 .map(|curve| FanCurveReadoutRecord {
                     index: curve.index,

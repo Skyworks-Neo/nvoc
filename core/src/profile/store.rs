@@ -15,6 +15,19 @@ pub const STOCK_FILE: &str = "stock.json";
 pub const BACKUP_LAST_FILE: &str = "backup-last.json";
 pub const ACTIVE_MARKER_FILE: &str = "active";
 
+/// Non-fatal status for one well-known snapshot file (`stock.json` /
+/// `backup-last.json`). `present` reflects file presence on disk; `loadable`
+/// is false (with `error`) when the file cannot be parsed/validated (e.g. a
+/// legacy or incompatible snapshot), so listings can report the problem
+/// without aborting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotStatus {
+    pub path: PathBuf,
+    pub present: bool,
+    pub loadable: bool,
+    pub error: Option<String>,
+}
+
 /// Root of the profile store. Resolve with [`ProfileStore::default_root`].
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
@@ -129,9 +142,12 @@ impl ProfileStore {
                 continue;
             }
             // Well-known snapshot files are not slots; they have their own
-            // accessors and a different schema.
-            if path.file_name().and_then(|n| n.to_str()) == Some(STOCK_FILE)
-                || path.file_name().and_then(|n| n.to_str()) == Some(BACKUP_LAST_FILE)
+            // accessors and a different schema. Compare case-insensitively
+            // so Windows filesystems (case-insensitive names) cannot surface a
+            // legacy snapshot as a malformed profile slot.
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.eq_ignore_ascii_case(STOCK_FILE)
+                || file_name.eq_ignore_ascii_case(BACKUP_LAST_FILE)
             {
                 continue;
             }
@@ -257,14 +273,54 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&path)?;
+        self.read_backup_file(&path).map(Some)
+    }
+
+    fn read_backup_file(&self, path: &Path) -> Result<SettingsBackup, Error> {
+        let bytes = fs::read(path)?;
         let backup: SettingsBackup = serde_json::from_slice(&bytes).map_err(|e| {
             Error::Custom(format!("{} is not a valid snapshot: {e}", path.display()))
         })?;
         backup
             .validate()
             .map_err(|e| Error::Custom(format!("{} is invalid: {e}", path.display())))?;
-        Ok(Some(backup))
+        Ok(backup)
+    }
+
+    /// Non-fatal presence/loadability probe for `stock.json`.
+    pub fn stock_status(&self, identity: &super::schema::GpuIdentity) -> SnapshotStatus {
+        self.snapshot_status(identity, STOCK_FILE)
+    }
+
+    /// Non-fatal presence/loadability probe for `backup-last.json`.
+    pub fn backup_last_status(&self, identity: &super::schema::GpuIdentity) -> SnapshotStatus {
+        self.snapshot_status(identity, BACKUP_LAST_FILE)
+    }
+
+    fn snapshot_status(&self, identity: &super::schema::GpuIdentity, file: &str) -> SnapshotStatus {
+        let path = self.gpu_dir(identity).join(file);
+        if !path.exists() {
+            return SnapshotStatus {
+                path,
+                present: false,
+                loadable: false,
+                error: None,
+            };
+        }
+        match self.read_backup_file(&path) {
+            Ok(_) => SnapshotStatus {
+                path,
+                present: true,
+                loadable: true,
+                error: None,
+            },
+            Err(err) => SnapshotStatus {
+                path,
+                present: true,
+                loadable: false,
+                error: Some(err.to_string()),
+            },
+        }
     }
 
     /// Mark `name` as the active slot (`None` clears the marker).
@@ -521,5 +577,114 @@ mod tests {
                 super::super::schema::DomainKind::Fan
             ]
         );
+    }
+
+    #[test]
+    fn legacy_snapshot_without_clock_lock_mode_loads_and_keeps_listing_alive() {
+        use ::nvapi::hi::{ClockDomain, ClockLockEntry, ClockLockMode, PerfLimitId};
+
+        let store = tmp_store("legacy-snapshot");
+        let identity = ident();
+        let dir = store.gpu_dir(&identity);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut backup = SettingsBackup::new(identity.clone(), "t".to_owned());
+        backup.settings.vfp_locks.insert(
+            PerfLimitId::Gpu,
+            ClockLockEntry {
+                limit: PerfLimitId::Gpu,
+                mode: ClockLockMode::ManualFrequency,
+                lock_value: Some(::nvapi::hi::ClockLockValue::Frequency(
+                    ::nvapi::hi::Kilohertz(1_500_000),
+                )),
+                select_pstate: None,
+                clock: ClockDomain::Graphics,
+            },
+        );
+        let mut value = serde_json::to_value(&backup).unwrap();
+        // Simulate a legacy schema-v1 snapshot predating `mode` and
+        // `select_pstate` in ClockLockEntry.
+        let lock = value
+            .pointer_mut("/settings/vfp_locks/Gpu")
+            .expect("serialized lock entry");
+        let map = lock.as_object_mut().unwrap();
+        map.remove("mode");
+        map.remove("select_pstate");
+        std::fs::write(
+            dir.join(STOCK_FILE),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load_stock(&identity).unwrap().expect("stock loaded");
+        let entry = loaded.settings.vfp_locks.get(&PerfLimitId::Gpu).unwrap();
+        assert_eq!(entry.mode, ClockLockMode::ManualFrequency);
+        assert!(entry.lock_value.is_some());
+
+        let status = store.stock_status(&identity);
+        assert!(status.present);
+        assert!(status.loadable, "{:?}", status.error);
+        assert!(status.error.is_none());
+        assert!(!store.backup_last_status(&identity).present);
+        // Snapshot files are never listed as slots.
+        assert!(store.list_profiles(&identity).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_snapshot_reports_diagnostic_without_aborting_listing() {
+        let store = tmp_store("bad-snapshot");
+        let identity = ident();
+        store.save_profile(&identity, &doc_named("good")).unwrap();
+        let dir = store.gpu_dir(&identity);
+        std::fs::write(dir.join(STOCK_FILE), b"{ not a snapshot").unwrap();
+        std::fs::write(
+            dir.join(BACKUP_LAST_FILE),
+            b"{\"schema_version\":999,\"kind\":\"nvoc-settings-backup\"}",
+        )
+        .unwrap();
+
+        let stock = store.stock_status(&identity);
+        assert!(stock.present);
+        assert!(!stock.loadable);
+        let stock_err = stock.error.expect("stock diagnostic");
+        assert!(stock_err.contains("stock.json"), "{stock_err}");
+
+        let backup = store.backup_last_status(&identity);
+        assert!(backup.present);
+        assert!(!backup.loadable);
+        assert!(backup.error.is_some());
+
+        // Unreadable snapshots still error through the strict restore path...
+        assert!(store.load_stock(&identity).is_err());
+        assert!(store.load_backup_last(&identity).is_err());
+        // ...but profile listing stays resilient and returns the good slot.
+        let listed = store.list_profiles(&identity).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_ok());
+    }
+
+    #[test]
+    fn list_profiles_skips_snapshot_names_case_insensitively_and_isolates_bad_slots() {
+        let store = tmp_store("list-resilient");
+        let identity = ident();
+        store.save_profile(&identity, &doc_named("good")).unwrap();
+        let dir = store.gpu_dir(&identity);
+        // Windows-style uppercase snapshot name + an unrelated legacy/corrupt
+        // JSON file that is not a slot.
+        std::fs::write(dir.join("Stock.json"), b"{ not json").unwrap();
+        std::fs::write(
+            dir.join("legacy-backup.json"),
+            b"{\"schema_version\":1,\"kind\":\"nvoc-settings-backup\"}",
+        )
+        .unwrap();
+
+        let listed = store.list_profiles(&identity).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.iter().filter(|item| item.is_ok()).count(), 1);
+        let err = listed
+            .iter()
+            .find_map(|item| item.as_ref().err())
+            .expect("legacy file diagnostic");
+        assert!(err.contains("legacy-backup.json"), "{err}");
     }
 }

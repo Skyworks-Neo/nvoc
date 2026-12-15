@@ -3685,10 +3685,13 @@ fn render_list_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
 }
 
 /// Compatibility gate for `doctor`: interface version resolved (primary or
-/// Linux driver/branch fallback), no expected-shim matrix entry missing, and
-/// no Linux-absent ID unexpectedly present. Legacy `all_resolved` is retained
-/// in JSON for compatibility but is normally false on Linux because curated
-/// entries include expected Linux-absent IDs.
+/// Linux driver/branch fallback), no expected-on-platform matrix entry
+/// missing, and no expected-absent ID unexpectedly present. Expectations are
+/// platform-aware (`DoctorPlatform`): Linux keeps the 620 shim matrix
+/// semantics; Windows ignores Linux-absent optional rows and expects curated
+/// Linux-only IDs to be absent. Legacy `all_resolved` is retained in JSON for
+/// compatibility but is normally false because curated entries include
+/// expected-absent IDs.
 fn doctor_compat_ok(report: &nvoc_core::NvapiDoctorReport) -> bool {
     report.interface_version.is_some()
         && report.all_expected_resolved()
@@ -3732,6 +3735,11 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                 })
                 .collect();
             let summary = &report.matrix_summary;
+            let all_resolved_note = if report.platform.is_linux() {
+                "legacy gate: curated entries include Linux-absent IDs, so this is commonly false on Linux; use compat_ok / all_expected_resolved / matrix_drift for drift gating"
+            } else {
+                "legacy gate: curated entries include Linux-only/Linux-absent IDs, so this is commonly false outside Linux; use compat_ok / all_expected_resolved / matrix_drift for platform-aware drift gating"
+            };
             serde_json::to_string_pretty(&json!({
                 "interface_version": report.interface_version,
                 "interface_version_source": report.interface_version_source,
@@ -3739,9 +3747,10 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                 "driver_version": report.driver_version,
                 "build_branch": report.build_branch,
                 "load_error": report.load_error,
+                "platform": report.platform.as_str(),
                 "compat_ok": compat_ok,
                 "all_resolved": report.all_resolved(),
-                "all_resolved_note": "legacy gate: curated entries include Linux-absent IDs, so this is commonly false on Linux; use compat_ok / all_expected_resolved / matrix_drift for drift gating",
+                "all_resolved_note": all_resolved_note,
                 "all_expected_resolved": report.all_expected_resolved(),
                 "matrix_drift": report.matrix_drift(),
                 "missing": report.missing(),
@@ -3787,14 +3796,17 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                 "Curated interfaces resolved: {resolved}/{total}{}",
                 if report.all_resolved() {
                     String::new()
-                } else {
+                } else if report.platform.is_linux() {
                     " (includes expected Linux-absent IDs; see compat gate below)".to_string()
+                } else {
+                    " (includes Linux-only/Linux-absent IDs; see compat gate below)".to_string()
                 }
             ));
             let s = &report.matrix_summary;
             text.push(format!(
-                "Matrix: {}/{} expected shim IDs resolved (wrapped {}, unwrapped {}, linux_absent {}); \
-                 unexpected missing {}, unexpected present {}",
+                "Matrix platform: {} (expected-on-platform {}/{}; wrapped {}, unwrapped {}, \
+                 linux_absent {}; unexpected missing {}, unexpected present {})",
+                report.platform.as_str(),
                 s.shim_resolved,
                 s.shim_total,
                 s.wrapped,
@@ -3821,13 +3833,13 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
             }
             if !s.unexpected_present.is_empty() {
                 text.push(format!(
-                    "Unexpectedly present Linux-absent IDs: {}",
+                    "Unexpectedly present platform-absent IDs: {}",
                     s.unexpected_present.join(", ")
                 ));
             }
             if !report.expected_missing().is_empty() {
                 text.push(format!(
-                    "Expected-shim curated IDs missing: {}",
+                    "Expected-on-platform curated IDs missing: {}",
                     report.expected_missing().join(", ")
                 ));
             }
@@ -6166,24 +6178,46 @@ fn execute_target(
             let listed = store.list_profiles(&identity)?;
             let active = store.active_name(&identity)?;
             let mut slots = Vec::new();
+            let mut listable = 0usize;
             for entry in listed {
                 match entry {
-                    Ok(doc) => slots.push(json!({
-                        "name": doc.name,
-                        "domains": doc.domains.present().iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-                        "created_utc": doc.created_utc,
-                        "updated_utc": doc.updated_utc,
-                        "note": doc.note,
-                        "active": active.as_deref() == Some(doc.name.as_str()),
-                    })),
+                    Ok(doc) => {
+                        listable += 1;
+                        slots.push(json!({
+                            "name": doc.name,
+                            "domains": doc.domains.present().iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+                            "created_utc": doc.created_utc,
+                            "updated_utc": doc.updated_utc,
+                            "note": doc.note,
+                            "active": active.as_deref() == Some(doc.name.as_str()),
+                        }));
+                    }
                     Err(reason) => slots.push(json!({"error": reason})),
                 }
+            }
+            // Snapshot presence probing must not abort the listing when a
+            // legacy/incompatible snapshot cannot be parsed: report presence
+            // from the filesystem and surface a warning diagnostic instead.
+            let stock = store.stock_status(&identity);
+            let backup = store.backup_last_status(&identity);
+            let mut warnings = Vec::new();
+            if let Some(err) = &stock.error {
+                warnings.push(format!("stock.json unreadable: {err}"));
+            }
+            if let Some(err) = &backup.error {
+                warnings.push(format!("backup-last.json unreadable: {err}"));
             }
             Ok(json!({
                 "uuid": identity.uuid,
                 "store": store.gpu_dir(&identity).display().to_string(),
-                "stock_present": store.load_stock(&identity)?.is_some(),
-                "backup_last_present": store.load_backup_last(&identity)?.is_some(),
+                "stock_present": stock.present,
+                "stock_loadable": stock.loadable,
+                "stock_error": stock.error,
+                "backup_last_present": backup.present,
+                "backup_last_loadable": backup.loadable,
+                "backup_last_error": backup.error,
+                "listable_profiles": listable,
+                "warnings": warnings,
                 "active": active,
                 "slots": slots,
             }))
@@ -6863,6 +6897,11 @@ fn execute_target(
                     }
                 }
             }
+            // All enriched sections carry their own availability notes;
+            // clear the shared NVAPI error ledger so annotate_last_error does
+            // not stamp a stale fallback-probe error (e.g. a V2 tier -9 that
+            // was superseded by V1) onto ecc.last_error.
+            nvoc_core::clear_status_error();
             Ok(value)
         }
         Command::GetSettings => {
@@ -7247,20 +7286,66 @@ fn execute_target(
                 Some(d) => vec![*d],
                 None => vec![0, 1, 2, 3],
             };
-            // Pull each domain's table, keyed by the ACTUAL domain id (not
-            // its position in `domains`); bail on the first unsupported.
-            let mut per_domain: Vec<(usize, Vec<nvoc_core::PStateLevelEntry>)> = Vec::new();
-            for d in &domains {
-                let r = run(target, QueryNvapiPStateLevels { domain: *d })?.output;
-                match r {
-                    Some(mut info) => {
-                        info.pstates.sort_by_key(|p| p.pstate);
-                        per_domain.push((*d, info.pstates));
-                    }
-                    None => {
-                        return Ok(json!({"supported": false}));
-                    }
+            // Clock-domain identity (GPU-specific in general; resolved by the ref tool
+            // via 0x57B5A5DF). User-confirmed on RTX 4060 Laptop and matching
+            // NVML's pstate-limits naming: 0=Graphics/core, 2=Memory, 3=Video.
+            let domain_name = |d: usize| -> Option<&'static str> {
+                match d {
+                    0 => Some("graphics"),
+                    1 => Some("host"), // domain 1 = Host (confirmed via TUI)
+                    2 => Some("memory"),
+                    3 => Some("video"),
+                    _ => None,
                 }
+            };
+            // Pull each domain's table, keyed by the ACTUAL domain id (not
+            // its position in `domains`). In the default all-domain read a
+            // domain the driver does not expose (e.g. domain 1 = host on
+            // Turing) is recorded in missing_domains instead of rejecting the
+            // whole table; an explicit --domain request still reports
+            // supported:false with that domain in missing_domains.
+            let mut per_domain: Vec<(usize, Vec<nvoc_core::PStateLevelEntry>)> = Vec::new();
+            let mut missing_domains: Vec<Value> = Vec::new();
+            let mut domain_errors: Vec<String> = Vec::new();
+            for d in &domains {
+                match run(target, QueryNvapiPStateLevels { domain: *d }) {
+                    Ok(r) => match r.output {
+                        Some(mut info) => {
+                            info.pstates.sort_by_key(|p| p.pstate);
+                            per_domain.push((*d, info.pstates));
+                        }
+                        None => missing_domains.push(json!({
+                            "domain": d,
+                            "domain_name": domain_name(*d),
+                            "reason": "driver returned no P-State level table for this domain",
+                        })),
+                    },
+                    Err(err) if domains.len() > 1 => {
+                        let message = err.to_string();
+                        domain_errors.push(format!("domain {d}: {message}"));
+                        missing_domains.push(json!({
+                            "domain": d,
+                            "domain_name": domain_name(*d),
+                            "error": message,
+                        }));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if per_domain.is_empty() {
+                if !domain_errors.is_empty() {
+                    return Err(CliError::new(format!(
+                        "get-pstate-lock: P-State level table query failed for all requested domains: {}",
+                        domain_errors.join("; ")
+                    )));
+                }
+                return Ok(json!({
+                    "supported": false,
+                    "locked_pstates": [],
+                    "pstates": [],
+                    "missing_domains": missing_domains,
+                    "reason": "driver returned no P-State level table for any requested domain",
+                }));
             }
             // Build the union of pstate numbers across ALL queried domains
             // (not just the first): a roster carried only by a non-zero
@@ -7289,22 +7374,10 @@ fn execute_target(
                     .find(|p| p.pstate == pstate)
                     .and_then(|p| if max { p.max_mhz } else { p.min_mhz })
             };
-            // Clock-domain identity (GPU-specific in general; resolved by the ref tool
-            // via 0x57B5A5DF). User-confirmed on RTX 4060 Laptop and matching
-            // NVML's pstate-limits naming: 0=Graphics/core, 2=Memory, 3=Video.
-            // We emit one sub-object per domain named after NVML's domain, each
-            // with max_frequency_mhz/min_frequency_mhz so the renderer compacts
-            // them to "Frequency: Max X MHz, Min Y MHz" (and we omit zeroed
-            // domains entirely to keep output terse).
-            let domain_name = |d: usize| -> Option<&'static str> {
-                match d {
-                    0 => Some("graphics"),
-                    1 => Some("host"), // domain 1 = Host (confirmed via TUI)
-                    2 => Some("memory"),
-                    3 => Some("video"),
-                    _ => None,
-                }
-            };
+            // We emit one sub-object per domain named after NVML's domain,
+            // each with max_frequency_mhz/min_frequency_mhz so the renderer
+            // compacts them to "Frequency: Max X MHz, Min Y MHz" (and we omit
+            // zeroed domains entirely to keep output terse).
             let mut levels: Vec<serde_json::Value> = Vec::new();
             for pstate in pstates {
                 // One flat entry per pstate: max_<domain>_mhz / min_<domain>_mhz
@@ -7341,6 +7414,7 @@ fn execute_target(
                 "supported": true,
                 "locked_pstates": locked.iter().copied().collect::<Vec<u8>>(),
                 "pstates": levels,
+                "missing_domains": missing_domains,
             }))
         }
         Command::GetSupportedLegacyApplicationFreq => {
@@ -7400,9 +7474,12 @@ fn execute_target(
             }
         }
         Command::GetFanCurve => {
-            let curves = run(target, GetFanCurves)?.output;
+            let info = run(target, GetFanCurves)?.output;
             Ok(json!({
-                "curves": curves
+                "supported": info.supported,
+                "layout": info.layout,
+                "reason": info.reason,
+                "curves": info.curves
                     .iter()
                     .map(|c| json!({
                         "index": c.index,
@@ -7412,6 +7489,7 @@ fn execute_target(
                         })).collect::<Vec<_>>(),
                     }))
                     .collect::<Vec<_>>(),
+                "legacy_policy_ids": info.legacy_policy_ids,
             }))
         }
         Command::GetFanPolicyInfo => {
@@ -8678,7 +8756,6 @@ fn execute_target(
             let vrm_devices = run(target, QueryNvapiVoltDevices)
                 .ok()
                 .and_then(|r| r.output);
-            let rail_mask_for_devices = rails.as_ref().map(|r| r.rail_mask);
             let vrm_devices_json: Option<Vec<Value>> = vrm_devices.as_ref().map(|devices| {
                 devices
                     .iter()
@@ -8687,29 +8764,18 @@ fn execute_target(
                         let max_mv = d.max_uV as f64 / 1000.0;
                         let default_mv = d.default_uV as f64 / 1000.0;
                         let step_mv = d.step_uV as f64 / 1000.0;
-                        let in_mask = if d.rail_index < 32 {
-                            rail_mask_for_devices.map(|mask| mask & (1u32 << d.rail_index) != 0)
-                        } else {
-                            Some(false)
-                        };
-                        let out_of_mask = in_mask == Some(false) || d.rail_index >= 32;
                         let monitor = d.device_type == 3;
                         let mut flags: Vec<&'static str> = Vec::new();
                         if monitor {
                             flags.push("monitor");
-                        }
-                        if d.device_type == 1 && out_of_mask {
-                            flags.push("out-of-mask rail_index");
                         }
                         if d.device_type != 1 && !monitor {
                             flags.push("unknown device_type");
                         }
                         let row_kind = if monitor {
                             "monitor"
-                        } else if d.device_type == 1 && d.rail_index_valid {
-                            "voltage_rail"
                         } else if d.device_type == 1 {
-                            "voltage_rail_out_of_mask"
+                            "voltage_rail"
                         } else {
                             "unknown"
                         };
@@ -8726,11 +8792,10 @@ fn execute_target(
                             },
                             "domain": d.domain,
                             "monitor": monitor,
-                            "out_of_mask": out_of_mask,
-                            "out_of_rail_mask": out_of_mask,
-                            "rail_index": d.rail_index,
-                            "rail_index_valid": d.rail_index_valid,
-                            "rail_index_in_rail_mask": in_mask,
+                            // driver-private opaque domain/rail reference
+                            // (dword 23; NOT a VoltRails rail bit)
+                            "domain_ref": d.domain_ref,
+                            "type_code": d.type_code,
                             "row_kind": row_kind,
                             "flags": flags,
                             // exact µV + consistent float mV (no integer truncation)
@@ -8834,6 +8899,7 @@ fn execute_target(
                         c.max_raw,
                         current_raw,
                         c.is_current_like(),
+                        c.is_zeroed(),
                         c.is_unbounded_sentinel(),
                         c.is_board_power(),
                         c.is_ocp_current(),
@@ -8863,6 +8929,7 @@ fn execute_target(
                 "tgp_range": tgp_range.as_ref().map(tgp_range_json),
                 "control": snap.control.map(|(values, compact)| json!({
                     "values": values,
+                    "values_order": "positional: values[i] pairs with policies[i] (not keyed by policy index)",
                     "compact_geometry": compact,
                 })),
             }))
@@ -9408,19 +9475,23 @@ fn execute_target(
                                 row_default_watt = Some(row.default_raw as f64 / 1000.0);
                             }
                             row_unbounded_sentinel = row.is_unbounded_sentinel();
-                            if row.is_unbounded_sentinel() || row.is_current_like() {
+                            if row.is_zeroed()
+                                || row.is_unbounded_sentinel()
+                                || row.is_current_like()
+                            {
+                                let why = if row.is_zeroed() {
+                                    "a zeroed/uninstantiated row (min/default/max all 0)"
+                                } else if row.is_current_like() {
+                                    "a current-like channel"
+                                } else {
+                                    "the unbounded sentinel row"
+                                };
                                 return Err(CliError::new(format!(
-                                    "set-pwr-cur-limit: policy index {idx} identity ({},{}) is {} \
+                                    "set-pwr-cur-limit: policy index {idx} identity ({},{}) is {why} \
                                      — not a real TGP/board-power target; pick a plausible \
                                      non-sentinel power row from get-pwr-cur-info (or omit \
                                      --policy-index to use the resolved TGP range row)",
-                                    row.policy_id,
-                                    row.subtype,
-                                    if row.is_current_like() {
-                                        "a current-like channel"
-                                    } else {
-                                        "the unbounded sentinel row"
-                                    },
+                                    row.policy_id, row.subtype,
                                 )));
                             }
                         }
@@ -9572,7 +9643,10 @@ fn execute_target(
                 })?
             };
             if !channel.accepts_write_raw(value_raw) {
-                let why = if channel.is_current_like() {
+                let why = if channel.is_zeroed() {
+                    "zeroed/uninstantiated row (min/default/max all 0); no writable window, \
+                     every write is refused by the library"
+                } else if channel.is_current_like() {
                     "current-like rows must stay within the OCP hard clamp 1000..=5001000 mA; \
                      raw 0, 1..999 and u32::MAX are rejected by the library"
                 } else {
@@ -9753,6 +9827,7 @@ fn execute_target(
         Command::GetTopRelsRatio => {
             // full relation table (GetInfo): idx, src, dst, dir, default
             let relations = run(target, QueryTopRelsRelations)?.output;
+            let relations_empty = relations.is_empty();
             let mut out = serde_json::Map::new();
             if !relations.is_empty() {
                 let rows: Vec<Value> = relations
@@ -9779,10 +9854,12 @@ fn execute_target(
                 out.insert("relations".into(), json!(rows));
             }
             let Some((offset, raw)) = run(target, QueryNvapiTopRelsRatio)?.output else {
-                out.insert(
-                    "control".into(),
-                    json!({"supported": false, "note": "TopRels control answers on 50-series only (Pascal/Turing -103, Ampere-only -1 live; Pascal/Turing -103)"}),
-                );
+                let note = if relations_empty {
+                    "TopRels GetInfo reports no populated relation records on this GPU/driver; control read skipped because a zero-seeded GetControl response has no valid ratio"
+                } else {
+                    "TopRels control answers on 50-series only (Pascal/Turing -103, Ampere-only -1 live; Pascal/Turing -103)"
+                };
+                out.insert("control".into(), json!({"supported": false, "note": note}));
                 return Ok(Value::Object(out));
             };
             out.insert("offset".into(), json!(offset));
@@ -10243,17 +10320,47 @@ fn execute_target(
                     let wpb = v.masks.len() / 2;
                     // domain-scoped segment view; points are attributed by
                     // falling inside one of these segments' index ranges
-                    let bank_segments: Vec<_> = v
+                    let bank_all_segments: Vec<_> = v
                         .segments
                         .iter()
-                        .filter(|s| {
-                            s.bank as usize == bank
-                                && domain_filter.is_none_or(|h| s.domain_hint == h)
-                        })
+                        .filter(|s| s.bank as usize == bank)
                         .collect();
+                    let bank_segments: Vec<_> = bank_all_segments
+                        .iter()
+                        .copied()
+                        .filter(|s| domain_filter.is_none_or(|h| s.domain_hint == h))
+                        .collect();
+                    let mut available_domains: Vec<&'static str> = Vec::new();
+                    for segment in &bank_all_segments {
+                        let domain = segment.domain_hint.as_str();
+                        if !available_domains.contains(&domain) {
+                            available_domains.push(domain);
+                        }
+                    }
+                    // Some tables (e.g. Turing) genuinely lack a requested
+                    // domain such as `sys`: emit an explanatory note instead of
+                    // leaving empty points/segments ambiguous.
+                    let domain_note = domain_filter.and_then(|requested| {
+                        if !bank_segments.is_empty() {
+                            return None;
+                        }
+                        let available = if available_domains.is_empty() {
+                            "none".to_string()
+                        } else {
+                            available_domains.join(", ")
+                        };
+                        Some(format!(
+                            "requested domain '{}' has no segments in bank {bank}; \
+                             available domains: {available}. Empty points/segments is \
+                             expected on tables that do not expose this domain (e.g. Turing sys).",
+                            requested.as_str()
+                        ))
+                    });
                     json!({
                         "bank": bank,
                         "domain": domain_filter.map(|h| h.as_str()),
+                        "available_domains": available_domains,
+                        "domain_note": domain_note,
                         "infer_missing_field": infer,
                         "masks": v.masks[bank * wpb..(bank + 1) * wpb]
                             .iter()
@@ -10436,7 +10543,7 @@ fn execute_target(
             // 不需要管理员；--all 不过滤非 NVIDIA 适配器。
             // 反向解析：取 live 镜像逐片段 diff（orig→new + u32 LE 解读），
             // GPU 不可读时降级为纯解码。
-            let live = run(target, QueryVbiosImage).ok().map(|r| r.output);
+            let live = run(target, QueryVbiosImage).ok().map(|r| r.output.bytes);
             let mut statuses = run(target, QueryVbiosOverrideStatus)?.output;
             if !invocation.options.contains_key("all") {
                 statuses.retain(|a| a.is_nvidia);
@@ -11238,7 +11345,7 @@ fn execute_target(
             // prints the full structural dump (BIT token table + Fermi-model
             // raw blocks); --out <file> writes the raw image.
             let mut linux_bdf: Option<String> = None;
-            let image = if cfg!(target_os = "linux") {
+            let (image, readout_meta) = if cfg!(target_os = "linux") {
                 let minor = nvoc_core::nvml::query_nvml_minor_number(target.nvml()?, target.id.0)
                     .map_err(|e| CliError::new(format!("get-vbios: NVML minor ({e})")))?;
                 let root = linux_vbios_root();
@@ -11260,9 +11367,31 @@ fn execute_target(
                     }
                 };
                 linux_bdf = Some(bdf);
-                image
+                (image, None)
             } else {
-                run(target, QueryVbiosImage)?.output
+                let readout = run(target, QueryVbiosImage)?.output;
+                let meta = (
+                    readout.checksums_ok,
+                    readout.image_len,
+                    readout.cap,
+                    readout.requested_cap,
+                    readout.driver_capped,
+                    readout.warnings,
+                );
+                (readout.bytes, Some(meta))
+            };
+            let attach_readout = |value: &mut Value| {
+                if let Some((checksums_ok, image_len, cap, requested_cap, driver_capped, warnings)) =
+                    &readout_meta
+                    && let Some(obj) = value.as_object_mut()
+                {
+                    obj.insert("checksums_ok".to_string(), json!(checksums_ok));
+                    obj.insert("image_len".to_string(), json!(image_len));
+                    obj.insert("image_cap".to_string(), json!(cap));
+                    obj.insert("requested_image_cap".to_string(), json!(requested_cap));
+                    obj.insert("driver_capped".to_string(), json!(driver_capped));
+                    merge_vbios_readout_warnings(value, warnings);
+                }
             };
             // --verbose 合并了退役的 --enable-detail-parser /
             // --maxwell-vftable-decode（Boost 2.0 阶梯现为 detail 输出的一节）。
@@ -11281,6 +11410,7 @@ fn execute_target(
                         "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
                         "status_string": status_string,
                     });
+                    attach_readout(&mut value);
                     if detail {
                         value["detail"] = decode_vbios_detail(&image)?;
                     }
@@ -11288,7 +11418,9 @@ fn execute_target(
                 }
                 None => {
                     if detail {
-                        return decode_vbios_detail(&image);
+                        let mut value = decode_vbios_detail(&image)?;
+                        attach_readout(&mut value);
+                        return Ok(value);
                     }
                     let version = run(target, QueryVbiosVersion).ok().map(|r| r.output);
                     let dump = invocation.options.contains_key("dump");
@@ -11297,7 +11429,7 @@ fn execute_target(
                         let fermi_model = bit_summary
                             .as_ref()
                             .map(|s| vbios::parse_fermi_model(&image, s));
-                        Ok(json!({
+                        let mut value = json!({
                             "version": version,
                             "size": image.len(),
                             "boot_magic": format!("{:02x} {:02x}", image[0], image[1]),
@@ -11305,7 +11437,9 @@ fn execute_target(
                             "fermi_model": fermi_model,
                             "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
                             "status_string": status_string,
-                        }))
+                        });
+                        attach_readout(&mut value);
+                        Ok(value)
                     } else {
                         // brief: version, size, BIT offset + token count, perf
                         // layout byte — everything else needs --dump
@@ -11314,7 +11448,7 @@ fn execute_target(
                             .as_ref()
                             .and_then(|s| s.token_raw(&image, 'P'))
                             .and_then(|raw| vbios::perf_layout_byte(&image, raw));
-                        Ok(json!({
+                        let mut value = json!({
                             "version": version,
                             "size": image.len(),
                             "bit_offset": bit.as_ref().map(|s| s.bit_offset),
@@ -11322,7 +11456,9 @@ fn execute_target(
                             "perf_table_layout": perf_layout.map(|b| format!("{:#04x}", b)),
                             "security_flags": security_flags.map(|f| format!("{:#010x}", f)),
                             "status_string": status_string,
-                        }))
+                        });
+                        attach_readout(&mut value);
+                        Ok(value)
                     }
                 }
             }
@@ -16038,6 +16174,27 @@ fn option_u32(invocation: &Invocation, name: &str) -> CliResult<Option<u32>> {
     }
 }
 
+/// Append live-readout warnings to a decoded VBIOS value without dropping
+/// warnings already emitted by the detail decoder (e.g. dual VP banks differ).
+/// Existing entries are preserved and duplicates are skipped.
+fn merge_vbios_readout_warnings(value: &mut Value, new_warnings: &[String]) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let mut merged: Vec<Value> = obj
+        .get("warnings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for warning in new_warnings {
+        let item = json!(warning);
+        if !merged.contains(&item) {
+            merged.push(item);
+        }
+    }
+    obj.insert("warnings".to_string(), Value::Array(merged));
+}
+
 fn option_one<'a>(invocation: &'a Invocation, name: &str) -> Option<&'a str> {
     invocation
         .options
@@ -17678,6 +17835,8 @@ fn tgp_range_json(range: &nvoc_core::TgpWattRangeInfo) -> Value {
 /// pure and testable without constructing the foreign type):
 /// - unit kind follows `is_current_like()` (current rails are mA/A, power rows
 ///   mW/W);
+/// - zeroed/uninstantiated rows (`is_zeroed()`) are annotated as
+///   `zeroed_uninstantiated_row` before sentinel/nonzero window rules;
 /// - `is_unbounded_sentinel()` and the max sentinel are annotated instead of
 ///   rendering 5001 W as a real limit;
 /// - a live current reading >= 5_000_000 is annotated as a live sentinel rather
@@ -17695,6 +17854,7 @@ fn power_channel_policy_row(
     max_raw: u32,
     current_raw: Option<u32>,
     is_current_like: bool,
+    is_zeroed: bool,
     is_unbounded_sentinel: bool,
     is_board_power: bool,
     is_ocp_current: bool,
@@ -17703,7 +17863,7 @@ fn power_channel_policy_row(
     msvdd_match: bool,
     is_resolved_tgp_target: bool,
 ) -> Value {
-    let zeroed = min_raw == 0 && default_raw == 0 && max_raw == 0;
+    let zeroed = is_zeroed || (min_raw == 0 && default_raw == 0 && max_raw == 0);
     let min_zero_sentinel = min_raw == 0;
     let min_marker = min_raw == 1;
     let min_sentinel = power_raw_is_sentinel(min_raw) || min_marker;
@@ -17778,7 +17938,9 @@ fn power_channel_policy_row(
     } else if is_unbounded_sentinel {
         display = format!("unbounded sentinel (no real limit): {display}");
     }
-    let write_rule = if is_current_like {
+    let write_rule = if zeroed {
+        "zeroed_uninstantiated_row"
+    } else if is_current_like {
         "current_like_ocp_envelope_1000_5001000_mA"
     } else if is_unbounded_sentinel {
         "unbounded_sentinel_row"
@@ -17801,6 +17963,7 @@ fn power_channel_policy_row(
         "is_board_power": is_board_power,
         "is_ocp_current": is_ocp_current,
         "is_current_like": is_current_like,
+        "is_zeroed": zeroed,
         "is_unbounded_sentinel": is_unbounded_sentinel,
         "unbounded": unbounded,
         "min_raw": min_raw,
@@ -20113,6 +20276,7 @@ mod fixer_regression_tests {
             5_001_000,
             Some(5_001_000),
             false,
+            false,
             true,
             false,
             false,
@@ -20143,6 +20307,7 @@ mod fixer_regression_tests {
             false,
             false,
             false,
+            false,
             true,
             false,
             false,
@@ -20164,6 +20329,7 @@ mod fixer_regression_tests {
             140_000,
             5_001_000,
             Some(5_000_000),
+            false,
             false,
             false,
             false,
@@ -20196,6 +20362,7 @@ mod fixer_regression_tests {
             5_001_000,
             Some(5_001_000),
             false,
+            false,
             true,
             false,
             false,
@@ -20206,6 +20373,40 @@ mod fixer_regression_tests {
         );
         assert_eq!(dup["is_resolved_tgp_target"], false);
         assert_eq!(dup["role"], "unbounded sentinel (no real limit)");
+
+        // RTX 2070 / driver 621.01 index 11 (11,0): zeroed/uninstantiated row.
+        // It must be identified before sentinel/nonzero window classification
+        // and must not accept writes or report as an unbounded sentinel.
+        let zeroed = power_channel_policy_row(
+            11,
+            11,
+            0,
+            0,
+            0,
+            0,
+            Some(0),
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(zeroed["is_zeroed"], true);
+        assert_eq!(zeroed["role"], "zeroed (not instantiated)");
+        assert_eq!(zeroed["write_rule"], "zeroed_uninstantiated_row");
+        assert_eq!(zeroed["accepts_write_raw_1000"], false);
+        assert_eq!(zeroed["is_unbounded_sentinel"], false);
+        assert_eq!(zeroed["unbounded"], false);
+        assert!(
+            zeroed["display"]
+                .as_str()
+                .unwrap()
+                .contains("zeroed row (not instantiated)")
+        );
     }
 
     #[test]
@@ -20461,6 +20662,7 @@ mod fixer_regression_tests {
                 driver_version: None,
                 build_branch: None,
                 load_error: None,
+                platform: nvoc_core::doctor::DoctorPlatform::Linux,
                 entries: Vec::new(),
                 matrix: Vec::new(),
                 matrix_summary: nvoc_core::NvapiDoctorMatrixSummary {
@@ -20741,5 +20943,23 @@ mod fixer_regression_tests {
         let populated = dnotifier_levels_json(&levels, Some(2), true);
         assert_eq!(populated[0]["active"], json!(false));
         assert_eq!(populated[1]["active"], json!(true));
+    }
+    #[test]
+    fn merge_vbios_readout_warnings_preserves_detail_and_dedupes() {
+        let mut detail = json!({"warnings": ["dual VP banks differ"]});
+        merge_vbios_readout_warnings(
+            &mut detail,
+            &[
+                "dual VP banks differ".to_string(),
+                "checksum mismatch".to_string(),
+            ],
+        );
+        assert_eq!(
+            detail["warnings"],
+            json!(["dual VP banks differ", "checksum mismatch"])
+        );
+        let mut empty = json!({"size": 1});
+        merge_vbios_readout_warnings(&mut empty, &[]);
+        assert_eq!(empty["warnings"], json!([]));
     }
 }

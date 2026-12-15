@@ -299,6 +299,7 @@ pub fn capture_context(
         .map(|report| {
             report
                 .output
+                .curves
                 .iter()
                 .map(|curve| FanCurveReadoutRecord {
                     index: curve.index,

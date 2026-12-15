@@ -71,6 +71,16 @@ choice, using `-g/--gpu` as the NVAPI GPU selector, default `0xF0100`):
 - `--skip-identity` — skip `get-info`/`doctor` identity capture and use a
   GPU-selector slug (`nvidia-smi` health check still runs).
 
+**Windows / non-Linux behavior:** the kernel-log Xid guard is Linux-only. On
+Windows the runner auto-disables it with backend `disabled (non-linux)` and an
+explicit report note (CLI stdout/stderr is still scanned for Xid/PMU/RESET
+markers), so `--no-xid-check` is optional rather than mandatory. `doctor` is
+platform-aware: Linux-only shim interfaces (`0xBF75A81E`, `0x4E0B05ED`,
+`0x7B9681DA`) are expected absent and Linux-absent matrix rows are optional on
+Windows, giving `compat_ok=true` on a healthy Windows driver despite
+`all_resolved=false`. `get-vbios-payload-status` classifies the Linux-only lane
+as `UNSUPPORTED` (`linux-only`), and `get-edid` resolves the connected display
+id from `get-display-list` dynamically (Linux fallback `0x00010001`).
 `nvoc-cli nvapi-audit` spawns itself via `std::env::current_exe()` for each
 probe (works for debug and release binaries; recorded as `runner.cli` in the
 report). `-O json` prints the raw report JSON document (not the per-GPU
@@ -171,10 +181,12 @@ not per-probe fields. `runner.script` identifies the native implementation
   commands -> `ERROR`; process timeout -> `TIMEOUT`;
 - `doctor` verdicts: non-object output or a JSON object with no `entries` (or
   zero entries) -> `ERROR`; `resolved_count == 0` (`0/N` entries resolved) ->
-  `UNSUPPORTED`; `OK` requires `all_resolved: true`, non-null
-  `interface_version`, no missing entries, no `load_error`, and all entries
-  resolved; partial resolution, missing interfaces, `load_error`, null
-  `interface_version`, or `all_resolved` not `true` -> `SUSPICIOUS`;
+  `UNSUPPORTED`; `OK` requires the platform-aware gate (`compat_ok: true` when
+  present, plus non-null `interface_version`, no `load_error`, no
+  `expected_missing`, and all expected interfaces resolved); legacy
+  `all_resolved: false` alone is informational outside Linux because curated
+  Linux-only IDs remain absent. Real `expected_missing`/`matrix_drift`,
+  `load_error`, or null `interface_version` -> `SUSPICIOUS`;
 - silent rc=0 empty output for `get-supported-legacy-application-freq` and
   `get-legacy-gpc-rail-volt-range` -> `SUSPICIOUS` (hides errors); this covers
   JSON `null`/`[]`/`{}`/`""` and zero-byte or whitespace-only stdout (the
@@ -188,16 +200,19 @@ not per-probe fields. `runner.script` identifies the native implementation
   `equ_control.entries[].index = 1001` are not flagged), `u32::MAX` sentinel,
   implausible `<1 MHz` values, `get-info` arch decoded as `Unknown`, all-zero
   private VFT defaults, supported=true all-zero fan policy, `get-status` rail
-  sum exceeding **1.5×** `power_draw_w` at draw >=10 W (low idle draw excluded
-  and annotated in CLI output), null `power_summary`,
-  `get-pstate-freq-range` memory 0/0 hiding N/A, scan-returned-count-0 fake-OK,
+  sum exceeding **1.5×** `power_draw_w` at draw >=10 W when the CLI has NOT
+  already self-disclosed it via `power_rails_sum_mismatch` +
+  `power_rails_sum_note` (low idle draw excluded and annotated in CLI output),
+  `power_summary` null, `get-pstate-freq-range` memory 0/0 hiding N/A,
+  scan-returned-count-0 fake-OK only when there is no `probe_errors > 0` /
+  `last_probe_error` evidence (a completed all-failed scan is not fake-OK),
   silent positional domain refusal without error/reason, wrong-domain
   `--domain sys` -> `msd`,
-  `get-dnotifier` active level with null watts, `get-volt-rail-info`
-  `vrm_devices.rail_index` outside `rail_mask`, `get-perf-policies`
+  `get-dnotifier` active level with null watts, `get-perf-policies`
   `decrease_reasons.bits=0` while doctor reports `GetPerfDecreaseInfo` QI
   NULL, and `get-thermal-channels` hotspot register decoding poison (17 C /
-  below `GPU_AVG`).
+  below `GPU_AVG`). (`get-volt-rail-info` `vrm_devices.domain_ref` is opaque
+  driver metadata, not a `rail_mask` bit, and is not flagged.)
 
 **Heuristic coverage limits:** `sanity` and `notes` in the catalog are prior
 manual-audit annotations from the reference GB10 audit, not verdict inputs.

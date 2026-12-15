@@ -7,8 +7,9 @@ use super::ProbeCatalogEntry;
 use super::heuristics::DoctorInterfaces;
 use super::process::truncate_text;
 use super::util::{
-    format_python_g, number_is_sentinel, parse_int_value, python_display_value, python_truthy,
-    truncate_chars, value_equals_zero, value_is_empty, value_is_sentinel_string, value_number,
+    format_python_g, key_is_descriptive, number_is_sentinel, parse_int_value, python_display_value,
+    python_truthy, truncate_chars, value_equals_zero, value_is_empty, value_is_sentinel_string,
+    value_number,
 };
 use serde_json::Value;
 
@@ -16,6 +17,40 @@ fn add_reason(checks: &mut Vec<String>, reason: String) {
     if !checks.contains(&reason) {
         checks.push(reason);
     }
+}
+
+/// Keys whose values are human-readable display strings rather than machine
+/// measurements (e.g. `display` on power rows). Sentinel text inside them is
+/// explanatory, not evidence of a fabricated limit.
+fn key_is_display(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "display" || lower.ends_with("_display")
+}
+
+/// Path segments naming a `display` / `*_display` field.
+fn path_is_display(path: &str) -> bool {
+    path.split(['.', '[']).any(key_is_display)
+}
+
+/// Raw driver-unit fields (`*_raw`, `raw`) intentionally carry sentinel values
+/// (5001000 / u32::MAX) as annotations; they are not parsed limits.
+fn key_is_raw(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "raw" || lower.ends_with("_raw")
+}
+
+fn path_is_raw(path: &str) -> bool {
+    path.split(['.', '[']).any(key_is_raw)
+}
+
+/// `control.values` is the positional raw driver control array paired with the
+/// `policies` table. Its values are raw sentinels by contract, not rendered
+/// limits, so they are exempt from sentinel/u32::MAX heuristics.
+fn path_is_raw_control_values(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "control.values"
+        || lower.starts_with("control.values[")
+        || lower.contains(".control.values")
 }
 
 fn walk_values<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, String, &'a Value)>) {
@@ -149,15 +184,19 @@ pub fn run_sanity_checks(
     let mut u32max_paths: Vec<String> = Vec::new();
     let mut tiny_mhz: Vec<String> = Vec::new();
     for (path, key, value) in walked {
+        let sentinel_exempt = path_is_display(&path)
+            || path_is_raw(&path)
+            || path_is_raw_control_values(&path)
+            || key_is_descriptive(&key);
         match value {
             Value::String(text) if !text.trim().is_empty() => {
                 if key == "last_error" {
                     nested_errors.push(format!("{path}={}", truncate_text(text, 80)));
-                } else if value_is_sentinel_string(value) {
+                } else if !sentinel_exempt && value_is_sentinel_string(value) {
                     sentinel_paths.push(path);
                 }
             }
-            Value::Number(_) => {
+            Value::Number(_) if !sentinel_exempt => {
                 if number_is_sentinel(value, &path, &key, probe_power_context) {
                     sentinel_paths.push(path.clone());
                 }
@@ -322,7 +361,18 @@ pub fn run_sanity_checks(
                         // >1.5x; the rail telemetry is not a board-power sum
                         // at low idle draw. Compare only at >=10 W, matching
                         // the CLI's mismatch-flag threshold.
-                        if draw >= 10.0 && sum > 1.5 * draw {
+                        // The CLI already emits power_rails_sum_mismatch + an
+                        // explicit caution note when it detects the same >1.5x
+                        // overcount; do not report a self-disclosed rail-sum
+                        // caveat as a silent audit defect.
+                        let self_disclosed =
+                            map.get("power_rails_sum_mismatch").and_then(Value::as_bool)
+                                == Some(true)
+                                && map
+                                    .get("power_rails_sum_note")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|note| !note.is_empty());
+                        if draw >= 10.0 && sum > 1.5 * draw && !self_disclosed {
                             add_reason(
                                 &mut checks,
                                 format!(
@@ -359,7 +409,22 @@ pub fn run_sanity_checks(
             .any(|arg| arg == "--scan" || arg == "--scan-ports")
     {
         if let Value::Object(map) = output {
-            if map.get("count").is_some_and(value_equals_zero) {
+            // A completed scan where every address failed has count=0 AND
+            // probe_errors>0 + last_probe_error (>0 probes were actually
+            // issued). The fake-OK signature is count=0 with no probe-error
+            // evidence at all.
+            let probe_errors = map
+                .get("probe_errors")
+                .and_then(value_number)
+                .unwrap_or(0.0);
+            let has_probe_error = map
+                .get("last_probe_error")
+                .and_then(Value::as_str)
+                .is_some_and(|err| !err.is_empty());
+            if map.get("count").is_some_and(value_equals_zero)
+                && probe_errors <= 0.0
+                && !has_probe_error
+            {
                 add_reason(
                     &mut checks,
                     "scan returned count=0 with ok=true (possible fake-OK when I2C API is absent)"
@@ -475,43 +540,6 @@ pub fn run_sanity_checks(
                             );
                         }
                     }
-                }
-            }
-        }
-    }
-
-    if command == "get-volt-rail-info" {
-        if let Value::Object(map) = output {
-            let mask = map.get("rail_mask").and_then(|v| parse_int_value(Some(v)));
-            if let (Some(mask), Some(Value::Array(devices))) = (mask, map.get("vrm_devices")) {
-                let mut outside: Vec<i64> = Vec::new();
-                for device in devices {
-                    let Some(device_map) = device.as_object() else {
-                        continue;
-                    };
-                    let Some(rail_index) = device_map
-                        .get("rail_index")
-                        .and_then(|v| parse_int_value(Some(v)))
-                    else {
-                        continue;
-                    };
-                    let bit_set = (0..63).contains(&rail_index) && ((mask >> rail_index) & 1) != 0;
-                    if !bit_set {
-                        outside.push(rail_index);
-                    }
-                }
-                if !outside.is_empty() {
-                    let mask_display = match map.get("rail_mask") {
-                        None | Some(Value::Null) => "None".to_string(),
-                        Some(v) => python_display_value(v),
-                    };
-                    add_reason(
-                        &mut checks,
-                        format!(
-                            "vrm_devices rail_index {outside:?} outside rail_mask {mask_display} \
-                             (device/rail association mismatch)"
-                        ),
-                    );
                 }
             }
         }

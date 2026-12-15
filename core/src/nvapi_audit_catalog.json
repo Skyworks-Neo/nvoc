@@ -8,15 +8,20 @@
       "backend": "none",
       "needs_gpu": false,
       "mode": "read-only",
-      "nvapi_api": "nvapi_QueryInterface (53 probes)",
+      "nvapi_api": "nvapi_QueryInterface (81 curated probes + platform-aware 688-entry matrix)",
       "nvapi_id": null,
-      "sanity": "QI null-check only; no GPU needed. Linux 620: 52/53 resolved, missing NvAPI_GPU_GetPerfDecreaseInfo (0x7F7F4600); interface_version null from absent 0x01053FA5; ignores backend/GPU flags.",
-      "notes": "Audit SUSPICIOUS; rc=1 when all_resolved=false; bypasses standard envelope.",
+      "sanity": "QI null-check only; no GPU needed. Curated 81 probes plus full 688-entry matrix. Linux 620 expects Wrapped/Unwrapped present and LinuxAbsent absent; Windows treats LinuxAbsent as platform-optional and expects the three curated Linux-only IDs (NvAPI_SYS_GetDriverAndBranchVersionEx 0xBF75A81E, Unknown_4E0B05ED, Unknown_7B9681DA) absent (589 expected shim rows on Windows vs 592 on Linux). compat_ok/all_expected_resolved/matrix_drift are platform-aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
+      "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620 reference: legacy 52/53 resolved; Windows 621.01: compat_ok=true despite Linux-only missing IDs.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "all_resolved",
         "interface_version",
-        "load_error"
+        "load_error",
+        "platform",
+        "compat_ok",
+        "all_expected_resolved",
+        "matrix_drift",
+        "expected_missing"
       ]
     },
     {
@@ -68,8 +73,8 @@
       "mode": "read-only",
       "nvapi_api": "GetArchInfo; GetGpuCoreCount; GetECCStatusInfo; multi",
       "nvapi_id": "0xD8265D24; 0xC7026A87; 0xCA1DDAF3",
-      "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted.",
-      "notes": "Audit SUSPICIOUS.",
+      "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted; unsupported compute_caps counters serialize null. Windows 621.01 RTX 2070: compute_caps reports total_tpc_count=0 (driver 0 placeholder) and total_sm_count=-104 (NVAPI_NOT_SUPPORTED status; JSON value null) — truthful driver quirks, not audit drift.",
+      "notes": "Audit SUSPICIOUS (GB10 identity caveats); Windows compute_caps total_tpc_count=0/total_sm_count=-104 observations documented.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "id",
@@ -139,13 +144,16 @@
       "mode": "read-only",
       "nvapi_api": "sysfs ROM / NVML VBIOS version",
       "nvapi_id": null,
-      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11 (absent on Linux shim).",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes).",
+      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "version",
-        "bios_version",
-        "source",
+        "checksums_ok",
+        "image_len",
+        "image_cap",
+        "requested_image_cap",
+        "driver_capped",
         "warnings"
       ]
     },
@@ -177,8 +185,8 @@
       "mode": "read-only",
       "nvapi_api": "nvidia-smi --query-gpu + modinfo/proc + B' status",
       "nvapi_id": null,
-      "sanity": "Raw flat JSON (no envelope). GB10: power_summary null because query fields power.min/power.max are invalid; module marker/conf/payloads synced with /proc, sysfs, modinfo.",
-      "notes": "Audit SUSPICIOUS (power_summary always null).",
+      "sanity": "Linux-only lane (GSP override payload + kernel-module patch; no Windows registry equivalent). On Windows the CLI refuses with an explicit Linux-only error -> audit verdict UNSUPPORTED, status linux-only. On Linux real filesystem/parse failures remain ERROR. Raw flat JSON (no envelope); GB10: power_summary null because query fields power.min/power.max are invalid; module marker/conf/payloads synced with /proc, sysfs, modinfo.",
+      "notes": "Audit UNAVAILABLE-ON-WINDOWS (linux-only, accurate); Linux audit SUSPICIOUS when power_summary is always null.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "kernel",
@@ -201,33 +209,31 @@
       "mode": "read-only",
       "nvapi_api": "GetConnectedDisplayIds / GetAllDisplayIds",
       "nvapi_id": "0x0078DBA2 / 0x785210A2",
-      "sanity": "Both IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); Windows path expects display list.",
-      "notes": "Audit MISSING-ON-LINUX.",
+      "sanity": "Both IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); Windows 621.01 RTX 2070 returns connected display ID 0x80061086, which is fed dynamically to get-edid. Output is a JSON array of display objects (display_id/connector/flags).",
+      "notes": "Audit MISSING-ON-LINUX; usable connected display enumeration on Windows.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
-      "fields": [
-        "displays",
-        "display_ids"
-      ]
+      "fields": []
     },
     {
       "id": "info.get-edid",
       "family": "info",
       "command": "get-edid",
       "args": [
-        "0x00010001"
+        "{display_id}"
       ],
       "backend": "nvapi",
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_GetEDID",
       "nvapi_id": "0x37D32E69",
-      "sanity": "Display ID normally from get-display-list; audit used 0x00010001. Linux 620 QI NULL -> -3.",
+      "sanity": "Display ID resolved dynamically from get-display-list connected display when available (e.g. Windows 0x80061086), falling back to 0x00010001 so Linux behavior is preserved. Linux 620 QI NULL -> -3.",
       "notes": "Audit MISSING-ON-LINUX.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "display_id",
-        "edid",
-        "bytes"
+        "bytes",
+        "edid_hex",
+        "interpreted"
       ]
     },
     {
@@ -441,8 +447,8 @@
       "mode": "read-only",
       "nvapi_api": "ClientTgpWattGetStatus class1 (0x2786E0)",
       "nvapi_id": "0x8B3E7343",
-      "sanity": "Control big-packet rows; class1/class2 geometry. GB10 class1 rows ch2..13 + phantom ch255 identity 0xFFFFFFFF request 0; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false.",
-      "notes": "Audit WRONG-VALUE (phantom row / identity semantics).",
+      "sanity": "Control big-packet rows; class1/class2 geometry. GB10 class1 rows ch2..13; phantom ch255 identity 0xFFFFFFFF request 0 is filtered from output; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false. Windows 621.01 RTX 2070 rows annotate raw request values via request_raw plus explanatory display strings (e.g. unbounded sentinel 5001000 raw) — *_raw/display/control.values sentinel text is exempt from audit suspicious heuristics.",
+      "notes": "Audit WRONG-VALUE legacy phantom/identity issue fixed; Windows display/raw sentinel annotations are truthful, not SUSPICIOUS.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "class",
@@ -499,14 +505,17 @@
       "mode": "read-only",
       "nvapi_api": "ClientPowerPoliciesGetInfoPrivate v4 (0x40A70)",
       "nvapi_id": "0x67F31384",
-      "sanity": "PowerChannels info table. GB10 compact_geometry true, 12 rows idx2..13; sentinel rows render 5001 W; row11 (19,8) 140 W default; current rails (25,10)/(25,12) unclassified; index-keyed set fix verified.",
-      "notes": "Audit WRONG-VALUE (sentinels/roles); latest index-key write fix validated.",
+      "sanity": "PowerChannels info table. control.values is positional (values[i] pairs with policies[i], NOT keyed by policy index). GB10 compact_geometry true, 12 rows idx2..13; sentinel rows are annotated/raw instead of rendering 5001 W; row11 (19,8) 140 W default; current rails (25,10)/(25,12) classified current-like; index-keyed set fix verified. Windows 621.01 RTX 2070: zeroed/uninstantiated rows (min/default/max all 0, e.g. index 11 (11,0)) report write_rule zeroed_uninstantiated_row and accept no writes; *display*/*_raw/control.values sentinel annotations are exempt from suspicious heuristics.",
+      "notes": "Audit WRONG-VALUE legacy sentinel/role issue fixed; Windows raw/display sentinel annotations are truthful (not SUSPICIOUS); latest index-key write fix validated.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "control.compact_geometry",
+        "control.values_order",
         "policies",
         "nvvdd_ocp",
-        "msvdd_ocp"
+        "msvdd_ocp",
+        "resolved_tgp_row",
+        "tgp_range"
       ]
     },
     {
@@ -595,13 +604,14 @@
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_PerfPstatesGetInfoPrivate V4",
       "nvapi_id": "0x7B30AE0D",
-      "sanity": "PerfPstatesGetInfoPrivate V4. GB10 misdecodes V4 layout: P8 min_host 0.015 / max_host 208 MHz (implausible <1 MHz), P0 dropped, _reports supported:true; every --domain N returns empty.",
-      "notes": "Audit WRONG-VALUE/BROKEN (V4 layout decode).",
+      "sanity": "PerfPstatesGetInfoPrivate V4. V4 layout/offset decode fixed; default all-domain read returns available domains and records absent/unsupported domains in missing_domains (e.g. Turing host domain 1 absent) instead of rejecting the whole table; an explicit single-domain unsupported request still reports supported:false with reason. Genuine driver errors for all queried domains propagate as CLI errors.",
+      "notes": "Fixed (WT): V4 indexed-record layout + missing_domains tolerance; Windows 621.01 live OK.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "supported",
         "locked_pstates",
-        "pstates"
+        "pstates",
+        "missing_domains"
       ]
     },
     {
@@ -668,14 +678,16 @@
       "mode": "read-only",
       "nvapi_api": "Private VFP GetInfo 0x8895B510 / GetStatus 0x7FEE9032",
       "nvapi_id": "0x8895B510 / 0x7FEE9032",
-      "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340).",
-      "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity.",
+      "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340). Some tables (e.g. Turing/RTX 2070) legitimately lack a sys segment: --domain sys returns empty points/segments with available_domains + domain_note instead of an error.",
+      "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity. Empty --domain sys on Turing is legitimate (available_domains/domain_note explain); not suspicious.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "bank",
         "domain",
         "segments",
-        "points"
+        "points",
+        "available_domains",
+        "domain_note"
       ]
     },
     {
@@ -691,14 +703,16 @@
       "mode": "read-only",
       "nvapi_api": "Private VFP GetInfo 0x8895B510 / GetStatus 0x7FEE9032",
       "nvapi_id": "0x8895B510 / 0x7FEE9032",
-      "sanity": "Variant: requested --domain sys must select the Sys segment. WT GB10 resolves domain=sys, segment 381..507 (104..2119 MHz verify run), GPC/public unaffected; --domain host is rejected rather than aliased to msd.",
-      "notes": "Fixed (WT): wrong-domain mapping corrected; variant stays as regression probe.",
+      "sanity": "Variant: requested --domain sys must select the Sys segment when present. WT GB10 resolves domain=sys, segment 381..507 (104..2119 MHz verify run), GPC/public unaffected; --domain host is rejected rather than aliased to msd. On Turing/older tables sys is legitimately absent: output has empty segments/points plus available_domains and an explanatory domain_note (not an error).",
+      "notes": "Fixed (WT): wrong-domain mapping corrected; variant stays as regression probe. Empty sys result on Turing is expected and explained, not suspicious.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "domain",
         "bank",
         "segments",
-        "points"
+        "points",
+        "available_domains",
+        "domain_note"
       ]
     },
     {
@@ -858,13 +872,15 @@
       "mode": "read-only",
       "nvapi_api": "ClientFanPoliciesGetControl",
       "nvapi_id": "0xE543C540 / 0xC181947A",
-      "sanity": "GB10 fanless: rc1 NVAPI_NOT_SUPPORTED (-104) after small-table fallback instead of clean supported:false.",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (error rather than supported:false).",
+      "sanity": "ClientFanPoliciesGetControl ladder: V2 0x200DC -> 0x2004C -> legacy V1 0x10038 metadata. Turing/RTX 2070 exposes only the legacy policy-id/enable-flag table -> clean supported:false, layout=\"legacy_v1\", legacy_policy_ids; no fake empty success. Fanless/SoC with both V2 absent and no legacy table -> layout=\"none\"/supported:false.",
+      "notes": "Fixed: explicit supported/layout/reason metadata; legacy V1 is policy-id-only (no temperature/RPM points); GB10/fanless absent surfaces degrade cleanly.",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
-        "curve",
-        "policies",
-        "raw"
+        "supported",
+        "layout",
+        "reason",
+        "curves",
+        "legacy_policy_ids"
       ]
     },
     {
@@ -1051,8 +1067,8 @@
       "mode": "read-only",
       "nvapi_api": "VoltRails GetInfo 0x2C73AFDC / GetControl 0xA3070DB0 / GetStatus 0x5D0634EE; VoltDevices 0xA38ACF9D",
       "nvapi_id": "0x2C73AFDC / 0xA3070DB0 / 0x5D0634EE / 0xA38ACF9D",
-      "sanity": "GB10: rail_mask 3, target/effective 1025000 uV, VRM max 1200000, vbios_wall 0, offset_ceiling 175000; current_uV is P-state dynamic (reruns observed 645000/665000 through 955000/975000; reference 140426 915000/925000; earlier golden 1020000/1025000); vrm_devices rail_index 4/18/5/19 outside mask; status type is rail class not control type.",
-      "notes": "Fixed (WT) V2 status/offset decode; current_uV drifts with P-state. vrm_devices out-of-mask remains SUSPICIOUS by design (device/rail association unresolved).",
+      "sanity": "GB10: rail_mask 3, target/effective 1025000 uV, VRM max 1200000, vbios_wall 0, offset_ceiling 175000; current_uV is P-state dynamic (reruns observed 645000/665000 through 955000/975000; reference 140426 915000/925000; earlier golden 1020000/1025000); status type is rail class not control type. VoltDevices dword23 is an opaque driver-reported domain_ref/type_code (4/18/5/19), NOT a VoltRails rail bit, so it is not checked against rail_mask.",
+      "notes": "Fixed (WT) V2 status/offset decode; current_uV drifts with P-state. vrm_devices domain_ref/type_code is opaque driver metadata, not rail_mask membership; no SUSPICIOUS rule (previous out-of-mask check was a false positive).",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
         "rail_mask",
@@ -1192,7 +1208,7 @@
       "mode": "read-only",
       "nvapi_api": "profile store list",
       "nvapi_id": null,
-      "sanity": "Read-only profile store listing; requires live identity. On clean host expect empty slots and standard envelope.",
+      "sanity": "Read-only profile store listing; requires live identity. Legacy/unreadable snapshot files are reported via stock_loadable/stock_error/backup_last_loadable/backup_last_error and warnings instead of aborting the listing; profile slots are isolated per entry.",
       "notes": "Audit OK (needs synthetic fixture for non-empty store).",
       "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
       "fields": [
@@ -1201,7 +1217,13 @@
         "slots",
         "active",
         "stock_present",
-        "backup_last_present"
+        "stock_loadable",
+        "stock_error",
+        "backup_last_present",
+        "backup_last_loadable",
+        "backup_last_error",
+        "listable_profiles",
+        "warnings"
       ]
     },
     {

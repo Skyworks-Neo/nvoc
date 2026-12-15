@@ -516,16 +516,140 @@ pub(crate) fn make_diff_fixtures(temp_dir: &Path) -> Result<HashMap<String, Stri
     Ok(fixtures)
 }
 
+/// Fallback display ID for `get-edid` when no display enumeration is
+/// available (preserves the historical Linux/audit behavior).
+pub const DEFAULT_EDID_DISPLAY_ID: &str = "0x00010001";
+
 /// Substitute `{fixture_*}` catalog placeholders with generated paths.
 pub fn resolve_probe_args(
     probe: &ProbeCatalogEntry,
     fixtures: &HashMap<String, String>,
 ) -> Vec<String> {
+    resolve_probe_args_with_display_id(probe, fixtures, None)
+}
+
+/// Like [`resolve_probe_args`], additionally substituting `{display_id}` (and
+/// legacy hardcoded `0x00010001` EDID args) with the display ID discovered from
+/// `get-display-list` when available, falling back to
+/// [`DEFAULT_EDID_DISPLAY_ID`] to preserve Linux behavior.
+pub fn resolve_probe_args_with_display_id(
+    probe: &ProbeCatalogEntry,
+    fixtures: &HashMap<String, String>,
+    display_id: Option<&str>,
+) -> Vec<String> {
     probe
         .args
         .iter()
-        .map(|arg| fixtures.get(arg).cloned().unwrap_or_else(|| arg.clone()))
+        .map(|arg| {
+            if arg == "{display_id}"
+                || (probe.command == "get-edid"
+                    && display_id.is_some()
+                    && arg.eq_ignore_ascii_case(DEFAULT_EDID_DISPLAY_ID))
+            {
+                return display_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or(DEFAULT_EDID_DISPLAY_ID)
+                    .to_string();
+            }
+            fixtures.get(arg).cloned().unwrap_or_else(|| arg.clone())
+        })
         .collect()
+}
+
+fn display_id_from_value(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(number) => number.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            let trimmed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            u32::from_str_radix(trimmed, 16).ok()
+        }
+        _ => None,
+    }
+}
+
+fn display_entry_id(entry: &Value) -> Option<u32> {
+    let map = entry.as_object()?;
+    map.get("display_id")
+        .and_then(display_id_from_value)
+        .or_else(|| map.get("display_id_u32").and_then(display_id_from_value))
+}
+
+const DISPLAY_CONNECTION_FLAGS: [&str; 4] =
+    ["connected", "physically_connected", "active", "os_visible"];
+
+fn display_entry_connected(entry: &Value) -> bool {
+    let Some(map) = entry.as_object() else {
+        return false;
+    };
+    DISPLAY_CONNECTION_FLAGS
+        .iter()
+        .any(|flag| map.get(*flag).and_then(Value::as_bool) == Some(true))
+}
+
+/// True when an entry explicitly carries any connection flag key (true or
+/// false). An all-false flagged entry is known-disconnected and must not be
+/// selected as a fallback when no connected display exists.
+fn display_entry_has_connection_flags(entry: &Value) -> bool {
+    let Some(map) = entry.as_object() else {
+        return false;
+    };
+    DISPLAY_CONNECTION_FLAGS
+        .iter()
+        .any(|flag| map.contains_key(*flag))
+}
+
+/// Extract a usable display ID from `get-display-list` output. Prefers a
+/// connected/active entry; if the output reports entries without flags it falls
+/// back to the first valid ID. Returns `None` for unsupported/error/empty
+/// responses (Linux), letting `get-edid` keep the historical fallback ID.
+pub fn extract_connected_display_id(stdout: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let env = analyze_envelope(&parsed);
+    if env.ok == Some(false) || env.error_text.is_some() {
+        return None;
+    }
+    let output = &env.output;
+    let entries: Vec<&Value> = match output {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => {
+            if let Some(Value::Array(items)) = map
+                .get("displays")
+                .or_else(|| map.get("results"))
+                .or_else(|| map.get("entries"))
+            {
+                items.iter().collect()
+            } else if let Some(Value::Array(items)) = map.get("display_ids") {
+                items.iter().collect()
+            } else {
+                vec![output]
+            }
+        }
+        _ => return None,
+    };
+    let mut fallback = None;
+    let mut saw_connection_flags = false;
+    for entry in entries {
+        let Some(id) = display_entry_id(entry) else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        if display_entry_connected(entry) {
+            return Some(format!("0x{id:08X}"));
+        }
+        if display_entry_has_connection_flags(entry) {
+            saw_connection_flags = true;
+        }
+        if fallback.is_none() {
+            fallback = Some(format!("0x{id:08X}"));
+        }
+    }
+    if saw_connection_flags { None } else { fallback }
 }
 
 // ---------------------------------------------------------------------------

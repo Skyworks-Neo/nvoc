@@ -47,6 +47,7 @@ a supported API contract. Start with the maintained wiki summary in
 | [`nvapi/unregistered-handler-triage-2.md`](nvapi/unregistered-handler-triage-2.md) | Second batch of unregistered handler classifications | Windows driver R610.74 |
 | [`nvapi/registerop-0x2eb3c140-handler-r61047.md`](nvapi/registerop-0x2eb3c140-handler-r61047.md) | RegisterOp read lane (per-chip GDDR6x/7 temps, Blackwell hotspot fallback) | Windows driver R610.47 |
 | [`nvapi/gb10-gb20b-620.73.04-nvapi-compat-audit.md`](nvapi/gb10-gb20b-620.73.04-nvapi-compat-audit.md) | GB10/GB20B SoC × Linux aarch64 NVAPI shim 620.73.04 compatibility audit: 592-entry QI/lifecycle matrix, 47-note struct/stamp matrix, SoC quirks, 44 HIGH findings and remediation status, reusable probe tooling | nvoc HEAD `17e91e4`, nvapi-rs `2a3008f`, 2026-12-15 |
+| [`nvapi/windows-621.01-rtx2070-nvapi-compat-audit.md`](nvapi/windows-621.01-rtx2070-nvapi-compat-audit.md) | Windows 621.01 × RTX 2070 (TU106-A) native `nvapi-audit` audit: 62-probe baseline vs post-fix, 621.01 handler/idalib geometry fixes (BarInfo/VFE/VoltDevices/ThermChannel/fan), 2352-ID QI delta vs R610.74 triage, read-only acceptance results | branch `fix/pwr-cur-limit-index`, 2026-12-15 |
 | [`nvapi/evidence/`](nvapi/evidence/) | Generated QueryInterface and handler input tables | Evidence for the two triage reports |
 
 ### VBIOS decoding

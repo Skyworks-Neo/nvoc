@@ -175,8 +175,58 @@ fn catalog_fields_match_live_shapes() {
                 "slots",
                 "active",
                 "stock_present",
+                "stock_loadable",
+                "stock_error",
                 "backup_last_present",
+                "backup_last_loadable",
+                "backup_last_error",
+                "listable_profiles",
+                "warnings",
             ],
+        ),
+        (
+            "meta.doctor",
+            &[
+                "all_resolved",
+                "interface_version",
+                "load_error",
+                "platform",
+                "compat_ok",
+                "all_expected_resolved",
+                "matrix_drift",
+                "expected_missing",
+            ],
+        ),
+        (
+            "info.get-vbios",
+            &[
+                "version",
+                "checksums_ok",
+                "image_len",
+                "image_cap",
+                "requested_image_cap",
+                "driver_capped",
+                "warnings",
+            ],
+        ),
+        (
+            "info.get-edid",
+            &["display_id", "bytes", "edid_hex", "interpreted"],
+        ),
+        ("info.get-display-list", &[]),
+        (
+            "thermal-fan.get-fan-curve",
+            &[
+                "supported",
+                "layout",
+                "reason",
+                "curves",
+                "legacy_policy_ids",
+            ],
+        ),
+        (
+            "clock.get-pstate-lock",
+            &["supported", "locked_pstates", "pstates", "missing_domains"],
         ),
         (
             "perf.get-perf-policies",
@@ -197,11 +247,25 @@ fn catalog_fields_match_live_shapes() {
         ),
         (
             "vfp.get-private-vftable",
-            &["bank", "domain", "segments", "points"],
+            &[
+                "bank",
+                "domain",
+                "segments",
+                "points",
+                "available_domains",
+                "domain_note",
+            ],
         ),
         (
             "vfp.private-vftable-sys",
-            &["domain", "bank", "segments", "points"],
+            &[
+                "domain",
+                "bank",
+                "segments",
+                "points",
+                "available_domains",
+                "domain_note",
+            ],
         ),
         (
             "vfp.get-private-freq-domain-info",
@@ -215,9 +279,12 @@ fn catalog_fields_match_live_shapes() {
             "power.get-pwr-cur-info",
             &[
                 "control.compact_geometry",
+                "control.values_order",
                 "policies",
                 "nvvdd_ocp",
                 "msvdd_ocp",
+                "resolved_tgp_row",
+                "tgp_range",
             ],
         ),
     ];
@@ -569,16 +636,25 @@ fn pwr_cur_info_fields_extract_live_shape_and_notes_skip_null() {
         pwr.fields,
         [
             "control.compact_geometry",
+            "control.values_order",
             "policies",
             "nvvdd_ocp",
-            "msvdd_ocp"
+            "msvdd_ocp",
+            "resolved_tgp_row",
+            "tgp_range"
         ]
     );
     let output = json!({
-        "control": {"compact_geometry": true, "values": [5001000, 265000]},
+        "control": {
+            "compact_geometry": true,
+            "values": [5001000, 265000],
+            "values_order": "positional: values[i] pairs with policies[i]",
+        },
         "policies": [{"index": 2, "role": "power rail", "subtype": 10}],
         "nvvdd_ocp": null,
         "msvdd_ocp": null,
+        "resolved_tgp_row": 11,
+        "tgp_range": {"min_w": 100, "max_w": 175},
     });
     let selected = extract_selected(pwr, &output);
     assert_eq!(selected["control.compact_geometry"], json!(true));
@@ -591,7 +667,7 @@ fn pwr_cur_info_fields_extract_live_shape_and_notes_skip_null() {
     assert!(selected.get("_top").is_none());
 
     let record = evaluate(pwr, &run_result(output, 0, true, None));
-    assert_eq!(record.verdict, "SUSPICIOUS");
+    assert_eq!(record.verdict, "OK");
     let notes = notes_for_md(&record);
     assert!(notes.contains("compact_geometry=true"), "{notes}");
     assert!(notes.contains("policies="), "{notes}");
@@ -671,6 +747,96 @@ fn summarize_and_judge_doctor() {
     assert_eq!(judge_doctor(&empty).0, "ERROR");
     let empty_entries = summarize_doctor(&json!({"entries": []}));
     assert_eq!(judge_doctor(&empty_entries).0, "ERROR");
+}
+
+#[test]
+fn judge_doctor_recognizes_platform_aware_compat_ok() {
+    // Windows 621.01 shape: legacy all_resolved=false because Linux-only
+    // curated IDs are missing, but compat_ok=true (no platform drift).
+    let payload = json!({
+        "all_resolved": false,
+        "interface_version": "r621_20 (driver 621.01)",
+        "load_error": null,
+        "platform": "windows",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true},
+            {"id": "0xBF75A81E", "name": "NvAPI_SYS_GetDriverAndBranchVersionEx", "resolved": false}
+        ],
+    });
+    let summary = summarize_doctor(&payload);
+    assert_eq!(summary.platform.as_deref(), Some("windows"));
+    assert_eq!(summary.compat_ok, Some(true));
+    assert_eq!(summary.all_expected_resolved, Some(true));
+    assert_eq!(summary.matrix_drift, Some(false));
+    assert_eq!(summary.expected_missing, Some(vec![]));
+    let (verdict, reason) = judge_doctor(&summary);
+    assert_eq!(verdict, "OK", "{reason}");
+    assert!(reason.contains("compat_ok=true"), "{reason}");
+    assert!(!reason.contains("partial resolution"), "{reason}");
+
+    // A load_error still overrides compat_ok.
+    let mut with_load_error = payload.clone();
+    with_load_error["load_error"] = json!("driver init failed");
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&with_load_error));
+    assert_eq!(verdict, "SUSPICIOUS");
+    assert!(reason.contains("load_error"), "{reason}");
+
+    // compat_ok=false keeps the drift verdict and exposes both flags.
+    let mut drift = payload.clone();
+    drift["compat_ok"] = json!(false);
+    drift["matrix_drift"] = json!(true);
+    drift["expected_missing"] = json!(["NvAPI_GPU_GetIRQ (0xE4715417)"]);
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&drift));
+    assert_eq!(verdict, "SUSPICIOUS");
+    assert!(reason.contains("compat_ok=false"), "{reason}");
+    assert!(reason.contains("matrix_drift=true"), "{reason}");
+
+    let doctor = probe("meta.doctor");
+    let record = evaluate(doctor, &raw_result(&payload.to_string(), 0, "", false));
+    assert_eq!(record.verdict, "OK");
+    assert_eq!(record.ok, Some(true));
+    assert!(
+        record.status.starts_with("compat_ok=true;"),
+        "{}",
+        record.status
+    );
+    assert_eq!(record.selected_fields["compat_ok"], json!(true));
+    assert_eq!(record.selected_fields["platform"], json!("windows"));
+}
+
+#[test]
+fn judge_doctor_rejects_contradictory_compat_ok() {
+    let coherent = json!({
+        "all_resolved": false,
+        "interface_version": "r621_20 (driver 621.01)",
+        "load_error": null,
+        "platform": "windows",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true},
+            {"id": "0xBF75A81E", "name": "NvAPI_SYS_GetDriverAndBranchVersionEx", "resolved": false}
+        ],
+    });
+    for (key, value) in [
+        ("matrix_drift", json!(true)),
+        ("all_expected_resolved", json!(false)),
+        ("expected_missing", json!(["NvAPI_GPU_GetIRQ (0xE4715417)"])),
+        ("interface_version", json!("")),
+        ("load_error", json!("boom")),
+    ] {
+        let mut payload = coherent.clone();
+        payload[key] = value;
+        let (verdict, reason) = judge_doctor(&summarize_doctor(&payload));
+        assert_ne!(verdict, "OK", "contradictory {key}: {reason}");
+        assert_eq!(verdict, "SUSPICIOUS", "contradictory {key}: {reason}");
+    }
 }
 
 #[test]
@@ -781,6 +947,31 @@ fn classify_error_scoped_and_general_patterns() {
     assert_eq!(short_status_from_error(None, Some(1)), "rc=1");
     assert_eq!(short_status_from_error(None, Some(0)), "error");
     assert_eq!(short_status_from_error(None, None), "error");
+
+    // Linux-only platform gate refusal on Windows -> UNSUPPORTED/linux-only.
+    let vbios_payload = probe("info.get-vbios-payload-status");
+    let linux_only_message = "linux vbios lane: Linux-only (GSP override payload + \
+                              kernel-module patch lane; no Windows registry equivalent) — \
+                              set NVOC_LINUX_VBIOS_ROOT to preview against a fake machine tree";
+    let (verdict, reason) = classify_error(vbios_payload, linux_only_message);
+    assert_eq!(verdict, "UNSUPPORTED");
+    assert!(reason.starts_with("linux-only:"), "{reason}");
+    let record = evaluate(vbios_payload, &raw_result("", 1, linux_only_message, false));
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert_eq!(record.status, "linux-only");
+    assert_eq!(
+        short_status_from_error(Some(linux_only_message), Some(1)),
+        "linux-only"
+    );
+
+    // Real Linux failures (filesystem/parse) are not masked as linux-only.
+    let real_linux_failure = "linux vbios lane: cannot list /proc/driver/nvidia/gpus: \
+                              No such file or directory";
+    let (verdict, _) = classify_error(vbios_payload, real_linux_failure);
+    assert_eq!(verdict, "ERROR");
+    let record = evaluate(vbios_payload, &raw_result("", 1, real_linux_failure, false));
+    assert_eq!(record.verdict, "ERROR");
+    assert_ne!(record.status, "linux-only");
 }
 
 // ---------------------------------------------------------------------------
@@ -802,33 +993,33 @@ fn deterministic_sanity_rules() {
     );
     assert!(dnotifier.iter().any(|check| check.contains("null watts")));
 
-    let rails = run_sanity_checks(
-        probe("voltage.get-volt-rail-info"),
-        &json!({
-            "rail_mask": "0x00000003",
-            "vrm_devices": [
-                {"rail_index": 4},
-                {"rail_index": 18},
-                {"rail_index": 5},
-                {"rail_index": 19},
-            ],
-        }),
-        None,
-    );
-    assert!(
-        rails
-            .iter()
-            .any(|check| check.contains("rail_mask") && check.contains('4'))
-    );
-    let healthy_rails = run_sanity_checks(
-        probe("voltage.get-volt-rail-info"),
-        &json!({
-            "rail_mask": "0x00000003",
-            "vrm_devices": [{"rail_index": 0}, {"rail_index": 1}],
-        }),
-        None,
-    );
-    assert!(healthy_rails.is_empty());
+    // VoltDevices dword23 is an opaque driver-reported domain/rail reference
+    // (now emitted as domain_ref/type_code), NOT a VoltRails rail_mask bit.
+    // Values 4/18/5/19 outside mask 0x3 are legitimate, not suspicious.
+    for devices in [
+        json!([
+            {"domain_ref": 4, "type_code": 0},
+            {"domain_ref": 18, "type_code": 1},
+            {"domain_ref": 5, "type_code": 2},
+            {"domain_ref": 19, "type_code": 3},
+        ]),
+        json!([
+            {"rail_index": 4},
+            {"rail_index": 18},
+            {"rail_index": 5},
+            {"rail_index": 19},
+        ]),
+    ] {
+        let checks = run_sanity_checks(
+            probe("voltage.get-volt-rail-info"),
+            &json!({
+                "rail_mask": "0x00000003",
+                "vrm_devices": devices,
+            }),
+            None,
+        );
+        assert!(checks.is_empty(), "{checks:?}");
+    }
 
     let perf = probe("perf.get-perf-policies");
     let perf_output = json!({
@@ -1798,7 +1989,9 @@ fn render_catalog_text_matches_listing_shape() {
     assert!(text.starts_with("READ-ONLY CATALOG: 62 probes / 58 commands (mode=read-only)\n"));
     assert!(text.contains("ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (prior manual audit)"));
     assert!(
-        text.contains("meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (53 probes)\t-\t")
+        text.contains(
+            "meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (81 curated probes + platform-aware 688-entry matrix)\t-\t"
+        )
     );
     assert!(text.contains(
         "\nNON-EXECUTED MUTATING CATALOG: 88 commands (mode=mutating, executed=false)\n"
@@ -1861,6 +2054,76 @@ fn slug_fixtures_versions_and_time_helpers() {
             fixtures["{fixture_a}"].clone(),
             fixtures["{fixture_b}"].clone()
         ]
+    );
+
+    // get-edid uses the dynamically resolved display ID with the historical
+    // 0x00010001 Linux fallback when enumeration is unavailable.
+    let edid = probe("info.get-edid");
+    assert_eq!(
+        resolve_probe_args(edid, &fixtures),
+        vec![DEFAULT_EDID_DISPLAY_ID.to_string()]
+    );
+    assert_eq!(
+        resolve_probe_args_with_display_id(edid, &fixtures, Some("0x80061086")),
+        vec!["0x80061086".to_string()]
+    );
+    let display_list_stdout = json!([
+        {
+            "display_id": "0x00000001",
+            "connected": false,
+            "physically_connected": false,
+            "active": false
+        },
+        {
+            "display_id": "0x80061086",
+            "connected": true,
+            "physically_connected": true,
+            "active": true
+        }
+    ])
+    .to_string();
+    assert_eq!(
+        extract_connected_display_id(&display_list_stdout).as_deref(),
+        Some("0x80061086")
+    );
+    let envelope_stdout = json!({
+        "ok": true,
+        "results": [{
+            "ok": true,
+            "output": [{"display_id_u32": 0x80061086u32, "connected": true}]
+        }]
+    })
+    .to_string();
+    assert_eq!(
+        extract_connected_display_id(&envelope_stdout).as_deref(),
+        Some("0x80061086")
+    );
+    // Linux unsupported/empty responses keep the fallback.
+    assert_eq!(
+        extract_connected_display_id(
+            &json!({"ok": false, "error": "NVAPI_NO_IMPLEMENTATION (-3)"}).to_string()
+        ),
+        None
+    );
+    assert_eq!(extract_connected_display_id("[]"), None);
+    // Explicitly disconnected entries (flags present, all false) must not be
+    // selected as a fallback; unflagged entries retain the historical fallback.
+    assert_eq!(
+        extract_connected_display_id(
+            &json!([{
+                "display_id": "0x80061086",
+                "connected": false,
+                "physically_connected": false,
+                "active": false,
+                "os_visible": false
+            }])
+            .to_string()
+        ),
+        None
+    );
+    assert_eq!(
+        extract_connected_display_id(&json!([{"display_id": "0x80061086"}]).to_string()).as_deref(),
+        Some("0x80061086")
     );
 
     assert_eq!(
@@ -2103,7 +2366,9 @@ fn run_completed_writes_json_markdown_and_compatible_schema() {
         runner
             .env_vars_stripped
             .iter()
-            .all(|name| !name.starts_with("NVOC_"))
+            .all(|name| is_dangerous_env_key(name)),
+        "unexpected stripped env names: {:?}",
+        runner.env_vars_stripped
     );
 
     let env = &report.environment;
@@ -2248,6 +2513,70 @@ fn run_completed_writes_json_markdown_and_compatible_schema() {
         );
     }
     assert_eq!(diff_record.catalog_args, ["{fixture_a}", "{fixture_b}"]);
+}
+
+#[test]
+fn run_resolves_get_edid_display_id_from_display_list() {
+    let dir = TestDir::new("run-edid-display-id");
+    let mut options = meta_options(dir.path(), None);
+    options.only_family = vec!["info".to_string()];
+    let edid_args: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let edid_args_clone = Arc::clone(&edid_args);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        match command_of(argv) {
+            "get-display-list" => ok_envelope(json!([
+                {
+                    "display_id": "0x00000001",
+                    "connected": false,
+                    "physically_connected": false,
+                    "active": false
+                },
+                {
+                    "display_id": "0x80061086",
+                    "connected": true,
+                    "physically_connected": true,
+                    "active": true
+                }
+            ])),
+            "get-edid" => {
+                if let Some(pos) = argv.iter().position(|arg| arg == "get-edid")
+                    && let Some(arg) = argv.get(pos + 1)
+                {
+                    edid_args_clone.lock().unwrap().push(arg.clone());
+                }
+                ok_envelope(json!({
+                    "display_id": "0x80061086",
+                    "bytes": 0,
+                    "edid_hex": "",
+                    "interpreted": []
+                }))
+            }
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("info run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        edid_args.lock().unwrap().as_slice(),
+        ["0x80061086".to_string()]
+    );
+    let edid_record = outcome
+        .report
+        .probes
+        .iter()
+        .find(|record| record.id == "info.get-edid")
+        .expect("get-edid probe");
+    assert_eq!(edid_record.args, ["0x80061086"]);
+    assert_eq!(edid_record.catalog_args, ["{display_id}"]);
+    assert_eq!(edid_record.verdict, "OK");
 }
 
 #[test]
@@ -2542,40 +2871,162 @@ fn run_reports_unhealthy_gpu_and_guard_unavailable() {
     assert!(outcome.json_path.is_file());
     assert!(outcome.md_path.is_file());
 
-    let dir2 = TestDir::new("run-guard-unavailable");
-    let options2 = meta_options(dir2.path(), None);
-    let panic_exec = FakeExecutor::new(|_argv, _env| panic!("no process should run without guard"));
-    let deps2 = deps_with_journal(&panic_exec, false);
-    let outcome2 = run_with_deps(&options2, &deps2).expect("guard unavailable report");
-    assert_eq!(outcome2.exit_code, EXIT_PREFLIGHT);
-    assert_eq!(outcome2.run_status, "XID_GUARD_UNAVAILABLE");
-    let reason = outcome2.abort_reason.as_deref().unwrap();
-    assert!(reason.contains("cannot read kernel log"), "{reason}");
-    assert_eq!(outcome2.report.runner.xid_guard_backend, "unavailable");
+    // Kernel-log guard absence is a strict preflight error only on Linux,
+    // where journalctl/dmesg are the expected backend. Non-Linux hosts
+    // auto-disable the kernel-log guard with an explicit note (tested below).
+    if cfg!(target_os = "linux") {
+        let dir2 = TestDir::new("run-guard-unavailable");
+        let options2 = meta_options(dir2.path(), None);
+        let panic_exec =
+            FakeExecutor::new(|_argv, _env| panic!("no process should run without guard"));
+        let deps2 = deps_with_journal(&panic_exec, false);
+        let outcome2 = run_with_deps(&options2, &deps2).expect("guard unavailable report");
+        assert_eq!(outcome2.exit_code, EXIT_PREFLIGHT);
+        assert_eq!(outcome2.run_status, "XID_GUARD_UNAVAILABLE");
+        let reason = outcome2.abort_reason.as_deref().unwrap();
+        assert!(reason.contains("cannot read kernel log"), "{reason}");
+        assert_eq!(outcome2.report.runner.xid_guard_backend, "unavailable");
+        assert!(
+            outcome2
+                .report
+                .runner
+                .xid_guard_summary
+                .starts_with("unavailable:")
+        );
+        assert_eq!(outcome2.report.probes.len(), 3);
+        assert!(
+            outcome2
+                .report
+                .probes
+                .iter()
+                .all(|record| record.verdict == "NOT_RUN")
+        );
+        assert_eq!(outcome2.report.summary.not_run, 3);
+        assert_eq!(outcome2.report.gpu_slug, "gpu-0xf0100");
+        let file_name = outcome2.json_path.file_name().unwrap().to_string_lossy();
+        assert!(
+            file_name.starts_with("nvapi-compat-gpu-0xf0100-"),
+            "{file_name}"
+        );
+        assert!(outcome2.json_path.is_file());
+        assert!(outcome2.md_path.is_file());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn run_auto_disables_kernel_xid_guard_on_non_linux_with_note() {
+    let dir = TestDir::new("run-auto-disable-xid");
+    let options = meta_options(dir.path(), None);
+    let observed_commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_commands_clone = Arc::clone(&observed_commands);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("kernel-log guard must be auto-disabled on non-Linux");
+        }
+        observed_commands_clone
+            .lock()
+            .unwrap()
+            .push(command_of(argv).to_string());
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, false);
+    let outcome = run_with_deps(&options, &deps).expect("auto-disabled guard run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.run_status, "COMPLETED");
+    let report = &outcome.report;
+    assert_eq!(report.probes.len(), 3);
     assert!(
-        outcome2
-            .report
-            .runner
-            .xid_guard_summary
-            .starts_with("unavailable:")
-    );
-    assert_eq!(outcome2.report.probes.len(), 3);
-    assert!(
-        outcome2
-            .report
+        report
             .probes
             .iter()
-            .all(|record| record.verdict == "NOT_RUN")
+            .all(|record| record.verdict == "OK" && !record.xid_check.checked)
     );
-    assert_eq!(outcome2.report.summary.not_run, 3);
-    assert_eq!(outcome2.report.gpu_slug, "gpu-0xf0100");
-    let file_name = outcome2.json_path.file_name().unwrap().to_string_lossy();
+    assert_eq!(
+        report.probes[0].xid_check.backend.as_deref(),
+        Some("disabled (non-linux)")
+    );
+    assert!(!report.runner.xid_check_enabled);
+    assert_eq!(report.runner.xid_guard_backend, "disabled (non-linux)");
     assert!(
-        file_name.starts_with("nvapi-compat-gpu-0xf0100-"),
-        "{file_name}"
+        report
+            .runner
+            .xid_guard_summary
+            .contains("auto-disabled on non-linux"),
+        "{}",
+        report.runner.xid_guard_summary
     );
-    assert!(outcome2.json_path.is_file());
-    assert!(outcome2.md_path.is_file());
+    assert!(
+        report.runner.xid_guard_summary.contains("Linux-only"),
+        "{}",
+        report.runner.xid_guard_summary
+    );
+    assert!(
+        report
+            .runner
+            .xid_guard_summary
+            .contains("CLI output is still scanned"),
+        "{}",
+        report.runner.xid_guard_summary
+    );
+    assert!(report.xid_events.is_empty());
+    // Journalctl/dmesg were never spawned, while all meta probes ran.
+    assert!(
+        observed_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command == "doctor")
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn run_auto_disabled_guard_still_scans_cli_output_for_xid() {
+    let dir = TestDir::new("run-auto-disable-cli-xid");
+    let options = meta_options(dir.path(), None);
+    let doctor_calls = Arc::new(AtomicUsize::new(0));
+    let doctor_calls_clone = Arc::clone(&doctor_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("kernel-log guard must be auto-disabled on non-Linux");
+        }
+        if command_of(argv) == "doctor" {
+            let call = doctor_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return cmd_result(&doctor_payload(), 0, "");
+            }
+            return cmd_result(
+                "{\"ok\":true,\"results\":[{\"ok\":true,\"output\":{\"note\":\"NVRM: Xid (PCI:0000:01:00): 62\"}}]}",
+                0,
+                "",
+            );
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, false);
+    let outcome = run_with_deps(&options, &deps).expect("auto-disabled cli xid abort");
+    assert_eq!(outcome.exit_code, 3);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    let record = &outcome.report.probes[0];
+    assert_eq!(record.verdict, "ABORTED_XID");
+    assert!(!record.xid_check.checked);
+    assert_eq!(
+        record.xid_check.backend.as_deref(),
+        Some("disabled (non-linux)")
+    );
+    assert_eq!(record.xid_check.hits.len(), 1);
+    assert!(record.xid_check.hits[0].starts_with("cli_output: "));
+    assert_eq!(outcome.report.xid_events[0].source, "cli_output");
+    assert_eq!(outcome.report.probes[1].verdict, "NOT_RUN");
 }
 
 #[test]
@@ -2651,17 +3102,59 @@ fn numeric_sentinels_are_scoped_to_power_context_and_skip_indices() {
     );
     let checks = run_sanity_checks(info, &json!({"index": 1001}), None);
     assert!(checks.is_empty(), "{checks:?}");
+    // Raw control.values (positional driver array) and `*_raw` / display
+    // annotations legitimately carry sentinel values and must stay clean.
     let checks = run_sanity_checks(
         probe("power.get-pwr-cur-info"),
         &json!({"control": {"values": [5001000, 265000]}}),
         None,
     );
-    assert!(
-        checks
-            .iter()
-            .any(|check| check.contains("unbounded sentinel")),
-        "{checks:?}"
+    assert!(checks.is_empty(), "{checks:?}");
+
+    let raw_pwr_cur = json!({
+        "policies": [
+            {
+                "index": 2,
+                "policy_id": 21,
+                "subtype": 10,
+                "min_raw": 0,
+                "default_raw": 5001000,
+                "max_raw": 5001000,
+                "current_raw": 5001000,
+                "display": "unbounded sentinel (no real limit): min 0 raw / default 5001000 raw (sentinel) / current 5001000 raw (live sentinel) / max 5001000 raw (sentinel/unbounded)",
+            }
+        ],
+        "control": {"values": [5001000], "compact_geometry": true},
+    });
+    let checks = run_sanity_checks(probe("power.get-pwr-cur-info"), &raw_pwr_cur, None);
+    assert!(checks.is_empty(), "{checks:?}");
+    let record = evaluate(
+        probe("power.get-pwr-cur-info"),
+        &run_result(raw_pwr_cur, 0, true, None),
     );
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+
+    let raw_power_control = json!({
+        "class": 1,
+        "rows": [
+            {
+                "channel": 5,
+                "identity": 19,
+                "identity_role": "policyId mirror row (SET refuses)",
+                "writable": false,
+                "request_raw": 5001000,
+                "display": "unbounded sentinel 5001000 raw (not a real limit; mirror row SET refuses)",
+            }
+        ],
+        "hint": "class=1 mirror-only.",
+    });
+    let checks = run_sanity_checks(probe("power.get-power-control"), &raw_power_control, None);
+    assert!(checks.is_empty(), "{checks:?}");
+    let record = evaluate(
+        probe("power.get-power-control"),
+        &run_result(raw_power_control, 0, true, None),
+    );
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
 }
 
 #[test]
@@ -2734,5 +3227,64 @@ fn explicit_reason_turns_supported_false_refusals_clean() {
             .contains("counter-based MEASURE_FREQ is blocked"),
         "{}",
         record.verdict_reason
+    );
+}
+
+#[test]
+fn sanity_exempts_self_disclosed_rail_mismatch_and_probed_i2c_scan() {
+    let rails = json!({
+        "power_draw_w": 20.0,
+        "power_rails_w": { "Input": 40.0 },
+    });
+    let silent = run_sanity_checks(probe("info.get-status"), &rails, None);
+    assert!(silent.iter().any(|c| c.contains("power_rails_w sum")));
+    let annotated = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({
+            "power_draw_w": 20.0,
+            "power_rails_w": { "Input": 40.0 },
+            "power_rails_sum_mismatch": true,
+            "power_rails_sum_note": "sum exceeds NVML draw; treat with caution",
+        }),
+        None,
+    );
+    assert!(annotated.is_empty(), "{annotated:?}");
+
+    let scan = probe("info.get-i2c-scan");
+    let fake = run_sanity_checks(scan, &json!({"count": 0}), None);
+    assert!(fake.iter().any(|c| c.contains("fake-OK")));
+    let probed = run_sanity_checks(
+        scan,
+        &json!({
+            "count": 0,
+            "probe_errors": 1,
+            "last_probe_error": "NVAPI error: NvAPI_I2CReadEx failed: NVAPI_ERROR (-1)",
+        }),
+        None,
+    );
+    assert!(probed.is_empty(), "{probed:?}");
+
+    // A descriptive ceiling_note mentioning the 5001 W sentinel must not be
+    // flagged as a measured sentinel value.
+    let ceiling = probe("power.get-power-ceiling");
+    for note in [
+        "driver row max is unbounded sentinel 5001 W; numeric ceiling unavailable",
+        "unbounded sentinel 5001000 raw maps to 5001 W (no real limit)",
+    ] {
+        let checks = run_sanity_checks(
+            ceiling,
+            &json!({
+                "unbounded": true,
+                "ceiling_watt": null,
+                "ceiling_note": note,
+            }),
+            None,
+        );
+        assert!(checks.is_empty(), "{checks:?}");
+    }
+    let measured = run_sanity_checks(ceiling, &json!({"ceiling_watt": 5001.0}), None);
+    assert!(
+        measured.iter().any(|c| c.contains("unbounded sentinel")),
+        "{measured:?}"
     );
 }

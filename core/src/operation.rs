@@ -5,14 +5,14 @@ use super::nvml as low_nvml;
 use super::result::{
     ApiRestrictionState, AppliedValue, AutoBoostState, BatchReport, ClockOffset,
     CompactPolicyStatusEntry, DNotifierInfo, DNotifierLevel, DisplayInfo, EdidData,
-    FanCurvePointReadout, FanCurveReadout, FanInfo, NvapiCoolerInfoEntry, NvapiFanPercentResult,
-    NvapiFanPolicyEntry, NvapiFanPolicyInfo, NvapiFanRpmResult, NvapiPStateNativeLock,
-    NvapiPerfFreqCap, OperationKind, OperationReport, OvervoltApplied, PStateLevelEntry,
-    PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage, PstateClockRange,
-    SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
+    FanCurvePointReadout, FanCurveReadout, FanCurvesReadout, FanInfo, NvapiCoolerInfoEntry,
+    NvapiFanPercentResult, NvapiFanPolicyEntry, NvapiFanPolicyInfo, NvapiFanRpmResult,
+    NvapiPStateNativeLock, NvapiPerfFreqCap, OperationKind, OperationReport, OvervoltApplied,
+    PStateLevelEntry, PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage,
+    PstateClockRange, SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
     TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
-    VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport, VoltageBoostState,
-    VoltageFrequencyCheck,
+    VbiosImageReadout, VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport,
+    VoltageBoostState, VoltageFrequencyCheck,
 };
 use super::target::GpuTarget;
 use super::types::{NvapiLockedVoltageTarget, VfpResetDomain};
@@ -326,34 +326,39 @@ impl GpuOperation for SetPowerMode {
 pub struct GetFanCurves;
 
 impl GpuOperation for GetFanCurves {
-    type Output = Vec<FanCurveReadout>;
+    type Output = FanCurvesReadout;
 
     fn kind(&self) -> OperationKind {
         OperationKind::GetFanCurves
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target
+        let info = target
             .nvapi()?
             .inner()
-            .fan_curves()
-            .map_err(Error::from)
-            .map(|curves| {
-                curves
-                    .into_iter()
-                    .map(|c| FanCurveReadout {
-                        index: c.index,
-                        points: c
-                            .points
-                            .into_iter()
-                            .map(|p| FanCurvePointReadout {
-                                temp_c: p.temp_c,
-                                rpm: p.rpm,
-                            })
-                            .collect(),
-                    })
-                    .collect()
-            })
+            .fan_curves_detailed()
+            .map_err(Error::from)?;
+        Ok(FanCurvesReadout {
+            supported: info.supported,
+            layout: info.layout,
+            reason: info.reason,
+            curves: info
+                .curves
+                .into_iter()
+                .map(|c| FanCurveReadout {
+                    index: c.index,
+                    points: c
+                        .points
+                        .into_iter()
+                        .map(|p| FanCurvePointReadout {
+                            temp_c: p.temp_c,
+                            rpm: p.rpm,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            legacy_policy_ids: info.legacy_flags.iter().map(|f| f.policy_id).collect(),
+        })
     }
 }
 
@@ -538,6 +543,43 @@ impl GpuOperation for SetFanStop {
 #[derive(Clone, Copy, Debug)]
 pub struct QueryNvapiCoolerInfo;
 
+/// Public cooler maps are keyed by the 1-based enumeration ordinal
+/// (`Cooler1 = 1`, `Cooler2 = 2`) of the private `FanCoolerGetInfo` entries,
+/// NOT by the raw presence-mask bit index: a sparse mask (e.g. bits 0 and 2)
+/// still describes two coolers, whose public ids are Cooler1 and Cooler2.
+fn fan_cooler_id_for_ordinal(ordinal: usize) -> Option<::nvapi::FanCoolerId> {
+    let one_based = i32::try_from(ordinal).ok()?.checked_add(1)?;
+    ::nvapi::FanCoolerId::try_from(one_based).ok()
+}
+
+fn nvapi_cooler_info_entries(
+    infos: Vec<::nvapi::PrivateCoolerInfo>,
+    policies: &std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy>,
+    default_policies: &std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy>,
+) -> Vec<NvapiCoolerInfoEntry> {
+    infos
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, c)| {
+            let public_id = fan_cooler_id_for_ordinal(ordinal);
+            NvapiCoolerInfoEntry {
+                index: c.index,
+                cooler_type: c.cooler_type,
+                min: c.min,
+                max: c.max,
+                current: c.current,
+                current_pwm_percent: c.current_pwm_percent,
+                control_policy: public_id
+                    .and_then(|id| policies.get(&id))
+                    .map(|p| p.value().repr() as u32),
+                default_policy: public_id
+                    .and_then(|id| default_policies.get(&id))
+                    .map(|p| p.value().repr() as u32),
+            }
+        })
+        .collect()
+}
+
 impl GpuOperation for QueryNvapiCoolerInfo {
     type Output = Vec<NvapiCoolerInfoEntry>;
 
@@ -555,37 +597,28 @@ impl GpuOperation for QueryNvapiCoolerInfo {
         // readback (currentPolicy answers "which mode am I in" — the private
         // GetControl family does not carry it). Absent on cards where the
         // public family is capability-gated.
-        let policies: std::collections::BTreeMap<u32, ::nvapi::CoolerPolicy> = target
+        let policies: std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy> = target
             .nvapi()?
             .inner()
             .cooler_control()
             .unwrap_or_default()
             .into_iter()
-            .map(|(id, settings)| (id as u32, settings.policy))
+            .map(|(id, settings)| (id, settings.policy))
             .collect();
-        let default_policies: std::collections::BTreeMap<u32, ::nvapi::CoolerPolicy> = target
-            .nvapi()?
-            .inner()
-            .cooler_settings()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, cooler)| (id as u32, cooler.info.default_policy))
-            .collect();
-        Ok(infos
-            .into_iter()
-            .map(|c| NvapiCoolerInfoEntry {
-                index: c.index,
-                cooler_type: c.cooler_type,
-                min: c.min,
-                max: c.max,
-                current: c.current,
-                current_pwm_percent: c.current_pwm_percent,
-                control_policy: policies.get(&c.index).map(|p| p.value().repr() as u32),
-                default_policy: default_policies
-                    .get(&c.index)
-                    .map(|p| p.value().repr() as u32),
-            })
-            .collect())
+        let default_policies: std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy> =
+            target
+                .nvapi()?
+                .inner()
+                .cooler_settings()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, cooler)| (id, cooler.info.default_policy))
+                .collect();
+        Ok(nvapi_cooler_info_entries(
+            infos,
+            &policies,
+            &default_policies,
+        ))
     }
 }
 
@@ -4459,18 +4492,34 @@ impl GpuOperation for QueryNvapiClkVfControl {
 pub struct QueryVbiosImage;
 
 impl GpuOperation for QueryVbiosImage {
-    type Output = Vec<u8>;
+    type Output = VbiosImageReadout;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryVbiosImage
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target
+        let image = target
             .nvapi()?
             .vbios_image_detailed()
-            .map(|image| image.bytes)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        let checksums_ok = image.validation.checksums_ok;
+        let mut warnings = Vec::new();
+        if !checksums_ok {
+            warnings.push(
+                "live VBIOS image checksum mismatch (active romOverride fragments can alter patched bytes); returning image with checksums_ok=false"
+                    .to_string(),
+            );
+        }
+        Ok(VbiosImageReadout {
+            bytes: image.bytes,
+            image_len: image.image_len,
+            cap: image.cap,
+            requested_cap: image.requested_cap,
+            driver_capped: image.driver_capped,
+            checksums_ok,
+            warnings,
+        })
     }
 }
 
@@ -8785,5 +8834,109 @@ mod tests {
                 .to_string();
         assert!(disabled.contains("DISABLED"), "{disabled}");
         assert!(locate_pstates20_private_delta_slot(&[0u8; 19], 0, 0).is_err());
+    }
+
+    fn private_cooler(index: u32) -> ::nvapi::PrivateCoolerInfo {
+        ::nvapi::PrivateCoolerInfo {
+            index,
+            cooler_type: 0,
+            min: 100,
+            max: 3000,
+            current: 1500,
+            current_pwm_percent: 50,
+        }
+    }
+
+    #[test]
+    fn private_fan_index_maps_to_one_based_fan_cooler_id() {
+        use ::nvapi::FanCoolerId;
+        assert_eq!(fan_cooler_id_for_ordinal(0), Some(FanCoolerId::Cooler1));
+        assert_eq!(fan_cooler_id_for_ordinal(1), Some(FanCoolerId::Cooler2));
+        assert_eq!(fan_cooler_id_for_ordinal(2), None);
+    }
+
+    #[test]
+    fn cooler_info_policies_use_one_based_fan_cooler_id() {
+        use ::nvapi::FanCoolerId;
+        use std::collections::BTreeMap;
+
+        let policies = BTreeMap::from([
+            (FanCoolerId::Cooler1, CoolerPolicy::Manual),
+            (
+                FanCoolerId::Cooler2,
+                CoolerPolicy::TemperatureContinuousSoftware,
+            ),
+        ]);
+        let default_policies = BTreeMap::from([
+            (FanCoolerId::Cooler1, CoolerPolicy::Default),
+            (FanCoolerId::Cooler2, CoolerPolicy::TemperatureContinuous),
+        ]);
+
+        let entries = nvapi_cooler_info_entries(
+            vec![private_cooler(0), private_cooler(1)],
+            &policies,
+            &default_policies,
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].control_policy, Some(1)); // Manual
+        assert_eq!(entries[0].default_policy, Some(32)); // Default
+        assert_eq!(entries[1].index, 1);
+        assert_eq!(entries[1].control_policy, Some(16)); // TemperatureContinuousSoftware
+        assert_eq!(entries[1].default_policy, Some(8)); // TemperatureContinuous
+    }
+
+    #[test]
+    fn cooler_info_sparse_mask_uses_ordinal_public_ids() {
+        use ::nvapi::FanCoolerId;
+        use std::collections::BTreeMap;
+
+        let policies = BTreeMap::from([
+            (FanCoolerId::Cooler1, CoolerPolicy::Manual),
+            (
+                FanCoolerId::Cooler2,
+                CoolerPolicy::TemperatureContinuousSoftware,
+            ),
+        ]);
+        let default_policies = BTreeMap::from([
+            (FanCoolerId::Cooler1, CoolerPolicy::Default),
+            (FanCoolerId::Cooler2, CoolerPolicy::TemperatureContinuous),
+        ]);
+        // Presence mask bits 0 and 2 (sparse) still describe the two coolers.
+        let entries = nvapi_cooler_info_entries(
+            vec![private_cooler(0), private_cooler(2)],
+            &policies,
+            &default_policies,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].control_policy, Some(1));
+        assert_eq!(entries[1].index, 2);
+        assert_eq!(entries[1].control_policy, Some(16));
+        assert_eq!(entries[1].default_policy, Some(8));
+    }
+
+    #[test]
+    fn cooler_info_absent_public_policies_are_none() {
+        use ::nvapi::FanCoolerId;
+        use std::collections::BTreeMap;
+
+        let infos = vec![private_cooler(0), private_cooler(1)];
+
+        let entries = nvapi_cooler_info_entries(infos.clone(), &BTreeMap::new(), &BTreeMap::new());
+        for entry in &entries {
+            assert_eq!(entry.control_policy, None);
+            assert_eq!(entry.default_policy, None);
+        }
+
+        // Partial public readback: Cooler1 resolves, missing Cooler2 stays None.
+        let policies = BTreeMap::from([(FanCoolerId::Cooler1, CoolerPolicy::Manual)]);
+        let default_policies = BTreeMap::from([(FanCoolerId::Cooler1, CoolerPolicy::Default)]);
+        let entries = nvapi_cooler_info_entries(infos, &policies, &default_policies);
+        assert_eq!(entries[0].control_policy, Some(1));
+        assert_eq!(entries[0].default_policy, Some(32));
+        assert_eq!(entries[1].control_policy, None);
+        assert_eq!(entries[1].default_policy, None);
     }
 }

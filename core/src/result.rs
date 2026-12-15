@@ -579,6 +579,36 @@ pub struct FanCurveReadout {
     pub points: Vec<FanCurvePointReadout>,
 }
 
+/// Detailed fan-curve read result: curves plus support/layout metadata.
+/// `supported` is true only for a V2 curve table; `layout == "legacy_v1"`
+/// means the driver exposed only the 0x10038 policy-ID/enable-flag table
+/// (no curve points), and `layout == "none"` means no table at all
+/// (fanless/SoC GPU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanCurvesReadout {
+    pub supported: bool,
+    pub layout: &'static str,
+    pub reason: Option<&'static str>,
+    pub curves: Vec<FanCurveReadout>,
+    pub legacy_policy_ids: Vec<u32>,
+}
+
+/// Detailed VBIOS image read (`QueryVbiosImage`): raw bytes plus structural
+/// validation metadata. Lenient checksum reads (live images with active
+/// romOverride fragments) set `checksums_ok = false` and explain it in
+/// `warnings` instead of failing the read; offline/write validators remain
+/// strict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VbiosImageReadout {
+    pub bytes: Vec<u8>,
+    pub image_len: usize,
+    pub cap: usize,
+    pub requested_cap: usize,
+    pub driver_capped: bool,
+    pub checksums_ok: bool,
+    pub warnings: Vec<String>,
+}
+
 /// NVIDIA App power-mode view (均衡/高性能): the App's Balanced/Max toggle via
 /// the ClientPowerModes family (0xF21C2D56/0x180A9468/0x3CC8C552, RE'd
 /// from NVIDIA App nvxdapix). `supported` mirrors the App's gate

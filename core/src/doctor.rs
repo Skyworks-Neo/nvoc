@@ -40,6 +40,102 @@ pub const INTERFACE_VERSION_STRING_ID: u32 = 0x0105_3FA5;
 /// version string is unavailable.
 pub const INTERFACE_VERSION_EX_ID: u32 = 0xBF75_A81E;
 
+/// Platform family used to decide which matrix rows are expected to resolve.
+///
+/// The 688-row [`MATRIX`] is generated from the Linux 620.73.04 shim, so the
+/// raw row classification alone cannot be used as an expectation on Windows:
+/// most `LinuxAbsent` IDs are Windows interfaces, while
+/// `NvAPI_SYS_GetDriverAndBranchVersionEx` exists only on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DoctorPlatform {
+    /// Linux (the reference host for the shim matrix and GB10 expectations).
+    #[default]
+    Linux,
+    /// Windows desktop drivers (expects wrapped/unwrapped IDs except curated
+    /// Linux-only interfaces; Linux-absent rows are optional).
+    Windows,
+    /// Any other host: treated like Windows (no Linux shim assumptions).
+    Other,
+}
+
+impl DoctorPlatform {
+    /// Host platform this build is running on.
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Stable lowercase label for JSON/human output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Other => "other",
+        }
+    }
+
+    /// True on the Linux reference host where the 620 shim expectations apply.
+    pub fn is_linux(self) -> bool {
+        matches!(self, Self::Linux)
+    }
+}
+
+/// IDs that exist only in the Linux NVAPI shim and are expected to be absent
+/// on Windows. The two unnamed NDA GET/SET companion IIDs are present in the
+/// Linux 610/620/580 QI tables and documented as Linux-only in the version
+/// coverage audit; they are absent from Windows R610.74 and 621.01 QI tables.
+/// Keep this list curated; the full matrix remains the Linux shim inventory.
+pub const LINUX_ONLY_INTERFACE_IDS: &[u32] = &[
+    INTERFACE_VERSION_EX_ID,
+    0x4E0B_05ED, // Unknown_4E0B05ED (Linux NDA device/platform GET)
+    0x7B96_81DA, // Unknown_7B9681DA (Linux NDA device/platform SET)
+];
+
+/// True when `id` is a curated Linux-only NVAPI interface.
+pub fn is_linux_only_interface(id: u32) -> bool {
+    LINUX_ONLY_INTERFACE_IDS.contains(&id)
+}
+
+/// Platform-specific expectation for one matrix row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvapiExpectedResolution {
+    /// Must resolve on this platform; failure is unexpected drift.
+    Present,
+    /// Platform-optional (e.g. Linux-absent rows on Windows): neither
+    /// resolution nor absence is drift.
+    Optional,
+    /// Must not resolve on this platform; resolution is unexpected drift.
+    Absent,
+}
+
+/// Expected resolution for a matrix row on `platform`.
+pub fn expected_resolution(
+    id: u32,
+    classification: NvapiInterfaceClass,
+    platform: DoctorPlatform,
+) -> NvapiExpectedResolution {
+    if is_linux_only_interface(id) && !platform.is_linux() {
+        return NvapiExpectedResolution::Absent;
+    }
+    match classification {
+        NvapiInterfaceClass::Wrapped | NvapiInterfaceClass::Unwrapped => {
+            NvapiExpectedResolution::Present
+        }
+        NvapiInterfaceClass::LinuxAbsent => {
+            if platform.is_linux() {
+                NvapiExpectedResolution::Absent
+            } else {
+                NvapiExpectedResolution::Optional
+            }
+        }
+    }
+}
+
 /// Classification of one interface in the complete doctor matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NvapiInterfaceClass {
@@ -123,15 +219,19 @@ pub struct NvapiDoctorMatrixSummary {
     pub unwrapped: usize,
     /// Rows classified `LinuxAbsent` (wrapped but absent from the Linux 620 shim).
     pub linux_absent: usize,
-    /// Rows expected to resolve on the Linux 620 shim (`Wrapped` + `Unwrapped`).
+    /// Rows expected to resolve on the active platform. On Linux this is the
+    /// 592-row 620 shim surface (`Wrapped` + `Unwrapped`); on Windows it
+    /// excludes curated Linux-only IDs.
     pub shim_total: usize,
-    /// Expected-shim rows that resolved.
+    /// Expected-on-platform rows that resolved.
     pub shim_resolved: usize,
-    /// `LinuxAbsent` rows that unexpectedly resolved (driver grew the interface).
+    /// `LinuxAbsent` rows that resolved (Linux: unexpected surface growth;
+    /// Windows/non-Linux: informational optional rows).
     pub linux_absent_resolved: usize,
-    /// Expected-shim IDs that did NOT resolve — true interface drift.
+    /// Expected-on-platform IDs that did NOT resolve — true interface drift.
     pub unexpected_missing: Vec<&'static str>,
-    /// `LinuxAbsent` IDs that resolved — new/changed driver surface.
+    /// IDs expected absent on the active platform that resolved — new/changed
+    /// driver surface (Linux: `LinuxAbsent` rows; Windows: Linux-only IDs).
     pub unexpected_present: Vec<&'static str>,
 }
 
@@ -160,6 +260,8 @@ pub struct NvapiDoctorReport {
     /// Loader/init/version failure detail, set when [`Self::interface_version`]
     /// is `None`.
     pub load_error: Option<String>,
+    /// Platform whose expectations gate [`Self::matrix_summary`].
+    pub platform: DoctorPlatform,
     /// Curated summary probes (fast, compatibility-preserving shape).
     pub entries: Vec<NvapiDoctorEntry>,
     /// Complete 688-entry interface matrix (sorted by ID).
@@ -186,26 +288,32 @@ impl NvapiDoctorReport {
             .collect()
     }
 
-    /// Names of curated entries that are expected on the Linux 620 shim but
-    /// did not resolve (ignores expected `LinuxAbsent` curated entries).
+    /// Names of curated entries expected on the active platform that did not
+    /// resolve (on Linux this ignores expected `LinuxAbsent` curated entries;
+    /// on Windows it ignores curated Linux-only entries and Linux-absent
+    /// optional rows).
     pub fn expected_missing(&self) -> Vec<&'static str> {
         self.entries
             .iter()
-            .filter(|e| e.classification.expected_on_linux620() && !e.resolved)
+            .filter(|e| {
+                expected_resolution(e.id, e.classification, self.platform)
+                    == NvapiExpectedResolution::Present
+                    && !e.resolved
+            })
             .map(|e| e.name)
             .collect()
     }
 
-    /// True when every matrix entry expected on the Linux 620 shim resolved
-    /// (expected-absent entries are allowed to be null). Drift where a
-    /// `LinuxAbsent` ID resolved is reported separately by
+    /// True when every matrix entry expected on the active platform resolved
+    /// (expected-absent/optional entries are allowed to be null). Drift where
+    /// an expected-absent ID resolved is reported separately by
     /// [`Self::matrix_drift`].
     pub fn all_expected_resolved(&self) -> bool {
         self.matrix_summary.unexpected_missing.is_empty()
     }
 
-    /// True when the live QI table deviates from the embedded Linux 620.73.04
-    /// matrix in either direction.
+    /// True when the live QI table deviates from the platform-aware matrix
+    /// expectations in either direction.
     pub fn matrix_drift(&self) -> bool {
         !self.matrix_summary.unexpected_missing.is_empty()
             || !self.matrix_summary.unexpected_present.is_empty()
@@ -500,7 +608,10 @@ fn matrix_entry_by_id(
         .map(|index| &matrix[index])
 }
 
-fn summarize_matrix(matrix: &[NvapiDoctorMatrixEntry]) -> NvapiDoctorMatrixSummary {
+fn summarize_matrix(
+    matrix: &[NvapiDoctorMatrixEntry],
+    platform: DoctorPlatform,
+) -> NvapiDoctorMatrixSummary {
     let mut summary = NvapiDoctorMatrixSummary {
         total: matrix.len(),
         ..Default::default()
@@ -513,26 +624,45 @@ fn summarize_matrix(matrix: &[NvapiDoctorMatrixEntry]) -> NvapiDoctorMatrixSumma
         }
         if entry.resolved {
             summary.resolved += 1;
-        }
-        if entry.classification.expected_on_linux620() {
-            summary.shim_total += 1;
-            if entry.resolved {
-                summary.shim_resolved += 1;
-            } else {
-                summary.unexpected_missing.push(entry.name);
+            if entry.classification == NvapiInterfaceClass::LinuxAbsent {
+                summary.linux_absent_resolved += 1;
             }
-        } else if entry.resolved {
-            summary.linux_absent_resolved += 1;
-            summary.unexpected_present.push(entry.name);
+        }
+        match expected_resolution(entry.id, entry.classification, platform) {
+            NvapiExpectedResolution::Present => {
+                summary.shim_total += 1;
+                if entry.resolved {
+                    summary.shim_resolved += 1;
+                } else {
+                    summary.unexpected_missing.push(entry.name);
+                }
+            }
+            NvapiExpectedResolution::Absent => {
+                if entry.resolved {
+                    summary.unexpected_present.push(entry.name);
+                }
+            }
+            NvapiExpectedResolution::Optional => {}
         }
     }
     summary
 }
 
 /// Build a report from a resolved version block and an arbitrary QI resolver.
-/// Pure apart from the injected resolver (unit-testable without NVAPI).
+/// Pure apart from the injected resolver (unit-testable without NVAPI). Uses
+/// the host platform for matrix expectations.
 fn build_report(
     resolution: InterfaceVersionResolution,
+    resolve: impl FnMut(u32) -> bool,
+) -> NvapiDoctorReport {
+    build_report_for_platform(resolution, DoctorPlatform::current(), resolve)
+}
+
+/// Platform-explicit variant of [`build_report`] for tests and cross-platform
+/// diagnostics.
+fn build_report_for_platform(
+    resolution: InterfaceVersionResolution,
+    platform: DoctorPlatform,
     mut resolve: impl FnMut(u32) -> bool,
 ) -> NvapiDoctorReport {
     let matrix: Vec<NvapiDoctorMatrixEntry> = MATRIX
@@ -571,7 +701,7 @@ fn build_report(
             }
         })
         .collect();
-    let matrix_summary = summarize_matrix(&matrix);
+    let matrix_summary = summarize_matrix(&matrix, platform);
     NvapiDoctorReport {
         interface_version: resolution.interface_version,
         interface_version_source: resolution.interface_version_source,
@@ -579,6 +709,7 @@ fn build_report(
         driver_version: resolution.driver_version,
         build_branch: resolution.build_branch,
         load_error: resolution.load_error,
+        platform,
         entries,
         matrix,
         matrix_summary,
@@ -750,13 +881,14 @@ mod tests {
 
     #[test]
     fn report_all_expected_resolved_when_linux620_matrix_matches_live() {
-        let report = build_report(test_resolution(), |id| {
+        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Linux, |id| {
             MATRIX
                 .binary_search_by_key(&id, |row| row.1)
                 .ok()
                 .map(|i| MATRIX[i].3.expected_on_linux620())
                 .unwrap_or(false)
         });
+        assert_eq!(report.platform, DoctorPlatform::Linux);
         assert!(!report.matrix_drift());
         assert!(report.all_expected_resolved());
         assert_eq!(report.matrix_summary.total, 688);
@@ -795,10 +927,133 @@ mod tests {
     }
 
     #[test]
+    fn report_windows_expectations_tolerate_linux_absent_and_exempt_linux_only() {
+        // RTX 2070 / 621.01 observation: every wrapped/unwrapped ID except
+        // the three curated Linux-only IDs resolves, and the Linux-absent rows
+        // resolve too (94 observed; simulate all 96 to prove Linux-absent
+        // resolution never registers as Windows drift).
+        let linux_only = INTERFACE_VERSION_EX_ID;
+        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
+            if is_linux_only_interface(id) {
+                return false;
+            }
+            MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
+        });
+        assert_eq!(report.platform, DoctorPlatform::Windows);
+        assert!(!report.matrix_drift());
+        assert!(report.all_expected_resolved());
+        // 592 Linux shim rows minus the three curated Linux-only IDs.
+        assert_eq!(report.matrix_summary.shim_total, 589);
+        assert_eq!(report.matrix_summary.shim_resolved, 589);
+        assert_eq!(report.matrix_summary.linux_absent_resolved, 96);
+        assert!(report.matrix_summary.unexpected_missing.is_empty());
+        assert!(report.matrix_summary.unexpected_present.is_empty());
+        // Linux-only is curated but expected absent on Windows, so it must
+        // not appear in expected_missing; legacy missing() still lists it.
+        assert!(report.expected_missing().is_empty());
+        assert!(
+            report
+                .missing()
+                .contains(&"NvAPI_SYS_GetDriverAndBranchVersionEx")
+        );
+        let row = report
+            .matrix
+            .iter()
+            .find(|e| e.id == linux_only)
+            .expect("linux-only row in matrix");
+        assert!(!row.resolved);
+
+        // A real expected interface missing on Windows is still drift.
+        let drift = build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
+            if is_linux_only_interface(id) || id == 0xC5DD_F56E {
+                return false;
+            }
+            MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
+        });
+        assert!(drift.matrix_drift());
+        assert_eq!(
+            drift.matrix_summary.unexpected_missing,
+            vec!["NvAPI_GPU_GetPstates20Private"]
+        );
+        assert_eq!(
+            drift.expected_missing(),
+            vec!["NvAPI_GPU_GetPstates20Private"]
+        );
+
+        // A Linux-only ID resolving on Windows is unexpected surface change.
+        let present_linux_only =
+            build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
+                MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
+            });
+        assert!(present_linux_only.matrix_drift());
+        assert_eq!(
+            present_linux_only.matrix_summary.unexpected_present,
+            vec![
+                "Unknown_4E0B05ED",
+                "Unknown_7B9681DA",
+                "NvAPI_SYS_GetDriverAndBranchVersionEx",
+            ]
+        );
+    }
+
+    #[test]
+    fn platform_expectation_helpers_preserve_linux_and_gate_windows() {
+        assert_eq!(DoctorPlatform::Linux.as_str(), "linux");
+        assert_eq!(DoctorPlatform::Windows.as_str(), "windows");
+        assert_eq!(DoctorPlatform::Other.as_str(), "other");
+        assert!(DoctorPlatform::Linux.is_linux());
+        assert!(!DoctorPlatform::Windows.is_linux());
+        assert!(is_linux_only_interface(INTERFACE_VERSION_EX_ID));
+        assert!(is_linux_only_interface(0x4E0B_05ED));
+        assert!(is_linux_only_interface(0x7B96_81DA));
+        assert!(!is_linux_only_interface(INTERFACE_VERSION_STRING_ID));
+        assert_eq!(
+            expected_resolution(
+                INTERFACE_VERSION_EX_ID,
+                NvapiInterfaceClass::Unwrapped,
+                DoctorPlatform::Linux
+            ),
+            NvapiExpectedResolution::Present
+        );
+        assert_eq!(
+            expected_resolution(
+                INTERFACE_VERSION_EX_ID,
+                NvapiInterfaceClass::Unwrapped,
+                DoctorPlatform::Windows
+            ),
+            NvapiExpectedResolution::Absent
+        );
+        assert_eq!(
+            expected_resolution(
+                INTERFACE_VERSION_STRING_ID,
+                NvapiInterfaceClass::LinuxAbsent,
+                DoctorPlatform::Linux
+            ),
+            NvapiExpectedResolution::Absent
+        );
+        assert_eq!(
+            expected_resolution(
+                INTERFACE_VERSION_STRING_ID,
+                NvapiInterfaceClass::LinuxAbsent,
+                DoctorPlatform::Windows
+            ),
+            NvapiExpectedResolution::Optional
+        );
+        assert_eq!(
+            expected_resolution(
+                0x0150_E828,
+                NvapiInterfaceClass::Wrapped,
+                DoctorPlatform::Windows
+            ),
+            NvapiExpectedResolution::Present
+        );
+    }
+
+    #[test]
     fn report_flags_unexpected_missing_and_newly_present_interfaces() {
         let vanished_shim_id = 0xC5DD_F56E; // NvAPI_GPU_GetPstates20Private (Wrapped)
         let newly_present_id = INTERFACE_VERSION_STRING_ID; // LinuxAbsent
-        let report = build_report(test_resolution(), |id| {
+        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Linux, |id| {
             if id == vanished_shim_id {
                 return false;
             }
