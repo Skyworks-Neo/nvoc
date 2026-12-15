@@ -5292,7 +5292,11 @@ fn query_fan_curve(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                 ("layout", Value::from(readout.layout)),
                 (
                     "reason",
-                    readout.reason.map(Value::from).unwrap_or(Value::Null),
+                    readout
+                        .reason
+                        .clone()
+                        .map(Value::from)
+                        .unwrap_or(Value::Null),
                 ),
                 ("curves", Value::Array(items)),
                 ("legacy_policy_ids", Value::Array(legacy_policy_ids)),

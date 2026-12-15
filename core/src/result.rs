@@ -588,16 +588,18 @@ pub struct FanCurveReadout {
 pub struct FanCurvesReadout {
     pub supported: bool,
     pub layout: &'static str,
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
     pub curves: Vec<FanCurveReadout>,
     pub legacy_policy_ids: Vec<u32>,
 }
 
 /// Detailed VBIOS image read (`QueryVbiosImage`): raw bytes plus structural
 /// validation metadata. Lenient checksum reads (live images with active
-/// romOverride fragments) set `checksums_ok = false` and explain it in
-/// `warnings` instead of failing the read; offline/write validators remain
-/// strict.
+/// romOverride fragments / dynamic registry VBIOS patches, which cannot pass
+/// the additive checksum) set `checksums_ok = false` and explain it in
+/// `warnings` instead of failing the read; write paths intentionally consume
+/// these live bytes as-is. The strict validator remains available for
+/// offline images and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VbiosImageReadout {
     pub bytes: Vec<u8>,
