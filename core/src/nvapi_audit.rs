@@ -1110,52 +1110,54 @@ pub(crate) fn run_with_deps(
         );
     }
     if guard.enabled && guard.uses_windows_event_log() {
-        if let Some(bus_id) = first_device.and_then(|device| device.get("pci_bus_id")) {
-            if let Some(gpu_id) = windows_events::parse_pci_bus_gpu_id(bus_id) {
-                if guard.target_gpu_id() != Some(gpu_id) {
-                    guard.set_target_gpu_id(Some(gpu_id));
-                    match guard.refresh_windows_baseline() {
-                        Ok(hits) if !hits.is_empty() => {
-                            for line in &hits {
-                                report.xid_events.push(XidEvent {
-                                    phase: "baseline".to_string(),
-                                    probe_id: None,
-                                    source: guard.backend.clone(),
-                                    line: line.clone(),
-                                });
-                            }
-                            report.runner.xid_guard_summary = format!(
-                                "{}: baseline GPU event hit ({} lines)",
-                                guard.backend,
-                                hits.len()
-                            );
-                            let backend = guard.backend.clone();
-                            return emit(
-                                &mut report,
-                                &backend,
-                                "ABORTED_XID",
-                                Some(
-                                    "baseline Windows Event Log contains target-GPU TDR/FECS \
-                                     events; refusing to probe until investigated"
-                                        .to_string(),
-                                ),
-                                EXIT_ABORTED_XID,
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            report.runner.xid_guard_summary =
-                                format!("{}: baseline rescan failed: {}", guard.backend, err);
-                            let backend = guard.backend.clone();
-                            return emit(
-                                &mut report,
-                                &backend,
-                                "XID_GUARD_FAILED",
-                                Some(err),
-                                EXIT_PREFLIGHT,
-                            );
-                        }
+        let device_bus_ids: Vec<Option<&str>> = health
+            .devices
+            .iter()
+            .map(|device| device.get("pci_bus_id").map(String::as_str))
+            .collect();
+        let target_gpu_id = windows_events::resolve_target_gpu_id(&options.gpu, &device_bus_ids);
+        if guard.target_gpu_id() != target_gpu_id {
+            guard.set_target_gpu_id(target_gpu_id);
+            match guard.refresh_windows_baseline() {
+                Ok(hits) if !hits.is_empty() => {
+                    for line in &hits {
+                        report.xid_events.push(XidEvent {
+                            phase: "baseline".to_string(),
+                            probe_id: None,
+                            source: guard.backend.clone(),
+                            line: line.clone(),
+                        });
                     }
+                    report.runner.xid_guard_summary = format!(
+                        "{}: baseline GPU event hit ({} lines)",
+                        guard.backend,
+                        hits.len()
+                    );
+                    let backend = guard.backend.clone();
+                    return emit(
+                        &mut report,
+                        &backend,
+                        "ABORTED_XID",
+                        Some(
+                            "baseline Windows Event Log contains target-GPU TDR/FECS \
+                             events; refusing to probe until investigated"
+                                .to_string(),
+                        ),
+                        EXIT_ABORTED_XID,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    report.runner.xid_guard_summary =
+                        format!("{}: baseline rescan failed: {}", guard.backend, err);
+                    let backend = guard.backend.clone();
+                    return emit(
+                        &mut report,
+                        &backend,
+                        "XID_GUARD_FAILED",
+                        Some(err),
+                        EXIT_PREFLIGHT,
+                    );
                 }
             }
         }

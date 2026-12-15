@@ -11616,7 +11616,7 @@ fn execute_target(
                 .unwrap_or_default();
             let domains: Vec<u32> = record_bits
                 .iter()
-                .filter_map(|&bit| record_bit_to_measure_domain(bit))
+                .filter_map(|&bit| nvoc_core::clk_domain_record_bit_to_measure_domain(bit))
                 .collect();
             // Direct one-call MEASURE_FREQ pre-pass (ID 0x527FC458, stamp
             // 0x1000C, RM 0x20809006; read-only, safe on GB10/SoC):
@@ -16768,32 +16768,6 @@ fn parse_clk_domain_name(bit: u32) -> String {
     }
 }
 
-/// GET_CONTROL record bit → `CLK_MEASURE_FREQ` bit universe.
-///
-/// The ClkDomains GET_CONTROL records and the MEASURE_FREQ domains use
-/// DIFFERENT bit tables (see [`parse_clk_domain_table`] and the help text on
-/// `get-private-freq-domain-status`). Record 2=Mem/3=Sys/4=Hub/5=Msd/7=Disp/
-/// 9=Host, while measure is 2=Sys/3=Hub/4=M/5=Host/6=Disp/21=Msd. Feeding
-/// record bits straight into the measure API requested Hotclk/Pclk0/Pclk1
-/// (record 7/8/9) and mis-measured the rest — live T10: RM stall + ERR!.
-///
-/// `None` = no measure domain for this record: 6 is unattributed, 8 is the
-/// PCIe-gen ladder (FreqsEnum-only), and 5 (Msd, measure slot 21) is skipped
-/// by this census because its measure slot is only certified on 40/50-series
-/// parts; `get-private-freq-domain-status msd` still measures it explicitly.
-fn record_bit_to_measure_domain(bit: u32) -> Option<u32> {
-    match bit {
-        0 => Some(0), // Gpc
-        1 => Some(1), // Xbar
-        2 => Some(4), // Mem → M
-        3 => Some(2), // Sys
-        4 => Some(3), // Hub
-        7 => Some(6), // Disp
-        9 => Some(5), // Host
-        _ => None,
-    }
-}
-
 fn parse_clk_domain(raw: &str) -> CliResult<u32> {
     // NOTE: this is the MEASURE/ENUMERATE name→bit resolver, cross-certified
     // 2026-09-06 against ClockClkDomainFreqsEnum frequency-point tables (see
@@ -18544,10 +18518,6 @@ fn parse_instance_pci_ids(instance_id: &str) -> Option<(u16, u16)> {
     Some((vendor, device))
 }
 
-/// Validate an external VBIOS image's legacy PCI identity against the
-/// enumerated display adapter. Returns `Ok(None)` on match, `Ok(Some(note))`
-/// when an explicit `--force` overrides a mismatch, and an error otherwise.
-#[cfg_attr(not(windows), allow(dead_code))]
 /// 621.40 `GetVbiosStatusString` treats its first argument as a VBIOS status
 /// enum; a GPU handle hits the default branch and returns `"Unexpected value "`.
 /// Recognize the exact trailing-space sentinel (and bare variant) without
@@ -18556,6 +18526,10 @@ fn vbios_status_string_is_sentinel(s: &str) -> bool {
     s.trim_end() == "Unexpected value"
 }
 
+/// Validate an external VBIOS image's legacy PCI identity against the
+/// enumerated display adapter. Returns `Ok(None)` on match, `Ok(Some(note))`
+/// when an explicit `--force` overrides a mismatch, and an error otherwise.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn validate_vbios_image_adapter_identity(
     image_vendor: u16,
     image_device: u16,
@@ -18689,15 +18663,40 @@ mod tests {
     /// stalled RM on a T10.
     #[test]
     fn record_bits_map_to_measure_domains() {
-        assert_eq!(record_bit_to_measure_domain(0), Some(0)); // Gpc
-        assert_eq!(record_bit_to_measure_domain(1), Some(1)); // Xbar
-        assert_eq!(record_bit_to_measure_domain(2), Some(4)); // Mem → M
-        assert_eq!(record_bit_to_measure_domain(3), Some(2)); // Sys
-        assert_eq!(record_bit_to_measure_domain(4), Some(3)); // Hub
-        assert_eq!(record_bit_to_measure_domain(7), Some(6)); // Disp
-        assert_eq!(record_bit_to_measure_domain(9), Some(5)); // Host
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(0),
+            Some(0)
+        ); // Gpc
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(1),
+            Some(1)
+        ); // Xbar
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(2),
+            Some(4)
+        ); // Mem → M
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(3),
+            Some(2)
+        ); // Sys
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(4),
+            Some(3)
+        ); // Hub
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(7),
+            Some(6)
+        ); // Disp
+        assert_eq!(
+            nvoc_core::clk_domain_record_bit_to_measure_domain(9),
+            Some(5)
+        ); // Host
         for bit in [5, 6, 8, 10, 21, 31] {
-            assert_eq!(record_bit_to_measure_domain(bit), None, "bit {bit}");
+            assert_eq!(
+                nvoc_core::clk_domain_record_bit_to_measure_domain(bit),
+                None,
+                "bit {bit}"
+            );
         }
     }
 

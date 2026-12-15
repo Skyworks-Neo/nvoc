@@ -4389,6 +4389,30 @@ impl GpuOperation for DisableNvapiThermalSim {
 // variable-length and remain raw). The nvapi-rs layer keeps the full
 // wrap + tests; re-expose here only after per-type field decoding lands.
 
+/// Translate a ClkDomains GET_CONTROL record bit into the MEASURE_FREQ
+/// domain-index universe used by [`QueryNvapiClkDomainFreqDirect`] and
+/// [`QueryNvapiClkDomainFreqsBatch`].
+///
+/// The ClkDomains records and the MEASURE_FREQ domains use different bit
+/// tables: record 2=Mem, 3=Sys, 4=Hub, 5=Msd, 7=Disp, 8=PcieGen, 9=Host,
+/// while measure is 2=Sys, 3=Hub, 4=M, 5=Host, 6=Disp, 21=Msd. Feeding record
+/// bits straight into measure mis-maps every domain after GPC/XBAR and asks
+/// for Hotclk/Pclk0/Pclk1 instead of Disp/Host. `None` = no census mapping:
+/// 6 is unattributed, 8 is FreqsEnum-only, and 5 (Msd, measure slot 21) is
+/// skipped because its measure slot is only certified on 40/50-series parts.
+pub fn clk_domain_record_bit_to_measure_domain(bit: u32) -> Option<u32> {
+    match bit {
+        0 => Some(0), // Gpc
+        1 => Some(1), // Xbar
+        2 => Some(4), // Mem → M
+        3 => Some(2), // Sys
+        4 => Some(3), // Hub
+        7 => Some(6), // Disp
+        9 => Some(5), // Host
+        _ => None,
+    }
+}
+
 /// Measure physical clocks for a set of domains: safe direct one-call
 /// MEASURE_FREQ first (0x527FC458, RM 0x20809006), then per-domain V1/V2
 /// counter fallback where permitted. The multi-entry V3 counter batch
@@ -8862,6 +8886,20 @@ mod tests {
                 .to_string();
         assert!(disabled.contains("DISABLED"), "{disabled}");
         assert!(locate_pstates20_private_delta_slot(&[0u8; 19], 0, 0).is_err());
+    }
+
+    #[test]
+    fn clk_domain_record_bits_map_to_measure_universe() {
+        assert_eq!(clk_domain_record_bit_to_measure_domain(0), Some(0));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(1), Some(1));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(2), Some(4));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(3), Some(2));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(4), Some(3));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(7), Some(6));
+        assert_eq!(clk_domain_record_bit_to_measure_domain(9), Some(5));
+        for bit in [5, 6, 8, 10, 21, 31] {
+            assert_eq!(clk_domain_record_bit_to_measure_domain(bit), None);
+        }
     }
 
     fn private_cooler(index: u32) -> ::nvapi::PrivateCoolerInfo {

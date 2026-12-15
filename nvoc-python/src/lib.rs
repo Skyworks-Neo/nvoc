@@ -31,9 +31,9 @@ use nvoc_core::{
     SetNvapiVoltRailSlot, SetNvapiVoltRailTarget, SetNvmlPstateLock, SetPowerControlRow,
     SetPowerLimit, SetPstateBaseVoltage, SetPstateClockOffset, SetPublicVftablePointOffset,
     SetPublicVftableRangeOffset, SetTemperatureLimit, SetVfpFrequencyLock, SetVoltageBoost,
-    VfPointType, VfpResetDomain, clk_vf_delta_for_target, detect_gpu_type, discover_targets,
-    fetch_gpu_type, nvapi_status_name, nvml_pstate_to_str, parse_nvml_fan_control_policy, run,
-    try_parse_nvml_pstate,
+    VfPointType, VfpResetDomain, clk_domain_record_bit_to_measure_domain, clk_vf_delta_for_target,
+    detect_gpu_type, discover_targets, fetch_gpu_type, nvapi_status_name, nvml_pstate_to_str,
+    parse_nvml_fan_control_policy, run, try_parse_nvml_pstate,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -862,13 +862,21 @@ fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
         ))
     } else {
         // GetAllClocks V2 yielded no fabric clocks — try MEASURE_FREQ batch.
-        // Query the controllable domain set first (for the domain bit list),
-        // then batch-measure them.
+        // Query the controllable domain set first, then translate each
+        // ClkDomains GET_CONTROL record bit into the MEASURE_FREQ domain
+        // universe (record 2=Mem/3=Sys/4=Hub/7=Disp/9=Host are NOT measure
+        // indices 2/3/4/6/5; passing them raw requested Pclk/Hotclk and
+        // mislabeled the values). Then batch-measure them.
         let domains = run(target, QueryNvapiClkDomains)
             .map(|report| report.output)
             .ok()
             .flatten()
-            .map(|c| c.entries.iter().map(|e| e.bit).collect::<Vec<u32>>())
+            .map(|c| {
+                c.entries
+                    .iter()
+                    .filter_map(|e| clk_domain_record_bit_to_measure_domain(e.bit))
+                    .collect::<Vec<u32>>()
+            })
             .unwrap_or_default();
         if domains.is_empty() {
             None

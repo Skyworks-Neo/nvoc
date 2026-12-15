@@ -111,6 +111,33 @@ below).
 | Audit/scripts/tooling | Catalog notes provenance mixed GB10/Windows; stale probe counts; `i2c` scan phrasing implied NACK; `nvapi_audit` meta catalog snapshot. | Catalog updated to 62 probes / 90 doctor entries / 688 matrix rows with mixed manual annotation basis; `tools/README.md` provenance updated; tests updated (`meta.doctor` matrix_summary, `get-vbios` fields, headers). |
 | Audit harness / Windows Event Log guard | Windows previously auto-disabled the Linux kernel-log Xid guard (`disabled (non-linux)`), so probe-induced TDRs (observed in Event Viewer as `nvlddmkm` EventID 153/14 at 22:25–22:27) were not detected. Querying `System` by EventID alone also matches unrelated providers (observed Wininit ID 14, Kernel-Boot ID 153). | Cross-platform guard added: Linux `journalctl -k`/`dmesg` behavior unchanged; Windows queries `System` + `DriverFrameworks-UserMode/Operational` event IDs 13/14/153/4101/10110/10111, filters providers `nvlddmkm` (and `Display` 4101), classifies FECS/TDR, matches `GPUID:` hex/decimal against target GPU (`pci_bus * 256`), and uses a 30-second baseline mirroring auto-optimizer criteria. Any new target-GPU event aborts as `ABORTED_XID` (exit 3). Tests cover parser/provider false positives, GPUID matching, fake-source baseline/probe aborts, and Linux path preservation. |
 
+## Adversarial review follow-ups (2026-12-15)
+
+Post-merge review of the 621.40 remediation found and fixed four follow-up
+defects (unit/regression tests added; `cargo fmt`, workspace + `nvapi-rs`
+clippy, and workspace tests pass on Windows):
+
+- **Python mobile fallback domain mapping:** `normalize_status` passed
+  ClkDomains GET_CONTROL record bits directly into
+  `QueryNvapiClkDomainFreqsBatch`; on mobile GPUs (`extended_domain[]` all
+  zero) record bits 2/3/4/7/9 were interpreted as MEASURE_FREQ indices
+  2/3/4/6/5, mis-requesting Pclk/Hotclk and mislabeling values. The
+  record→measure translation now lives in shared
+  `nvoc_core::clk_domain_record_bit_to_measure_domain` and is used by both
+  CLI and Python.
+- **Windows Event Log guard fail-closed:** `EvtNext` failures other than
+  `ERROR_NO_MORE_ITEMS` now return `None` (preflight/scan failure) instead of
+  returning a partially scanned event list as if clean.
+- **Windows Event Log multi-GPU target binding:** the guard previously
+  refined the target from the first `nvidia-smi` row unconditionally, so an
+  NVML index selector such as `-g 1` or a second-GPU id guarded GPU 0.
+  Target resolution now maps indices `< 256` to the matching health row and
+  matches GPU ids against PCI bus ids; an unmappable selector matches all
+  GPUs (fail-closed) instead of silently guarding GPU 0.
+- **CLI VBIOS helper doc/cfg placement:** restored the
+  `validate_vbios_image_adapter_identity` doc comment and non-Windows
+  `dead_code` allow to the correct function.
+
 ## Output / top-level command changes (baseline → final)
 
 | Top-level command | Change |

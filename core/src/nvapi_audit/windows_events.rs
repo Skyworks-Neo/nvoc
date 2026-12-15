@@ -121,6 +121,48 @@ pub(crate) fn parse_pci_bus_gpu_id(pci_bus_id: &str) -> Option<u32> {
     bus.checked_mul(256)
 }
 
+/// Resolve the event-GPUID target from the `--gpu` selector and the
+/// `nvidia-smi` health rows' `pci.bus_id` values.
+///
+/// Values below 256 are NVML indices (matching `core::select_gpu_ids`) and
+/// address the corresponding health row; values >= 256 are NVAPI GPU ids and
+/// match a row whose PCI bus derives the same id. If the selector cannot be
+/// mapped to one device (multiple rows and no exact id match), return `None`
+/// so the guard matches every GPU (fail-closed) instead of silently guarding
+/// GPU 0.
+pub(crate) fn resolve_target_gpu_id(
+    selector: &str,
+    device_bus_ids: &[Option<&str>],
+) -> Option<u32> {
+    let bus_gpu_id = |bus: Option<&str>| bus.and_then(parse_pci_bus_gpu_id);
+    match parse_gpu_selector_id(selector) {
+        Some(index) if index < 256 => device_bus_ids
+            .get(index as usize)
+            .copied()
+            .flatten()
+            .and_then(parse_pci_bus_gpu_id),
+        Some(gpu_id) => {
+            let matches_device = device_bus_ids
+                .iter()
+                .any(|bus| (*bus).and_then(parse_pci_bus_gpu_id) == Some(gpu_id));
+            if matches_device {
+                Some(gpu_id)
+            } else if device_bus_ids.len() == 1 {
+                bus_gpu_id(device_bus_ids[0])
+            } else {
+                None
+            }
+        }
+        None => {
+            if device_bus_ids.len() == 1 {
+                bus_gpu_id(device_bus_ids[0])
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Check a raw `GPUID:` token against the target GPU id. The driver's
 /// `nvlddmkm` XML prints the handle in hex (`GPUID:100` = 0x100 = 256), while
 /// other payloads/examples use decimal; accept if either interpretation
@@ -416,11 +458,19 @@ fn query_log_events(log: &str, start_ms: i128, end_ms: i128) -> Option<Vec<Windo
             )
         };
         if ok == 0 {
+            // Capture the error before closing any returned handles (EvtClose
+            // may overwrite the thread's last-error value).
             // SAFETY: GetLastError has no preconditions.
-            if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
+            let error = unsafe { GetLastError() };
+            for handle in handles.iter().take(returned as usize).copied() {
+                drop(EvtHandle(handle));
+            }
+            if error == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            break;
+            // Any other EvtNext failure must fail closed instead of returning
+            // a silently truncated event list as if the log were clean.
+            return None;
         }
 
         let mut reached_older_event = false;
@@ -580,5 +630,25 @@ mod tests {
         assert!(gpuid_matches("256", 256));
         assert!(gpuid_matches("100", 0x100));
         assert!(!gpuid_matches("abc", 0x100));
+    }
+
+    #[test]
+    fn resolves_target_gpu_from_selector_index_and_bus_ids() {
+        let two = [Some("00000000:01:00.0"), Some("00000000:02:00.0")];
+        // Values below 256 are NVML indices.
+        assert_eq!(resolve_target_gpu_id("0", &two), Some(0x100));
+        assert_eq!(resolve_target_gpu_id("1", &two), Some(0x200));
+        // Values >= 256 are NVAPI GPU ids matched against PCI buses.
+        assert_eq!(resolve_target_gpu_id("0x0100", &two), Some(0x100));
+        assert_eq!(resolve_target_gpu_id("0x0200", &two), Some(0x200));
+        // An unmappable id on a multi-GPU host matches all GPUs (fail-closed).
+        assert_eq!(resolve_target_gpu_id("0xF0100", &two), None);
+        assert_eq!(resolve_target_gpu_id("1", &two[..1]), None);
+
+        let one = [Some("00000000:01:00.0")];
+        // Single-GPU hosts refine placeholder/non-matching ids from the row.
+        assert_eq!(resolve_target_gpu_id("0xF0100", &one), Some(0x100));
+        assert_eq!(resolve_target_gpu_id("not-a-gpu-id", &one), Some(0x100));
+        assert_eq!(resolve_target_gpu_id("not-a-gpu-id", &two), None);
     }
 }

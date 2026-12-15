@@ -1972,6 +1972,55 @@ fn run_windows_event_log_guard_aborts_on_probe_tdr() {
 }
 
 #[test]
+fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
+    let dir = TestDir::new("run-win-event-index");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = "1".to_string();
+    let source = FakeWindowsEvents::new(vec![windows_gpu_event(
+        153,
+        Some("200"),
+        super::windows_events::current_unix_millis(),
+        "Restarting TDR occurred on GPUID:200",
+    )]);
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+                return cmd_result(
+                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1\n\
+                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2",
+                    0,
+                    "",
+                );
+            }
+            return cmd_result("NVIDIA-SMI 621.40", 0, "");
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("Windows Event Log backend must not spawn journalctl/dmesg");
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source)),
+    };
+    let outcome = run_with_deps(&options, &deps).expect("windows index baseline abort report");
+    assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    let report = &outcome.report;
+    assert_eq!(report.runner.xid_guard_backend, "windows_event_log");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "windows_event_log: baseline GPU event hit (1 lines)"
+    );
+    assert_eq!(report.xid_events.len(), 1);
+    assert_eq!(report.xid_events[0].phase, "baseline");
+    assert!(report.xid_events[0].line.contains("GPUID=200"));
+}
+
+#[test]
 fn run_windows_event_log_guard_aborts_on_baseline_tdr() {
     let dir = TestDir::new("run-win-event-baseline");
     let mut options = meta_options(dir.path(), None);
