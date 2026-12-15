@@ -233,6 +233,13 @@ pub enum OperationKind {
     QueryVbiosImage,
     /// Read the VBIOS version string via `NvAPI_GPU_GetVbiosVersionString`.
     QueryVbiosSecurityInfo,
+    /// Read neutral VBIOS OEM strings via `NvAPI_GPU_GetVbiosOemInfo`
+    /// (0xBCA92AD5, stamp 0x100C4).
+    QueryVbiosOemInfo,
+    /// Read the private `BIOS_GET_INFO` index-6 MXM version dword via
+    /// `NvAPI_GPU_GetVbiosMxmVersion` (0xE1D5DABA, no stamp). Values and
+    /// units are unproven; `0` does not prove a non-MXM board.
+    QueryVbiosMxmVersion,
     QueryVbiosStatusString,
     QueryVbiosVersion,
     /// Read the vix-lane `vbios` registry override status (presence / size /
@@ -615,8 +622,8 @@ pub struct VbiosImageReadout {
     pub warnings: Vec<String>,
 }
 
-/// Decoded V1 VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Decoded VBIOS security info (`NvAPI_GPU_GetVbiosSecurityInfo` V1/V2/V3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VbiosSecurityInfo {
     pub flags: u32,
     pub status: u8,
@@ -624,23 +631,49 @@ pub struct VbiosSecurityInfo {
     pub day: u8,
     pub month: u8,
     pub year: u16,
+    /// Wire layout that answered: 1 (0x1000C), 2 (0x21010), or 3 (0x31014).
+    pub layout_version: u8,
+    /// V2/V3 second handler-local date; `None` for V1.
+    pub second_day: Option<u8>,
+    pub second_month: Option<u8>,
+    pub second_year: Option<u16>,
+    /// V2/V3 RM block slot-1 string (`escDataOEMInfo`); `None` for V1.
+    pub esc_data_oem_info: Option<String>,
+    /// V3 trailing derived words (semantics unproven); `None` for V1/V2.
+    pub subcmd11_low16: Option<u16>,
+    pub aux_24_word: Option<u16>,
 }
 
 impl VbiosSecurityInfo {
     /// `YYYY-MM-DD` when the driver filled a plausible date, else None.
     pub fn date_string(&self) -> Option<String> {
-        if (2000..=2200).contains(&self.year)
-            && (1..=12).contains(&self.month)
-            && (1..=31).contains(&self.day)
-        {
-            Some(format!(
-                "{:04}-{:02}-{:02}",
-                self.year, self.month, self.day
-            ))
-        } else {
-            None
+        format_security_date(self.day, self.month, self.year)
+    }
+
+    /// `YYYY-MM-DD` for the V2/V3 second date when plausible, else None.
+    pub fn second_date_string(&self) -> Option<String> {
+        match (self.second_day, self.second_month, self.second_year) {
+            (Some(day), Some(month), Some(year)) => format_security_date(day, month, year),
+            _ => None,
         }
     }
+}
+
+fn format_security_date(day: u8, month: u8, year: u16) -> Option<String> {
+    if (2000..=2200).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        Some(format!("{year:04}-{month:02}-{day:02}"))
+    } else {
+        None
+    }
+}
+
+/// Decoded V1 VBIOS OEM info (`NvAPI_GPU_GetVbiosOemInfo`, stamp 0x100C4):
+/// only the three neutral 64-byte short-string slots are exposed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VbiosOemInfo {
+    pub slot0: String,
+    pub slot2: String,
+    pub slot3: String,
 }
 
 /// NVIDIA App power-mode view (均衡/高性能): the App's Balanced/Max toggle via
@@ -1360,6 +1393,8 @@ mod operation_kind_write_tests {
         QueryNvapiClkVfControl,
         QueryVbiosImage,
         QueryVbiosSecurityInfo,
+        QueryVbiosOemInfo,
+        QueryVbiosMxmVersion,
         QueryVbiosStatusString,
         QueryVbiosVersion,
         QueryVbiosOverrideStatus,
@@ -1641,6 +1676,8 @@ mod operation_kind_write_tests {
             QueryNvapiClkVfControl => "QueryNvapiClkVfControl",
             QueryVbiosImage => "QueryVbiosImage",
             QueryVbiosSecurityInfo => "QueryVbiosSecurityInfo",
+            QueryVbiosOemInfo => "QueryVbiosOemInfo",
+            QueryVbiosMxmVersion => "QueryVbiosMxmVersion",
             QueryVbiosStatusString => "QueryVbiosStatusString",
             QueryVbiosVersion => "QueryVbiosVersion",
             QueryVbiosOverrideStatus => "QueryVbiosOverrideStatus",
@@ -1715,7 +1752,7 @@ mod operation_kind_write_tests {
 
     #[test]
     fn is_nvapi_write_is_exhaustive_and_complete() {
-        assert_eq!(ALL.len(), 175, "update ALL when OperationKind grows");
+        assert_eq!(ALL.len(), 177, "update ALL when OperationKind grows");
         assert_eq!(WRITES.len(), 97);
         for &k in ALL {
             assert_eq!(

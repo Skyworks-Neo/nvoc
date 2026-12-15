@@ -211,6 +211,8 @@ fn catalog_fields_match_live_shapes() {
                 "warnings",
                 "security_flags",
                 "security_decoded",
+                "oem_info",
+                "mxm_version",
                 "status_string",
                 "status_string_known_sentinel",
             ],
@@ -3799,6 +3801,94 @@ fn numeric_sentinels_are_scoped_to_power_context_and_skip_indices() {
         &run_result(raw_power_control, 0, true, None),
     );
     assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+}
+
+#[test]
+fn pcie_info_sanity_accepts_sentinels_and_flags_shape_violations() {
+    let info = probe("info.get-info");
+    let record = |generation: u32| {
+        json!({
+            "speed_max": 8000,
+            "gen_b": generation,
+            "width_max": 8,
+            "flags_b": 1,
+            "speed_a": 8000,
+            "gen_a": generation,
+            "width_a": 8,
+            "flags_a": 1,
+        })
+    };
+    let valid = json!({
+        "pcie_info": {
+            "stamp": 0x400B4,
+            "version": 4,
+            "records": [record(0xFFFFFFFFu32), record(4), record(4), record(4), record(4)],
+            "trailer": {
+                "a4": 0,
+                "a8": 0,
+                "flags_ac": 0,
+                "flag_ac_bit0": false,
+                "mode_b0": 0,
+            },
+            "trailer_may_be_zero": true,
+        },
+        "pcie_ltr": {
+            "flags": 7,
+            "flag_bits": [true, true, true],
+            "value_a": 0,
+            "scale_a": 0,
+            "value_b": 0,
+            "scale_b": 0,
+        },
+    });
+    let checks = run_sanity_checks(info, &valid, None);
+    assert!(checks.is_empty(), "{checks:?}");
+
+    let mut bad_width = valid.clone();
+    bad_width["pcie_info"]["records"][0]["width_max"] = json!(64);
+    let checks = run_sanity_checks(info, &bad_width, None);
+    assert!(
+        checks.iter().any(|c| c.contains("exceeds 6-bit width")),
+        "{checks:?}"
+    );
+
+    let mut bad_stamp = valid.clone();
+    bad_stamp["pcie_info"]["stamp"] = json!(0x300B0);
+    let checks = run_sanity_checks(info, &bad_stamp, None);
+    assert!(
+        checks.iter().any(|c| c.contains("stamp mismatch")),
+        "{checks:?}"
+    );
+
+    let mut bad_len = valid.clone();
+    bad_len["pcie_info"]["records"] = json!([record(4)]);
+    let checks = run_sanity_checks(info, &bad_len, None);
+    assert!(
+        checks.iter().any(|c| c.contains("records length Some(1)")),
+        "{checks:?}"
+    );
+
+    let mut bad_ltr = valid.clone();
+    bad_ltr["pcie_ltr"]["flags"] = json!(0x80);
+    let checks = run_sanity_checks(info, &bad_ltr, None);
+    assert!(checks.iter().any(|c| c.contains("bits 3..7")), "{checks:?}");
+
+    let status = probe("info.get-status");
+    let checks = run_sanity_checks(
+        status,
+        &json!({"pcie_link_switch_error_info": {"value_a": 0, "value_b": 42}}),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    let checks = run_sanity_checks(
+        status,
+        &json!({"pcie_link_switch_error_info": {"value_a": 0}}),
+        None,
+    );
+    assert!(
+        checks.iter().any(|c| c.contains("missing numeric value_b")),
+        "{checks:?}"
+    );
 }
 
 #[test]

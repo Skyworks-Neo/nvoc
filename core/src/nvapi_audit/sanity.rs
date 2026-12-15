@@ -53,6 +53,13 @@ fn path_is_raw_control_values(path: &str) -> bool {
         || lower.contains(".control.values")
 }
 
+/// `GetPCIEInfo` generation fields legitimately use `0xFFFFFFFF` as the
+/// "generation unavailable/unknown" sentinel, so it is not an unclassified
+/// u32::MAX leak.
+fn path_is_pcie_generation(path: &str) -> bool {
+    path.contains("pcie_info.records[") && (path.ends_with(".gen_a") || path.ends_with(".gen_b"))
+}
+
 fn walk_values<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, String, &'a Value)>) {
     match value {
         Value::Object(map) => {
@@ -148,6 +155,135 @@ pub(crate) fn doctor_reports_missing_interface(
     false
 }
 
+fn check_pcie_info_shape(map: &serde_json::Map<String, Value>, checks: &mut Vec<String>) {
+    let Some(pcie) = map.get("pcie_info").and_then(Value::as_object) else {
+        return;
+    };
+    const STAMPS: [u64; 4] = [0x10064, 0x200A4, 0x300B0, 0x400B4];
+    match pcie.get("version").and_then(Value::as_u64) {
+        Some(version) if (1..=4).contains(&version) => {
+            let idx = (version - 1) as usize;
+            if pcie.get("stamp").and_then(Value::as_u64) != Some(STAMPS[idx]) {
+                add_reason(
+                    checks,
+                    format!(
+                        "GetPCIEInfo V{version} stamp mismatch: {:?} != {:#x}",
+                        pcie.get("stamp"),
+                        STAMPS[idx]
+                    ),
+                );
+            }
+            let expected_records = if version == 1 { 4 } else { 5 };
+            let records_len = pcie.get("records").and_then(Value::as_array).map(Vec::len);
+            if records_len != Some(expected_records) {
+                add_reason(
+                    checks,
+                    format!(
+                        "GetPCIEInfo V{version} records length {records_len:?} (expected {expected_records})"
+                    ),
+                );
+            }
+            let has_trailer = pcie
+                .get("trailer")
+                .is_some_and(|trailer| trailer.is_object());
+            let trailer_expected = version >= 3;
+            if has_trailer != trailer_expected {
+                add_reason(
+                    checks,
+                    format!(
+                        "GetPCIEInfo V{version} trailer presence inconsistent (has_trailer={has_trailer}, expected={trailer_expected})"
+                    ),
+                );
+            }
+        }
+        Some(version) => add_reason(
+            checks,
+            format!("GetPCIEInfo unsupported layout version {version}"),
+        ),
+        None => add_reason(
+            checks,
+            "GetPCIEInfo output missing numeric version".to_string(),
+        ),
+    }
+    if let Some(records) = pcie.get("records").and_then(Value::as_array) {
+        for (idx, record) in records.iter().enumerate() {
+            let Some(record) = record.as_object() else {
+                continue;
+            };
+            for width_key in ["width_max", "width_a"] {
+                if record
+                    .get(width_key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|width| width > 0x3f)
+                {
+                    add_reason(
+                        checks,
+                        format!("GetPCIEInfo records[{idx}].{width_key} exceeds 6-bit width field"),
+                    );
+                }
+            }
+            for flags_key in ["flags_a", "flags_b"] {
+                if record
+                    .get(flags_key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|flags| flags > 3)
+                {
+                    add_reason(
+                        checks,
+                        format!("GetPCIEInfo records[{idx}].{flags_key} exceeds 2-bit field"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_pcie_ltr_shape(map: &serde_json::Map<String, Value>, checks: &mut Vec<String>) {
+    let Some(ltr) = map.get("pcie_ltr").and_then(Value::as_object) else {
+        return;
+    };
+    if ltr
+        .get("flags")
+        .and_then(Value::as_u64)
+        .is_some_and(|flags| flags > 7)
+    {
+        add_reason(
+            checks,
+            format!(
+                "GetPCIELtrInfo flags contains bits 3..7: {:?}",
+                ltr.get("flags")
+            ),
+        );
+    }
+    if ltr
+        .get("flag_bits")
+        .and_then(Value::as_array)
+        .is_some_and(|bits| bits.len() != 3)
+    {
+        add_reason(
+            checks,
+            "GetPCIELtrInfo flag_bits length is not 3".to_string(),
+        );
+    }
+}
+
+fn check_pcie_link_switch_shape(map: &serde_json::Map<String, Value>, checks: &mut Vec<String>) {
+    let Some(link) = map
+        .get("pcie_link_switch_error_info")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for key in ["value_a", "value_b"] {
+        if !link.get(key).is_some_and(Value::is_u64) {
+            add_reason(
+                checks,
+                format!("GetPCIELinkSwitchErrorInfo output missing numeric {key}"),
+            );
+        }
+    }
+}
+
 /// Run every deterministic anomaly heuristic against a successful output.
 pub fn run_sanity_checks(
     probe: &ProbeCatalogEntry,
@@ -205,7 +341,11 @@ pub fn run_sanity_checks(
                 // 0xFFFFFFFF), not an unclassified leak of the raw sentinel.
                 let documented_unset =
                     key == "value" && output.get("unset").and_then(Value::as_bool) == Some(true);
-                if value_number(value) == Some(4294967295.0) && !documented_unset {
+                let documented_pcie_gen = path_is_pcie_generation(&path);
+                if value_number(value) == Some(4294967295.0)
+                    && !documented_unset
+                    && !documented_pcie_gen
+                {
                     u32max_paths.push(path.clone());
                 }
                 if key.ends_with("_mhz") {
@@ -288,6 +428,8 @@ pub fn run_sanity_checks(
                     ),
                 );
             }
+            check_pcie_info_shape(map, &mut checks);
+            check_pcie_ltr_shape(map, &mut checks);
         }
     }
 
@@ -355,6 +497,7 @@ pub fn run_sanity_checks(
 
     if command == "get-status" {
         if let Value::Object(map) = output {
+            check_pcie_link_switch_shape(map, &mut checks);
             let draw = map.get("power_draw_w").and_then(value_number);
             if let (Some(Value::Object(rails)), Some(draw)) = (map.get("power_rails_w"), draw) {
                 if !rails.is_empty() && draw > 0.0 {

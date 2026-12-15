@@ -31,12 +31,12 @@ use nvoc_core::{
     QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
     QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
     QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
-    QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosOverrideStatus,
-    QueryVbiosSecurityInfo, QueryVbiosStatusString, QueryVbiosVersion, QueryViolationStatus,
-    QueryVoltageBoost, ResetAutoboostStatus, ResetCoolerLevels, ResetFanCurve, ResetFanSpeed,
-    ResetForcePstate, ResetFreqLock, ResetLegacyApplicationFreqLock,
-    ResetLegacyGpcRailOvervoltLimit, ResetNvapiFanControl, ResetNvapiPowerLimits,
-    ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiThermalInputs,
+    QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosMxmVersion,
+    QueryVbiosOemInfo, QueryVbiosOverrideStatus, QueryVbiosSecurityInfo, QueryVbiosStatusString,
+    QueryVbiosVersion, QueryViolationStatus, QueryVoltageBoost, ResetAutoboostStatus,
+    ResetCoolerLevels, ResetFanCurve, ResetFanSpeed, ResetForcePstate, ResetFreqLock,
+    ResetLegacyApplicationFreqLock, ResetLegacyGpcRailOvervoltLimit, ResetNvapiFanControl,
+    ResetNvapiPowerLimits, ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiThermalInputs,
     ResetNvapiThermalPolicyCurve, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
     ResetPstateGlobalFreqOffset, ResetPublicVftableGpcLock, ResetPublicVftableOffset,
     ResetSubdomainFreqRatio, ResetVfpFrequencyLock, RestartDisplayDriver, SetApplicationsClocks,
@@ -11391,7 +11391,9 @@ fn execute_target(
             // comes from pci-sysfs instead (root; the same dump channel
             // set-vbios-payload uses).
             let security_info = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
-            let security_flags = security_info.map(|s| s.flags);
+            let security_flags = security_info.as_ref().map(|s| s.flags);
+            let oem_info = run(target, QueryVbiosOemInfo).ok().map(|r| r.output);
+            let mxm_version = run(target, QueryVbiosMxmVersion).ok().map(|r| r.output);
             let status_string_raw = run(target, QueryVbiosStatusString).ok().map(|r| r.output);
             let status_sentinel = status_string_raw
                 .as_deref()
@@ -11405,20 +11407,40 @@ fn execute_target(
                     );
                     obj.insert(
                         "security_decoded".into(),
-                        match security_info {
+                        match &security_info {
                             Some(s) => json!({
+                                "layout_version": s.layout_version,
                                 "status": s.status,
                                 "mode": s.mode,
                                 "day": s.day,
                                 "month": s.month,
                                 "year": s.year,
                                 "date": s.date_string(),
+                                "second_day": s.second_day,
+                                "second_month": s.second_month,
+                                "second_year": s.second_year,
+                                "second_date": s.second_date_string(),
+                                "esc_data_oem_info": s.esc_data_oem_info,
+                                "subcmd11_low16": s.subcmd11_low16,
+                                "aux_24_word": s.aux_24_word,
                             }),
                             None => Value::Null,
                         },
                     );
                     obj.insert("status_string".into(), json!(status_string));
                     obj.insert("status_string_raw".into(), json!(status_string_raw));
+                    obj.insert(
+                        "oem_info".into(),
+                        match &oem_info {
+                            Some(o) => json!({
+                                "slot0": o.slot0,
+                                "slot2": o.slot2,
+                                "slot3": o.slot3,
+                            }),
+                            None => Value::Null,
+                        },
+                    );
+                    obj.insert("mxm_version".into(), json!(mxm_version));
                     obj.insert(
                         "status_string_known_sentinel".into(),
                         json!(status_sentinel),
@@ -11510,6 +11532,7 @@ fn execute_target(
                 None => {
                     if detail {
                         let mut value = decode_vbios_detail(&image)?;
+                        attach_vbios_meta(&mut value);
                         attach_readout(&mut value);
                         return Ok(value);
                     }

@@ -93,7 +93,9 @@
         "base_clocks",
         "boost_clocks",
         "ecc",
-        "core_count"
+        "core_count",
+        "pcie_info",
+        "pcie_ltr"
       ]
     },
     {
@@ -158,6 +160,8 @@
         "warnings",
         "security_flags",
         "security_decoded",
+        "oem_info",
+        "mxm_version",
         "status_string",
         "status_string_known_sentinel"
       ]
@@ -360,7 +364,8 @@
         "pcie_lanes",
         "power_rails_w",
         "p0_voltage",
-        "d_notifier"
+        "d_notifier",
+        "pcie_link_switch_error_info"
       ]
     },
     {

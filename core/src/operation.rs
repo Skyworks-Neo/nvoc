@@ -4584,8 +4584,9 @@ impl GpuOperation for QueryVbiosVersion {
 }
 
 /// Read the VBIOS security info block via `NvAPI_GPU_GetVbiosSecurityInfo`
-/// (0x8d3ac6b9, struct stamp 0x1000C). Returns the raw flags dword plus the
-/// decoded V1 status/mode/day/month/year fields.
+/// (0x8d3ac6b9, stamps 0x1000C/0x21010/0x31014). Returns the V1-compatible
+/// flags/status/mode/date fields plus, when V2/V3 succeeds, the second date,
+/// RM slot-1 `escDataOEMInfo` string, and V3 trailing words.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryVbiosSecurityInfo;
 
@@ -4597,15 +4598,92 @@ impl GpuOperation for QueryVbiosSecurityInfo {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let info = target.nvapi()?.vbios_security_info().map_err(Error::from)?;
-        Ok(super::result::VbiosSecurityInfo {
-            flags: info.flags,
-            status: info.status,
-            mode: info.mode,
-            day: info.day,
-            month: info.month,
-            year: info.year,
+        let info = target
+            .nvapi()?
+            .vbios_security_info_ex()
+            .map_err(Error::from)?;
+        Ok(match info {
+            ::nvapi::VbiosSecurityInfoEx::V1(info) => super::result::VbiosSecurityInfo {
+                flags: info.flags,
+                status: info.status,
+                mode: info.mode,
+                day: info.day,
+                month: info.month,
+                year: info.year,
+                layout_version: 1,
+                ..Default::default()
+            },
+            ::nvapi::VbiosSecurityInfoEx::V2(info) => super::result::VbiosSecurityInfo {
+                flags: info.flags,
+                status: info.status,
+                mode: info.mode,
+                day: info.day,
+                month: info.month,
+                year: info.year,
+                layout_version: 2,
+                second_day: Some(info.second_day),
+                second_month: Some(info.second_month),
+                second_year: Some(info.second_year),
+                esc_data_oem_info: Some(info.esc_data_oem_info),
+                ..Default::default()
+            },
+            ::nvapi::VbiosSecurityInfoEx::V3(info) => super::result::VbiosSecurityInfo {
+                flags: info.flags,
+                status: info.status,
+                mode: info.mode,
+                day: info.day,
+                month: info.month,
+                year: info.year,
+                layout_version: 3,
+                second_day: Some(info.second_day),
+                second_month: Some(info.second_month),
+                second_year: Some(info.second_year),
+                esc_data_oem_info: Some(info.esc_data_oem_info),
+                subcmd11_low16: Some(info.subcmd11_low16),
+                aux_24_word: Some(info.aux_24_word),
+            },
         })
+    }
+}
+
+/// Read neutral VBIOS OEM strings via `NvAPI_GPU_GetVbiosOemInfo`
+/// (0xBCA92AD5, exact stamp 0x100C4). Exposes only the three neutral
+/// short-string slots (slot0/slot2/slot3).
+#[derive(Clone, Copy, Debug)]
+pub struct QueryVbiosOemInfo;
+
+impl GpuOperation for QueryVbiosOemInfo {
+    type Output = super::result::VbiosOemInfo;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryVbiosOemInfo
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let info = target.nvapi()?.vbios_oem_info().map_err(Error::from)?;
+        Ok(super::result::VbiosOemInfo {
+            slot0: info.slot0,
+            slot2: info.slot2,
+            slot3: info.slot3,
+        })
+    }
+}
+
+/// Read the private `BIOS_GET_INFO` index-6 MXM version dword via
+/// `NvAPI_GPU_GetVbiosMxmVersion` (0xE1D5DABA, no stamp). Values and units
+/// are unproven; `0` does not prove a non-MXM board.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryVbiosMxmVersion;
+
+impl GpuOperation for QueryVbiosMxmVersion {
+    type Output = u32;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryVbiosMxmVersion
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target.nvapi()?.vbios_mxm_version().map_err(Error::from)
     }
 }
 

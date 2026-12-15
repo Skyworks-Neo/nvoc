@@ -107,7 +107,7 @@ below).
 | `info.get-display-list` / `info.get-edid` | Mixed laptop with no NVIDIA-connected display: display list succeeded empty; EDID probe still hardcoded `0x00010001` and got `NVAPI_INVALID_ARGUMENT (-5)` → ERROR. | Display enumeration is stateful (`Connected` / `SuccessfullyEmpty` / `UnsupportedOrError`); `SuccessfullyEmpty` skips EDID probing with status `no-nvidia-display` and clean UNSUPPORTED reason instead of a bogus fallback probe. Linux fallback preserved. |
 | `power.get-power-command` (621.47) | Live 621.47 returns `value=4294967295` with `unset:true` for an unset lease cell (0xFFFFFFFF xOCD sentinel); sanity flagged u32::MAX in output. | Sanity exempts `value:u32::MAX` when top-level `unset:true` documents it; added unit test and catalog note. 621.47 final audit OK. |
 | `meta.doctor` | Doctor matrix summary existed internally but was dropped from JSON projection. | `matrix_summary` is preserved in doctor/audit output (688 total / 683 resolved / 589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent / 94 resolved). |
-| `info.get-vbios` | VBIOS image handler `0x1801A9B50` accepts V2 only at exact 1,024,000 B (escape `0x0700003E`); security block `0x1801AA9D0` stamps structured V1; status string handler `0x18010BB30` returns `"Unexpected value "` sentinel. | Requested cap starts at the exact 1,024,000 cap (`driver_capped` indicates host-side extension/fallback); CLI adds `security_flags`, `security_decoded` (date/mode/status), `status_string`, `status_string_known_sentinel`. Catalog/tests updated. |
+| `info.get-vbios` | VBIOS image handler `0x1801A9B50` accepts V2 only at exact 1,024,000 B (escape `0x0700003E`); security block `0x1801AA9D0` accepts structured V1 `0x1000C` / V2 `0x21010` / V3 `0x31014` and V2/V3 expose RM slot-1 `escDataOEMInfo`; status string handler `0x18010BB30` returns `"Unexpected value "` sentinel. | Requested cap starts at the exact 1,024,000 cap (`driver_capped` indicates host-side extension/fallback); CLI adds `security_flags`, `security_decoded` (layout_version/date/mode/status, V2/V3 second date + `esc_data_oem_info` + V3 trailing words), `status_string`, `status_string_known_sentinel`. Catalog/tests updated. |
 | `perf.get-boost-locks` | PerfClientLimits GetStatus handler `0x18028DBC0` yields 7 entries (id 0..6); schema lacked `supported`/raw status. | `BoostLockProbe` returns decoded entries (`supported:true`) or raw `status_code`/`status_name`; CLI/catalog/tests updated. Live 621.47: `supported:true`, 7 entries. |
 | `perf.get-framerate-limit` | DRS 621.40 GetSetting `0x1803C6060` blacklists legacy setting `0x10834FEE` (table 1 index 96 flag 1) → `-160 NVAPI_SETTING_NOT_FOUND`; allowed replacement `0x1057EB71` (index 94 flag 0) unproved/unused. | `FramerateLimitProbe` preserves raw `status_code`/`status_name`; CLI emits `-160/SettingNotFound` with explanatory note; legacy `supported` computation remains status-based. Pynvoc output updated. |
 | `voltage.get-lock-status` | CLI kept only display `id` 1..7, hiding raw PerfClientLimits enum 0..6. | Added `perf_limit_id` 0..6 while retaining `id` 1..7. Catalog fields/sanity updated. |
@@ -169,7 +169,7 @@ workspace + `nvapi-rs` clippy, and workspace tests pass on Windows):
 | `get-private-freq-domain-status` (no arg) | **Major output change:** baseline `freqs:[]` + all 7 domains in `skipped_unreadable` (bare OK); final `supported:true`, `source:"direct_measure"`, 7 frequencies (Gpc/Xbar/M/Sys/Hub/Disp/Host ~210/826/404/780/452/675/827 MHz at idle), `skipped_unreadable:[]`, 9 `freq_ranges` entries on 621.47; no V3 call. |
 | `get-power-command` | 621.40 baseline value `100000`; 621.47 returns `value:4294967295`, `unset:true`; sanity now treats documented unset sentinel as OK (verdict OK). |
 | `get-power-ceiling` / `get-perf-policies` / `get-thermal-channels` / `get-public-temp-limit` / `get-status` / `get-legacy-temp-sensor` | Verdicts unchanged; observed values differ because the live host driver changed 621.40→621.47 and idle loads changed (e.g. `power-ceiling` requested/ceiling null vs 100 W on 621.47; temp limit policy 2 still 87/75; `get-status` all_clocks dynamic). Not code regressions. |
-| `get-vbios` | Adds `security_flags`, `security_decoded`, `status_string`, `status_string_known_sentinel`; exact 1,024,000 request ordering (`driver_capped:false` on 621.47 final). |
+| `get-vbios` | Adds `security_flags`, `security_decoded` (V1/V2/V3; V2/V3 add second date, RM slot-1 `esc_data_oem_info`, V3 `subcmd11_low16`/`aux_24_word`), `status_string`, `status_string_known_sentinel`; exact 1,024,000 request ordering (`driver_capped:false` on 621.47 final). |
 | `get-boost-locks` | Adds `supported:true` + entries on success, `status_code`/`status_name` on refusal (baseline had `supported:null` effectively). |
 | `get-framerate-limit` | Adds raw `status_code:-160`, `status_name:"SettingNotFound"` and note; `fps` remains null. |
 | `get-lock-status` | Adds `perf_limit_id` 0..6 to each of 7 entries (`id` 1..7 retained). |
@@ -198,6 +198,56 @@ Committed full table: `docs/reverse-engineering/nvapi/evidence/query-interface-t
 - Remaining new/unwrapped IDs are read/write unknown-layout or NGX/session
   surfaces; triage is recorded in Phase-A reports and deferred without
   opaque bulk wrappers.
+
+## First-batch reverse-engineering promotions (2026-12-16)
+
+Implemented from the deep-dive report first batch; all checks below are
+offline/static unit tests, with live read-only verification left to a separate
+authorized probe run.
+
+- **P1 PCIe (read-only):** `NvAPI_GPU_GetPCIEInfo` (`0xE3795199`, V4
+  `0x400B4` / V3 `0x300B0` / V2 `0x200A4` / V1 `0x10064`) and
+  `NvAPI_GPU_GetPCIELtrInfo` (`0xD662113A`, `0x10010`) are exposed via
+  `get-info` as `pcie_info` / `pcie_ltr` (capability/config); live
+  `NvAPI_GPU_GetPCIELinkSwitchErrorInfo` (`0xA96BDDF9`, `0x1000C`) is exposed
+  via `get-status` as `pcie_link_switch_error_info`. Helpers zero-init each
+  wire tier, reject stamp echo changes / out-of-range widths (>0x3f) and flags
+  (>3), preserve `gen_* == 0xFFFFFFFF` as the documented unknown sentinel, and
+  mark V3/V4 zero trailers as possibly unavailable (failed trailing escape
+  still returns OK). Audit sanity validates record counts (4 V1 / 5 V2..V4),
+  stamp/version pairing, width/flags ranges, LTR bits 3..7, and link-switch
+  numeric fields.
+- **P2 P-State ABI corrections (raw-only):** `NvAPI_GPU_GetPerfFstate`
+  (`0xC68C3E8D`) now declares 4 args `(h, *mut u32 out0, *mut u32 out1,
+  *mut u32 out2)` (no stamp, escape `0x07000142`, RM `0x2080A015`);
+  `NvAPI_GPU_GetPstatesEx` (`0x3B0D30DF`) adds the third `flags: u32` argument
+  and `NV_GPU_PSTATES_EX_V1` (`0x12494`, 0x2494 B) parameter typing;
+  `GetPstatesInfo` documents its 2-arg V1/V2 trampoline (accepts
+  `0x11890/0x22494/0x32494`, rejects `0x12494`) and `GetPstateLimitsInfo`
+  documents `0x10088` (0x88 B, 64 entries). No typed helper/CLI surface.
+- **P3 VBIOS OEM/MXM (read-only):** typed helpers for
+  `NvAPI_GPU_GetVbiosOemInfo` (`0xBCA92AD5`, stamp `0x100C4`, 196 B,
+  `slot0/slot2/slot3`) and `NvAPI_GPU_GetVbiosMxmVersion` (`0xE1D5DABA`, raw
+  `*mut u32`, no stamp; `0` does not prove non-MXM) feed best-effort
+  `oem_info` and `mxm_version` fields in live `get-vbios` output (null on
+  unavailable). `NvAPI_GPU_GetVbiosSecurityInfo` now has V2 (`0x21010`,
+  0x1010 B) and V3 (`0x31014`, 0x1014 B) typed wrappers plus a
+  V3->V2->V1 best-effort helper; V2/V3 expose the second handler-local date,
+  RM block slot-1 `escDataOEMInfo`, and V3 trailing words via
+  `security_decoded`. `GetVbiosProjectInfo` and `GetVbiosInfoROM` remain held.
+- **P4 Blackwell private power/voltage (read-only):** typed helpers for
+  `VoltVoltPoliciesGetInfo` (`0x00D57B3B`, stamp `0x1114C`, 4428 B) and
+  `VoltVoltPoliciesGetStatus` (`0x8D877B8F`, V1 `0x11248` / V2 `0x21B48` /
+  V3 `0x35248`, V3 canonical decode with V1/V2 down-conversion) with client
+  rail fallback selection. `GetControl`/`DevicesGetControl` stay raw-only;
+  `PowerDeviceGetInfo`/`PowerDeviceGetStatus`/`PowerPolicyGetStatus` docs and
+  audit metadata now carry the accepted stamps and footprints. No new CLI
+  probe.
+- **Canonical layout:** the temporary safe-helper staging module
+  `nvapi-rs/src/unwrapped.rs` was removed; promoted raw bindings live in
+  `sys::gpu::{mod,pstate,power}` / `sys::sysgeneral` and safe types/helpers in
+  `nvapi-rs::{gpu,power,info}`. The 400-row `UNWRAPPED_APIS` audit inventory
+  remains in `nvapi-rs/sys/src/unwrapped.rs` with updated metadata.
 
 ## Deferred / out of scope
 

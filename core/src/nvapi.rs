@@ -1506,59 +1506,46 @@ pub fn set_vfp_range(
     )?)
 }
 
+/// Build the legacy `NvAPI_GPU_SetClocks` V1 (stamp `0x10104`, 260 B)
+/// request. SetClocks shares GetAllClocks' 64-slot clock layout: slot 8 is
+/// memory kHz (`MHz * 1000`) and slot 30 is core kHz (`MHz * 2000`).
+fn build_legacy_set_clocks_v1(
+    core_mhz: u32,
+    mem_mhz: u32,
+) -> ::nvapi::sys::api::NV_GPU_SET_CLOCKS_V1 {
+    use ::nvapi::sys::api::{NV_GPU_SET_CLOCKS_V1, NV_GPU_SET_CLOCKS_V1_STAMP};
+
+    let mut info = NV_GPU_SET_CLOCKS_V1::new();
+    debug_assert_eq!(info.version.data, NV_GPU_SET_CLOCKS_V1_STAMP);
+    let rest = &mut info.rest.data[..];
+    rest[8 * 4..8 * 4 + 4].copy_from_slice(&mem_mhz.saturating_mul(1000).to_ne_bytes());
+    rest[30 * 4..30 * 4 + 4].copy_from_slice(&core_mhz.saturating_mul(2000).to_ne_bytes());
+    info
+}
+
 pub fn set_legacy_clocks_nvapi(gpu: &Gpu, core_mhz: u32, mem_mhz: u32) -> Result<(), Error> {
-    use ::nvapi::sys::nvapi_QueryInterface;
-    use std::mem;
+    use ::nvapi::sys::api::{NV_GPU_SET_CLOCKS, NV_GPU_SET_CLOCKS_V1, NvAPI_GPU_SetClocks};
 
-    const NVAPI_GPU_SET_CLOCKS_ID: u32 = 0x6f151055;
-
-    /// SetClocks shares GetAllClocks' struct family: the driver accepts only
-    /// the 260-byte V1 layout stamped `0x10104` (or the 1156-byte V2
-    /// `0x20484`) — IDA-verified identical on 391.35/538.78/560.94/582.41/
-    /// 610.88. The historic 132-byte ver2 stamp (`0x20084`) is rejected with
-    /// -9 INCOMPATIBLE_STRUCT_VERSION by every audited driver.
-    #[repr(C)]
-    struct NvClocksInfo {
-        version: u32,
-        clocks: [u32; 64],
-    }
-
-    let version = 0x10104u32;
-    let mut info = NvClocksInfo {
-        version,
-        clocks: [0; 64],
+    // 621.40 handler 0x180227200 is a 3-arg ABI:
+    // `(hPhysicalGpu, flags: u32, params: *mut NV_GPU_SET_CLOCKS)` with the
+    // params pointer in R8. The old hand-written 2-arg call put the pointer in
+    // RDX, so the handler read garbage/wrong fields. `flags` is only consumed
+    // as a bool (`a2 != 0`) and its semantics are not pinned; pass 0 (no
+    // special option). V1 `0x10104` remains the driver-verified 260 B layout.
+    let mut info = build_legacy_set_clocks_v1(core_mhz, mem_mhz);
+    let status = unsafe {
+        NvAPI_GPU_SetClocks(
+            *gpu.inner().handle(),
+            0,
+            (&mut info as *mut NV_GPU_SET_CLOCKS_V1).cast::<NV_GPU_SET_CLOCKS>(),
+        )
     };
 
-    info.clocks[8] = mem_mhz.saturating_mul(1000);
-    info.clocks[30] = core_mhz.saturating_mul(2000);
-
-    unsafe {
-        let ptr_res = nvapi_QueryInterface(NVAPI_GPU_SET_CLOCKS_ID);
-        let ptr = match ptr_res {
-            Ok(p) => p as *const (),
-            Err(_) => {
-                return Err(Error::Custom(format!(
-                    "legacy interface not found at ID (0x{:x}), NVIDIA has ended its support",
-                    NVAPI_GPU_SET_CLOCKS_ID
-                )));
-            }
-        };
-
-        #[allow(improper_ctypes_definitions)]
-        type SetClocksFn = unsafe extern "system" fn(
-            h_physical_gpu: ::nvapi::sys::api::NvPhysicalGpuHandle,
-            p_clks: *mut NvClocksInfo,
-        ) -> ::nvapi::sys::Status;
-
-        let func: SetClocksFn = mem::transmute(ptr);
-        let status = func(*gpu.inner().handle(), &mut info);
-
-        if status != ::nvapi::sys::Status::Ok {
-            return Err(Error::Custom(format!(
-                "Failed to call legacy interface NvAPI_GPU_SetClocks, error code: {:?}",
-                status
-            )));
-        }
+    if status != ::nvapi::sys::status::NVAPI_OK {
+        return Err(Error::Custom(format!(
+            "Failed to call legacy interface NvAPI_GPU_SetClocks, error code: {:?}",
+            status
+        )));
     }
 
     Ok(())
@@ -1596,6 +1583,39 @@ mod temp_limit_iter_tests {
             scaling: None,
             same_sensor_as: None,
         }
+    }
+
+    #[test]
+    fn legacy_set_clocks_v1_uses_typed_3arg_abi_and_clock_offsets() {
+        use super::build_legacy_set_clocks_v1;
+        use ::nvapi::sys::api::{
+            NV_GPU_SET_CLOCKS, NV_GPU_SET_CLOCKS_V1, NV_GPU_SET_CLOCKS_V1_STAMP,
+            NvAPI_GPU_SetClocks,
+        };
+
+        let req = build_legacy_set_clocks_v1(1800, 7000);
+        assert_eq!(req.version.data, NV_GPU_SET_CLOCKS_V1_STAMP);
+        assert_eq!(
+            std::mem::size_of::<NV_GPU_SET_CLOCKS_V1>(),
+            260,
+            "V1 SetClocks layout is version + 64 clock slots"
+        );
+        let rest = &req.rest.data[..];
+        assert_eq!(
+            u32::from_ne_bytes(rest[8 * 4..8 * 4 + 4].try_into().unwrap()),
+            7_000_000
+        );
+        assert_eq!(
+            u32::from_ne_bytes(rest[30 * 4..30 * 4 + 4].try_into().unwrap()),
+            3_600_000
+        );
+
+        // Compile-time ABI pin: handle RCX, flags EDX, typed params R8.
+        let _: unsafe fn(
+            ::nvapi::sys::api::NvPhysicalGpuHandle,
+            u32,
+            *mut NV_GPU_SET_CLOCKS,
+        ) -> ::nvapi::sys::NvAPI_Status = NvAPI_GPU_SetClocks;
     }
 
     #[test]
