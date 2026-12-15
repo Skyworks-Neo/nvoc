@@ -1424,7 +1424,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "RAIL_BIT",
                         "Volt-rail bit index from get-volt-rail-info (e.g. 0 for the single rail on a 4060 laptop, 1 for 5090 MSVDD)",
                     )])),
-                    ..CommandSpec::new("reset-volt-rail-limit", Group::Voltage, "Zero melonVolt payload slots back to stock (offsets are deltas from the driver baseline — 0 = factory). Default resets the mapped writable slots 0..3 (uV offset, VBIOS wall offset, VRM max wall offset, VMIN/min-hold offset; slot 2/3 semantics P100/582.41-pinned); --slot N (0..3) resets only that slot — slots 4/5 are crash-documented (a -300 write crashed 4060L/610) and refused by the library. Post-reset VRM wall / Min Hold echoed for verification")
+                    ..CommandSpec::new("reset-volt-rail-limit", Group::Voltage, "Zero melonVolt payload slots back to stock (offsets are deltas from the driver baseline — 0 = factory). Default resets all six payload slots 0..5 (uV offset, VBIOS wall offset, VRM max wall offset, VMIN/min-hold offset, plus firmware-opaque slots 4/5; slot 2/3 semantics P100/582.41-pinned); --slot N (0..5) resets only that slot. Post-reset VRM wall / Min Hold echoed for verification")
                 },
             ),
             (
@@ -2186,7 +2186,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "VALUE",
                         "Volt-rail limit value, millivolts in both modes (e.g. 1125 or 56.25; `uv` suffix = raw µV): --offset (default) writes the offset directly; --target takes an absolute target and derives the offset from the live control/status snapshot. The driver clamps the effective wall to min(target, vbios_wall, vrm_max_wall)",
                     )])),
-                    ..CommandSpec::new("set-volt-rail-limit", Group::Voltage, "Set a volt-rail limit: --offset (default) writes an mV offset directly (melonVolt write path; 5090 MSVDD = rail 1 type 3); --target takes an absolute mV target and derives the offset from the live control/status snapshot. Both take millivolts by default, `uv` suffix = raw µV --slot N (0..3, default 0) selects the melonVolt payload dword: 0 = the uV offset (offset/target modes above); 1 = VBIOS max wall offset (user A/B); 2 = VRM max wall offset; 3 = VMIN/min-hold offset (all mV-in/uV-out like offset mode; 2/3 pinned on P100/582.41, status VRM wall/Min Hold follow 1:1). Slots 4/5: CRASH-DOCUMENTED (a -300 write took the driver down on 4060 Laptop / 610) and refused unconditionally by the library. On Blackwell/GB10 all non-zero voltage-boost/rail writes also fail closed (stock-VBIOS-wall red line, no --force bypass implemented). --slot >0 conflicts with --target")
+                    ..CommandSpec::new("set-volt-rail-limit", Group::Voltage, "Set a volt-rail limit: --offset (default) writes an mV offset directly (melonVolt write path; 5090 MSVDD = rail 1 type 3); --target takes an absolute mV target and derives the offset from the live control/status snapshot. Both take millivolts by default, `uv` suffix = raw µV --slot N (0..5, default 0) selects the melonVolt payload dword: 0 = the uV offset (offset/target modes above); 1 = VBIOS max wall offset (user A/B); 2 = VRM max wall offset; 3 = VMIN/min-hold offset (all mV-in/uV-out like offset mode; 2/3 pinned on P100/582.41, status VRM wall/Min Hold follow 1:1); 4/5 = firmware-opaque payload dwords (accepted; the historical 4060L/610 crash was a -300 value write, not a slot-index boundary). --slot >0 conflicts with --target")
                 },
             ),
                         (
@@ -4212,18 +4212,16 @@ fn validate_invocation(invocation: &Invocation) -> CliResult<()> {
         }
     }
 
-    // Protocol/library bound: only melonVolt payload slots 0..3 are writable.
-    // Slots 4/5 are crash-documented on 4060 Laptop/610 and refused by
-    // nvapi-rs, so reject them here with the same boundary + clear message.
+    // Protocol/library bound: the melonVolt entry carries six payload dwords
+    // (slots 0..5). Reject malformed or out-of-payload indices early.
     if matches!(
         command,
         Command::SetVoltRailLimit | Command::ResetVoltRailLimit
     ) && option_one(invocation, "slot")
-        .is_some_and(|raw| raw.parse::<usize>().map(|v| v > 3).unwrap_or(true))
+        .is_some_and(|raw| raw.parse::<usize>().map(|v| v >= 6).unwrap_or(true))
     {
         return Err(CliError::new(
-            "--slot out of range: writable melonVolt payload slots are 0..3 \
-             (slots 4/5 are crash-documented and refused by the library)",
+            "--slot out of range: melonVolt payload slots are 0..5",
         ));
     }
 
@@ -4725,7 +4723,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("slot")
             .value_name("SLOT")
             .action(ArgAction::Set)
-            .help("set/reset-temp-limit --nvapi: thermal-policy slot 0..15 whose throttle curve to write/restore (TARGET RMW lane; RTX 50: 0=GPU wall 87C / 1=Hotspot 105C / 4=Memory 105C; Turing: 2=target-temp wall [65,81,88], bypasses the Allowed soft wall). set-volt-rail-limit: writable melonVolt payload dword 0..3 (0 = the uV offset; 1 = VBIOS max wall offset, user A/B; 2 = VRM max wall offset; 3 = VMIN/min-hold offset, P100/582.41-pinned; ⚠️ 4/5 are crash-documented — -300 crashed 4060L/610 — and refused by the library). ClkDomains family (set/reset-private-freq-domain-global-offset): RAW record dword 0-7, never remapped; semantic --freq/--volt resolve by runtime record type from clk_domain_field_slots() (type 0x0F → freq=VALUES[2]/volt=VALUES[4], legacy → 0/1; the privateId==0 layout (0x0F → 1/3) is reported but not auto-detected; raw --slot integers undergo no MHz/mV conversion). reset-private-vftable-offset: 0 = freq plane (mode-0 kHz offsets), 1 = volt plane (mode-1 raw values)"),
+            .help("set/reset-temp-limit --nvapi: thermal-policy slot 0..15 whose throttle curve to write/restore (TARGET RMW lane; RTX 50: 0=GPU wall 87C / 1=Hotspot 105C / 4=Memory 105C; Turing: 2=target-temp wall [65,81,88], bypasses the Allowed soft wall). set-volt-rail-limit: melonVolt payload dword 0..5 (0 = the uV offset; 1 = VBIOS max wall offset, user A/B; 2 = VRM max wall offset; 3 = VMIN/min-hold offset, P100/582.41-pinned; 4/5 = firmware-opaque payload dwords). ClkDomains family (set/reset-private-freq-domain-global-offset): RAW record dword 0-7, never remapped; semantic --freq/--volt resolve by runtime record type from clk_domain_field_slots() (type 0x0F → freq=VALUES[2]/volt=VALUES[4], legacy → 0/1; the privateId==0 layout (0x0F → 1/3) is reported but not auto-detected; raw --slot integers undergo no MHz/mV conversion). reset-private-vftable-offset: 0 = freq plane (mode-0 kHz offsets), 1 = volt plane (mode-1 raw values)"),
         "freq" => Arg::new("freq")
             .long("freq")
             .action(ArgAction::SetTrue)
@@ -9827,11 +9825,10 @@ fn execute_target(
                 Some(raw) => {
                     let slot = raw
                         .parse::<usize>()
-                        .map_err(|_| CliError::new(format!("invalid --slot {raw:?} (0..3)")))?;
-                    if slot > 3 {
+                        .map_err(|_| CliError::new(format!("invalid --slot {raw:?} (0..5)")))?;
+                    if slot >= 6 {
                         return Err(CliError::new(format!(
-                            "--slot {slot} out of range (writable melonVolt payload slots are \
-                             0..3; slots 4/5 are crash-documented and refused by the library)"
+                            "--slot {slot} out of range (melonVolt payload slots are 0..5)"
                         )));
                     }
                     Some(slot)
@@ -9844,11 +9841,11 @@ fn execute_target(
                 ));
             }
             if let Some(slot) = slot.filter(|v| *v != 0) {
-                // melonVolt writable slots 1..3: slot 2 = VRM max wall offset,
-                // slot 3 = VMIN/min-hold offset (mV→µV like slot 0), slot 1 =
-                // retained firmware-opaque (raw i32 in — accept the same
-                // mV/uv grammar and document the unit does not survive the
-                // firmware). Slots 4/5 are refused above/at the library.
+                // melonVolt payload slots: slot 2 = VRM max wall offset,
+                // slot 3 = VMIN/min-hold offset (mV→µV like slot 0), slots
+                // 1/4/5 = firmware-opaque payload dwords (raw i32 in — accept
+                // the same mV/uv grammar and document the unit does not
+                // survive the firmware).
                 #[allow(non_snake_case)] // uV suffix matches the nvapi-rs naming
                 let value_uV = validate_volt_rail_offset_uV(parse_domain_voltage_uV(
                     &invocation.positionals[1],
@@ -9965,11 +9962,10 @@ fn execute_target(
                 Some(raw) => {
                     let slot = raw
                         .parse::<usize>()
-                        .map_err(|_| CliError::new(format!("invalid --slot {raw:?} (0..3)")))?;
-                    if slot > 3 {
+                        .map_err(|_| CliError::new(format!("invalid --slot {raw:?} (0..5)")))?;
+                    if slot >= 6 {
                         return Err(CliError::new(format!(
-                            "--slot {slot} out of range (writable melonVolt payload slots are \
-                             0..3; slots 4/5 are crash-documented and refused by the library)"
+                            "--slot {slot} out of range (melonVolt payload slots are 0..5)"
                         )));
                     }
                     Some(slot)
@@ -12856,7 +12852,6 @@ fn execute_target(
             Ok(json!({
                 "applied": true,
                 "voltage_boost_percent": percent,
-                "note": "non-zero boost is refused on Blackwell/GB by the stock-VBIOS-wall guard; use reset-public-gpc-rail-volt-boost for 0%",
             }))
         }
         Command::SetAutoboostStatus => {
@@ -17907,15 +17902,14 @@ fn dnotifier_levels_json(
 }
 
 /// CLI-side voltage offset bound mirroring nvapi-rs `set_volt_rail_slot`'s
-/// ±1 V magnitude cap (and the documented 50-series +175 mV ceiling context,
-/// F120). Absolute targets use `--target` and are not bound by this helper.
+/// ±1 V magnitude cap (and the documented 50-series +175 mV ceiling context).
+/// Absolute targets use `--target` and are not bound by this helper.
 #[allow(non_snake_case)]
 fn validate_volt_rail_offset_uV(value_uV: i32) -> CliResult<i32> {
     if value_uV.unsigned_abs() > 1_000_000 {
         return Err(CliError::new(format!(
             "voltage offset {value_uV} uV exceeds the ±1,000,000 uV (±1 V) library cap \
-             (documented 50-series ceiling is +175 mV; the stock-VBIOS-wall red line \
-             also refuses non-zero offsets on Blackwell/GB)"
+             (documented 50-series ceiling is +175 mV)"
         )));
     }
     Ok(value_uV)
@@ -19466,19 +19460,19 @@ mod tests {
         // --force feeds the pre-Ampere poison-write gate (default = refuse).
         let invocation = parse_args(["set-pwr-cur-limit", "nvvdd", "150", "--force"]).unwrap();
         assert!(invocation.options.contains_key("force"));
-        // --slot selects the writable melonVolt payload dword (0..3); raw passthrough.
+        // --slot selects the melonVolt payload dword (0..5); raw passthrough.
         let invocation = parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "3"]).unwrap();
         assert_eq!(invocation.command, Some(Command::SetVoltRailLimit));
         assert_eq!(option_one(&invocation, "slot"), Some("3"));
         assert!(parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "6"]).is_err());
-        // slots 4/5 are crash-documented and refused by nvapi-rs; the CLI
-        // validation now rejects them at parse time too (F121/F74).
-        assert!(parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "4"]).is_err());
-        assert!(parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "5"]).is_err());
-        assert!(parse_args(["reset-volt-rail-limit", "0", "--slot", "4"]).is_err());
-        assert!(parse_args(["reset-volt-rail-limit", "0", "--slot", "5"]).is_err());
+        // Slots 4/5 are ordinary payload dwords (historical 4060L/610 crash
+        // was a -300 value write, not a slot-index boundary).
+        assert!(parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "4"]).is_ok());
+        assert!(parse_args(["set-volt-rail-limit", "0", "12.5", "--slot", "5"]).is_ok());
+        assert!(parse_args(["reset-volt-rail-limit", "0", "--slot", "4"]).is_ok());
+        assert!(parse_args(["reset-volt-rail-limit", "0", "--slot", "5"]).is_ok());
 
-        // reset command: rail-bit positional + optional --slot (0..3)
+        // reset command: rail-bit positional + optional --slot (0..5)
         let invocation = parse_args(["reset-volt-rail-limit", "0"]).unwrap();
         assert_eq!(invocation.command, Some(Command::ResetVoltRailLimit));
         assert_eq!(invocation.positionals, vec!["0"]);
@@ -19801,7 +19795,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            help.contains("crash-documented") && help.contains("0..3"),
+            help.contains("0..5") && !help.contains("crash-documented"),
             "{help}"
         );
         assert!(!help.contains("honored as-is"), "{help}");

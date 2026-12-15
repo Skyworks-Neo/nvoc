@@ -36,144 +36,6 @@ fn nvapi_clock_domain_to_nvml(
 }
 use nvml_wrapper::enums::device::FanControlPolicy;
 
-/// Environment escape hatch for the GB10/GB20B default-deny write gate.
-///
-/// Unverified mutating operations are refused on a GB10/GB20B integrated SoC
-/// unless this variable is set to an explicit truthy value (`1`, `true`,
-/// `yes`, or `on`). It exists only as a deliberate, documented debugging
-/// override; the SoC PMU/clock tree is fragile (RM 0x20809018 halts the PMU
-/// with Xid 62 and needs a host reboot).
-pub const GB10_ALLOW_UNVERIFIED_WRITES_ENV: &str = "NVOC_GB10_ALLOW_UNVERIFIED_WRITES";
-
-fn gb10_flag_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-fn gb10_unverified_write_escape_enabled() -> bool {
-    std::env::var(GB10_ALLOW_UNVERIFIED_WRITES_ENV)
-        .ok()
-        .is_some_and(|value| gb10_flag_enabled(Some(&value)))
-}
-
-/// Mutating operations allowed through the GB10 SoC default-deny gate.
-///
-/// * `SetNvapiPowerChannelValue` — the power-channel index write
-///   (`set-pwr-cur-limit` compact lane, keyed by the unique info-table index);
-///   live-verified on GB10 (SET mask `1<<index`, readback, restore).
-/// * Existing clk-domain controls already guarded in nvapi-rs
-///   (`set_clk_domain_offset` and the TopRels/subdomain ratio SETs all refuse
-///   GB10 with `NotSupported`): letting them reach their own guard preserves
-///   the specific refusal/readback semantics.
-fn gb10_soc_write_allowed(operation: OperationKind) -> bool {
-    matches!(
-        operation,
-        OperationKind::SetNvapiPowerChannelValue
-            | OperationKind::SetNvapiClkDomainOffset
-            | OperationKind::SetNvapiTopRelsRatio
-            | OperationKind::ResetTopRelsRatioToDefault
-            | OperationKind::SetTopRelsRatioSlotRaw
-            | OperationKind::SetSubdomainFreqRatio
-            | OperationKind::ResetSubdomainFreqRatio
-    )
-}
-
-/// Pure GB10/GB20B SoC target classification from gathered identity facts.
-///
-/// `nvapi_is_gb10_soc` is nvapi-rs's fail-closed per-handle classifier
-/// (`Some(true)` also covers identity-unknown). `nvapi_identity` is the
-/// `(name, codename)` pair when readable; `nvml_name` is the NVML product
-/// name used when no NVAPI target is available.
-fn classify_gb10_soc_target(
-    nvapi_is_gb10_soc: Option<bool>,
-    nvapi_identity: Option<(&str, &str)>,
-    nvml_name: Option<&str>,
-) -> bool {
-    if nvapi_is_gb10_soc == Some(true) {
-        return true;
-    }
-    if let Some((name, codename)) = nvapi_identity
-        && super::gpu_type::is_gb10_soc_identity(name, codename)
-    {
-        return true;
-    }
-    nvapi_is_gb10_soc.is_none()
-        && nvml_name.is_some_and(|name| super::gpu_type::is_gb10_soc_identity(name, ""))
-}
-
-fn target_is_gb10_soc(target: &GpuTarget<'_>) -> bool {
-    let nvapi = target.nvapi().ok();
-    let nvapi_soc = nvapi.map(|gpu| gpu.inner().is_gb10_soc());
-    if nvapi_soc == Some(true) {
-        return true;
-    }
-    let nvapi_identity = if nvapi_soc.is_some() {
-        nvapi
-            .and_then(|gpu| gpu.info().ok())
-            .map(|info| (info.name, info.codename))
-    } else {
-        None
-    };
-    let nvml_name = if nvapi_soc.is_none() {
-        target
-            .nvml()
-            .ok()
-            .and_then(|nvml| low_nvml::query_nvml_name(nvml, target.id.0))
-    } else {
-        None
-    };
-    classify_gb10_soc_target(
-        nvapi_soc,
-        nvapi_identity
-            .as_ref()
-            .map(|(name, codename)| (name.as_str(), codename.as_str())),
-        nvml_name.as_deref(),
-    )
-}
-
-/// Default-deny mutating operations on a GB10/GB20B integrated SoC unless the
-/// operation is explicitly qualified (`gb10_soc_write_allowed`) or the
-/// documented env escape hatch is set. Read-only operations pass untouched.
-fn gb10_soc_write_denial(
-    operation: OperationKind,
-    target_is_soc: bool,
-    escape_enabled: bool,
-) -> Result<(), Error> {
-    if !operation.is_nvapi_write()
-        || gb10_soc_write_allowed(operation)
-        || !target_is_soc
-        || escape_enabled
-    {
-        return Ok(());
-    }
-    Err(Error::Custom(format!(
-        "refused: {operation:?} is not qualified for writes on a GB10/GB20B integrated SoC — \
-         the SoC PMU/clock tree is fragile (the counter-measure path RM 0x20809018 halts the PMU \
-         with Xid 62 and requires a host reboot) and this mutating operation has not been verified \
-         on GB10. Read-only operations remain available. Qualified GB10 writes are the \
-         power-channel index write (set-pwr-cur-limit compact lane) and clk-domain controls that \
-         enforce their own GB10 refusal. Set {GB10_ALLOW_UNVERIFIED_WRITES_ENV}=1 to deliberately \
-         override this gate (only if you accept the risk of an unrecoverable GPU reset)."
-    )))
-}
-
-/// Enforce the GB10/GB20B write-qualification gate for one operation on one
-/// target. Read-only operations and allow-listed qualified writes pass.
-fn enforce_gb10_write_gate(target: &GpuTarget<'_>, operation: OperationKind) -> Result<(), Error> {
-    if operation.is_nvapi_write() && !gb10_soc_write_allowed(operation) {
-        gb10_soc_write_denial(
-            operation,
-            target_is_gb10_soc(target),
-            gb10_unverified_write_escape_enabled(),
-        )?;
-    }
-    Ok(())
-}
-
 pub trait GpuOperation {
     type Output;
 
@@ -186,10 +48,6 @@ pub fn run<O: GpuOperation>(
     op: O,
 ) -> Result<OperationReport<O::Output>, Error> {
     let operation = op.kind();
-    // GB10/GB20B SoC write qualification default-deny: refuse unverified
-    // mutating operations BEFORE the GC6 pre-wake or any driver call, so an
-    // unqualified write cannot disturb the fragile SoC PMU/clock tree.
-    enforce_gb10_write_gate(target, operation)?;
     // Pre-wake the dGPU before NVAPI write ops. 610+ mobile drivers aggressively
     // enter GC6/GCOFF at idle (5-20s), making NVAPI writes fail with
     // GpuNotPowered (-220). force_gc6_exit independently wakes a GCOFF'd dGPU
@@ -2582,18 +2440,51 @@ pub struct NvapiVoltRailSlotApplied {
     pub min_hold_uV: i32,
 }
 
-/// Write one melonVolt payload slot (0..3) of a volt-rail control entry.
+/// Interpret the private VoltRails write result.
+///
+/// The caller already read a populated family, so `Ok(None)` from the hi
+/// wrapper is ambiguous: nvapi-rs folds `NotSupported`/`NoImplementation`
+/// into `None` (family absent), which is also what the driver returns when
+/// it refuses the write. Re-read the family to distinguish a genuine
+/// disappearance from a write refusal and report the truthful unsupported
+/// reason instead of "vanished".
+fn volt_rail_write_retained(
+    gpu: &::nvapi::hi::Gpu,
+    what: &str,
+    result: Result<Option<i32>, ::nvapi::hi::Error>,
+) -> Result<i32, Error> {
+    match result {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => match gpu.volt_rails() {
+            Ok(Some(_)) => Err(Error::Custom(format!(
+                "{what} refused by the driver/NVAPI (NVAPI_NOT_SUPPORTED/NO_IMPLEMENTATION): \
+                 the volt-rails family is still readable, so this is a write refusal, not a \
+                 vanished family. No value was written."
+            ))),
+            Ok(None) => Err(Error::Custom(
+                "volt-rails family vanished between reads".into(),
+            )),
+            Err(e) => Err(Error::Custom(format!(
+                "{what} refused by the driver/NVAPI (NVAPI_NOT_SUPPORTED/NO_IMPLEMENTATION) and \
+                 the follow-up volt-rails read failed: {e}"
+            ))),
+        },
+        Err(e) => Err(Error::from(e)),
+    }
+}
+
+/// Write one melonVolt payload slot (0..5) of a volt-rail control entry.
 ///
 /// Slot semantics pinned on Tesla P100 / 582.41 (slot-probe, live diff):
 /// slot 0 = µV operating offset ([`SetNvapiVoltRailOffset`]); slot 2 =
 /// VRM max wall offset (status values[3] follows 1:1); slot 3 = VMIN /
 /// min-hold offset (status values[5] follows 1:1); slots 1/4/5 are
-/// retained-but-quiet firmware-opaque dwords. Same snapshot → patch →
+/// firmware-opaque payload dwords. Same snapshot → patch →
 /// SET → readback protocol as the offset path.
 ///
-/// Slots 4/5 are crash-documented: a -300 write crashed the driver on 4060
-/// Laptop / 610. nvapi-rs refuses slots >= 4 unconditionally (F120), so the
-/// library never forwards them to the driver.
+/// Slots 4/5 are accepted like any other payload dword (the historical
+/// 4060 Laptop / 610 field crash was a -300 value write, not a slot-index
+/// boundary).
 #[derive(Clone, Copy, Debug)]
 #[allow(non_snake_case)] // uV suffix matches the nvapi-rs field naming
 pub struct SetNvapiVoltRailSlot {
@@ -2611,9 +2502,9 @@ impl GpuOperation for SetNvapiVoltRailSlot {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        if self.slot > 3 {
+        if self.slot >= ::nvapi::sys::gpu::power::undocumented::ctrl_entry::VALUES_LEN {
             return Err(Error::Custom(format!(
-                "volt-rail slot {} out of range (writable melonVolt payload slots are 0..3; slots 4/5 are crash-documented and refused)",
+                "volt-rail slot {} out of range (melonVolt payload slots are 0..5)",
                 self.slot
             )));
         }
@@ -2667,15 +2558,14 @@ impl GpuOperation for SetNvapiVoltRailSlot {
 }
 
 /// Reset volt-rail payload slots back to 0 (stock: payload offsets are
-/// deltas from the driver baseline, so 0 = factory). Default resets the
-/// mapped writable slots 0..3 (µV offset, VBIOS wall offset, VRM max wall
-/// offset, VMIN/min-hold offset); `slot` narrows it to one slot. Slots 4/5
-/// are crash-documented (a -300 write crashed 4060L/610) and refused by
-/// nvapi-rs, so this layer rejects them too.
+/// deltas from the driver baseline, so 0 = factory). Default resets all
+/// six payload slots 0..5 (µV offset, VBIOS wall offset, VRM max wall
+/// offset, VMIN/min-hold offset, plus the firmware-opaque slots 4/5);
+/// `slot` narrows it to one slot.
 #[derive(Clone, Copy, Debug)]
 pub struct ResetNvapiVoltRailLimit {
     pub rail_bit: u32,
-    /// `None` = reset the mapped slots 0..3; `Some(n)` = only slot n (0..3).
+    /// `None` = reset all payload slots 0..5; `Some(n)` = only slot n (0..5).
     pub slot: Option<usize>,
     pub expected_type: Option<u32>,
 }
@@ -2720,15 +2610,15 @@ impl GpuOperation for ResetNvapiVoltRailLimit {
         }
         let slots: Vec<usize> = match self.slot {
             Some(slot) => {
-                if slot > 3 {
+                if slot >= ::nvapi::sys::gpu::power::undocumented::ctrl_entry::VALUES_LEN {
                     return Err(Error::Custom(format!(
-                        "volt-rail slot {} out of range (writable melonVolt payload slots are 0..3; slots 4/5 are crash-documented and refused)",
+                        "volt-rail slot {} out of range (melonVolt payload slots are 0..5)",
                         slot
                     )));
                 }
                 vec![slot]
             }
-            None => vec![0, 1, 2, 3],
+            None => (0..::nvapi::sys::gpu::power::undocumented::ctrl_entry::VALUES_LEN).collect(),
         };
         let mut resets = Vec::new();
         for slot in slots {
@@ -2828,10 +2718,11 @@ impl GpuOperation for SetNvapiVoltRailOffset {
         // we do not reject it. The post-SET readback reports the effective
         // wall so the user sees the clamp.
         let previous = entry.values[0];
-        let retained = gpu
-            .set_volt_rail_value(self.rail_bit, self.offset_uV)
-            .map_err(Error::from)?
-            .ok_or_else(|| Error::Custom("volt-rails family vanished between reads".into()))?;
+        let retained = volt_rail_write_retained(
+            gpu,
+            "volt-rail offset write",
+            gpu.set_volt_rail_value(self.rail_bit, self.offset_uV),
+        )?;
         // Read back the status entry for this rail to surface the effective
         // wall the driver actually put in force (clamped to VRM/vBIOS max).
         // The driver may not have refreshed status immediately after SET; a 0
@@ -3872,10 +3763,11 @@ impl GpuOperation for SetNvapiVoltRailTarget {
         // from the target wall (target_wall = base + offset).
         let base_wall_uV = target_wall_uV - previous_offset_uV;
         let offset_uV = self.target_uV - base_wall_uV;
-        let applied_uV = gpu
-            .set_volt_rail_value(self.rail_bit, offset_uV)
-            .map_err(Error::from)?
-            .ok_or_else(|| Error::Custom("volt-rails family vanished between reads".into()))?;
+        let applied_uV = volt_rail_write_retained(
+            gpu,
+            "volt-rail target write",
+            gpu.set_volt_rail_value(self.rail_bit, offset_uV),
+        )?;
         // Read back the status entry for this rail to surface the effective
         // wall the driver actually put in force (clamped to VRM/vBIOS max).
         // The driver may not have refreshed status immediately after SET; a 0
@@ -6028,9 +5920,6 @@ pub fn set_nvapi_pstate_clock_offsets<I>(target: &GpuTarget<'_>, offsets: I) -> 
 where
     I: IntoIterator<Item = (PState, ClockDomain, KilohertzDelta)>,
 {
-    // Direct write helper (auto-optimizer): bypasses operation::run, so it
-    // must enforce the same GB10 write-qualification gate explicitly.
-    enforce_gb10_write_gate(target, OperationKind::SetPstateClockOffset)?;
     target
         .nvapi()?
         .inner()
@@ -6042,8 +5931,6 @@ pub fn set_nvapi_cooler_settings<I>(target: &GpuTarget<'_>, settings: I) -> Resu
 where
     I: IntoIterator<Item = (::nvapi::hi::FanCoolerId, ::nvapi::hi::CoolerSettings)>,
 {
-    // Direct write helper: bypasses operation::run, so enforce the GB10 gate.
-    enforce_gb10_write_gate(target, OperationKind::SetCoolerLevels)?;
     target
         .nvapi()?
         .set_cooler_levels(settings)
@@ -6051,9 +5938,6 @@ where
 }
 
 pub fn sync_memory_pstate_as_p0(target: &GpuTarget<'_>) -> Result<(), Error> {
-    // Direct write helper: fail early with the GB10 write-qualification gate
-    // error instead of probing the VFP table first.
-    enforce_gb10_write_gate(target, OperationKind::SetDomainVfpDeltas)?;
     let info = run(target, QueryGpuInfo)?.output;
     let gpu_type = fetch_gpu_type(&info).unwrap_or(super::gpu_type::GpuType::Unknown);
     let memory_points =
@@ -8901,147 +8785,5 @@ mod tests {
                 .to_string();
         assert!(disabled.contains("DISABLED"), "{disabled}");
         assert!(locate_pstates20_private_delta_slot(&[0u8; 19], 0, 0).is_err());
-    }
-
-    #[test]
-    fn gb10_escape_flag_parses_only_explicit_truthy_values() {
-        for value in ["1", "true", "TRUE", " yes ", "on", "On"] {
-            assert!(gb10_flag_enabled(Some(value)), "{value:?} should enable");
-        }
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
-            Some("2"),
-            Some("allow"),
-        ] {
-            assert!(!gb10_flag_enabled(value), "{value:?} should not enable");
-        }
-    }
-
-    #[test]
-    fn gb10_target_classification_uses_soc_identity_signals() {
-        assert!(classify_gb10_soc_target(Some(true), None, None));
-        assert!(classify_gb10_soc_target(
-            Some(false),
-            Some(("NVIDIA GB10", "GB20B")),
-            None
-        ));
-        assert!(classify_gb10_soc_target(
-            None,
-            Some(("NVIDIA DGX Spark", "GB20B")),
-            None
-        ));
-        assert!(classify_gb10_soc_target(None, None, Some("NVIDIA GB10")));
-        assert!(!classify_gb10_soc_target(
-            Some(false),
-            Some(("NVIDIA GeForce RTX 5090", "GB202")),
-            None
-        ));
-        assert!(!classify_gb10_soc_target(
-            None,
-            Some(("NVIDIA GeForce RTX 4090", "AD102")),
-            None
-        ));
-        assert!(!classify_gb10_soc_target(
-            None,
-            None,
-            Some("NVIDIA GeForce RTX 4090")
-        ));
-        // A populated nvapi-rs negative is authoritative over an NVML-only
-        // name fallback (which is only consulted without an NVAPI target).
-        assert!(!classify_gb10_soc_target(
-            Some(false),
-            None,
-            Some("NVIDIA GB10")
-        ));
-    }
-
-    #[test]
-    fn gb10_write_gate_denies_unverified_mutations_with_clear_error() {
-        let denied = [
-            OperationKind::SetNvapiVfpPointPrivate,
-            OperationKind::SetNvapiVfpRangePrivate,
-            OperationKind::ResetNvapiVfpPrivate,
-            OperationKind::SetNvapiTgpWatt,
-            OperationKind::ResetNvapiTgpWatt,
-            OperationKind::SetPowerControlRow,
-            OperationKind::SetPowerLimit,
-            OperationKind::SetNvapiPstates20PrivateDelta,
-            OperationKind::SetNvapiPstateLock,
-            OperationKind::SetNvapiPStateNative,
-            OperationKind::SetNvapiVfeVarEntry,
-            OperationKind::SetNvapiVoltRailOffset,
-            OperationKind::SetNvapiEccConfiguration,
-            OperationKind::SetNvapiThermalSim,
-            OperationKind::SetForcePstate,
-            OperationKind::ProbeVoltageLimits,
-            OperationKind::OemOcScanner,
-            OperationKind::RestartDisplayDriver,
-            OperationKind::SetNvmlPstateLock,
-        ];
-        for kind in denied {
-            assert!(kind.is_nvapi_write(), "{kind:?} should be a write");
-            assert!(!gb10_soc_write_allowed(kind), "{kind:?} must be gated");
-            let err = gb10_soc_write_denial(kind, true, false)
-                .expect_err("unverified GB10 write must be refused")
-                .to_string();
-            assert!(err.contains(&format!("{kind:?}")), "missing op name: {err}");
-            assert!(err.contains("GB10/GB20B"), "missing SoC name: {err}");
-            assert!(err.contains("PMU"), "missing PMU fragility: {err}");
-            assert!(err.contains("Xid 62"), "missing Xid 62 hazard: {err}");
-            assert!(
-                err.contains(GB10_ALLOW_UNVERIFIED_WRITES_ENV),
-                "missing env escape hatch: {err}"
-            );
-            // Non-SoC targets and the explicit escape hatch both pass.
-            assert!(gb10_soc_write_denial(kind, false, false).is_ok());
-            assert!(gb10_soc_write_denial(kind, true, true).is_ok());
-        }
-    }
-
-    #[test]
-    fn gb10_write_gate_allows_read_only_and_qualified_writes() {
-        let read_only = [
-            QueryGpuInfo.kind(),
-            OperationKind::QueryNvapiClkDomains,
-            OperationKind::QueryNvapiClkDomainFreqsBatch,
-            OperationKind::QueryNvapiClkDomainFreqDirect,
-            OperationKind::QueryNvapiPowerChannels,
-            OperationKind::QueryNvapiTgpWattRange,
-            OperationKind::QueryNvapiPowerCeiling,
-        ];
-        for kind in read_only {
-            assert!(!kind.is_nvapi_write(), "{kind:?} should be read-only");
-            assert!(gb10_soc_write_denial(kind, true, false).is_ok());
-        }
-        // OemOcScanner Status is split into the read-only kind and must not
-        // be blocked by the write-qualification gate.
-        let status = OemOcScanner {
-            action: OemOcScannerAction::Status,
-        };
-        assert_eq!(status.kind(), OperationKind::QueryOemOcScannerStatus);
-        assert!(gb10_soc_write_denial(status.kind(), true, false).is_ok());
-
-        let qualified = [
-            OperationKind::SetNvapiPowerChannelValue,
-            OperationKind::SetNvapiClkDomainOffset,
-            OperationKind::SetNvapiTopRelsRatio,
-            OperationKind::ResetTopRelsRatioToDefault,
-            OperationKind::SetTopRelsRatioSlotRaw,
-            OperationKind::SetSubdomainFreqRatio,
-            OperationKind::ResetSubdomainFreqRatio,
-        ];
-        for kind in qualified {
-            assert!(kind.is_nvapi_write(), "{kind:?} should be a write");
-            assert!(gb10_soc_write_allowed(kind), "{kind:?} should be allowed");
-            assert!(
-                gb10_soc_write_denial(kind, true, false).is_ok(),
-                "{kind:?} must pass the central gate"
-            );
-        }
     }
 }

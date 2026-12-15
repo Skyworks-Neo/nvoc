@@ -51,9 +51,8 @@ pub fn query_nvml_uuid(nvml: &Nvml, gpu_id: u32) -> Option<String> {
     device.uuid().ok()
 }
 
-/// Query the NVML product name string (e.g. `"NVIDIA GB10"`). Used as the
-/// fail-safe SoC identity signal when only the NVML backend is available to
-/// the GB10 write-qualification gate.
+/// Query the NVML product name string (e.g. `"NVIDIA GB10"`). Used as a
+/// fallback identity signal when NVAPI is unavailable.
 pub fn query_nvml_name(nvml: &Nvml, gpu_id: u32) -> Option<String> {
     let device = find_nvml_device(nvml, gpu_id)?;
     device.name().ok()

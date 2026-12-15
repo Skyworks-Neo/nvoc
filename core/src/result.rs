@@ -185,15 +185,14 @@ pub enum OperationKind {
     /// required µV offset from the live control/status snapshot. Shares the
     /// melonVolt write path with [`OperationKind::SetNvapiVoltRailOffset`].
     SetNvapiVoltRailTarget,
-    /// Write one melonVolt payload slot (0..3) of a volt-rail control entry.
+    /// Write one melonVolt payload slot (0..5) of a volt-rail control entry.
     /// Slot 0 = the µV offset [`OperationKind::SetNvapiVoltRailOffset`]
     /// covers; slot 2 = VRM max wall offset, slot 3 = VMIN/min-hold offset
-    /// (both P100/582.41-pinned); slot 1 is retained-but-quiet
-    /// firmware-opaque. Slots 4/5 are crash-documented and refused.
+    /// (both P100/582.41-pinned); slots 1/4/5 are firmware-opaque payload
+    /// dwords.
     SetNvapiVoltRailSlot,
-    /// Zero melonVolt payload slots back to stock (default: mapped slots
-    /// 0..3; `slot` narrows to one writable slot 0..3 — slots 4/5 are
-    /// crash-documented and refused by the library).
+    /// Zero melonVolt payload slots back to stock (default: all six payload
+    /// slots 0..5; `slot` narrows to one slot 0..5).
     ResetNvapiVoltRailLimit,
     /// Query the controllable clock-domain block (private ClockClient
     /// GetControl, RM 0x2080901b) — mask + per-domain type/range/offset.
