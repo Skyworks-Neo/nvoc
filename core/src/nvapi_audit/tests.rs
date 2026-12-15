@@ -214,6 +214,8 @@ fn catalog_fields_match_live_shapes() {
                 "oem_info",
                 "mxm_version",
                 "status_string",
+                "status_string_raw",
+                "status_string_note",
                 "status_string_known_sentinel",
             ],
         ),

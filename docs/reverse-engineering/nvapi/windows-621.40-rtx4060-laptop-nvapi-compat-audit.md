@@ -107,7 +107,7 @@ below).
 | `info.get-display-list` / `info.get-edid` | Mixed laptop with no NVIDIA-connected display: display list succeeded empty; EDID probe still hardcoded `0x00010001` and got `NVAPI_INVALID_ARGUMENT (-5)` → ERROR. | Display enumeration is stateful (`Connected` / `SuccessfullyEmpty` / `UnsupportedOrError`); `SuccessfullyEmpty` skips EDID probing with status `no-nvidia-display` and clean UNSUPPORTED reason instead of a bogus fallback probe. Linux fallback preserved. |
 | `power.get-power-command` (621.47) | Live 621.47 returns `value=4294967295` with `unset:true` for an unset lease cell (0xFFFFFFFF xOCD sentinel); sanity flagged u32::MAX in output. | Sanity exempts `value:u32::MAX` when top-level `unset:true` documents it; added unit test and catalog note. 621.47 final audit OK. |
 | `meta.doctor` | Doctor matrix summary existed internally but was dropped from JSON projection. | `matrix_summary` is preserved in doctor/audit output (688 total / 683 resolved / 589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent / 94 resolved). |
-| `info.get-vbios` | VBIOS image handler `0x1801A9B50` accepts V2 only at exact 1,024,000 B (escape `0x0700003E`); security block `0x1801AA9D0` accepts structured V1 `0x1000C` / V2 `0x21010` / V3 `0x31014` and V2/V3 expose RM slot-1 `escDataOEMInfo`; status string handler `0x18010BB30` returns `"Unexpected value "` sentinel. | Requested cap starts at the exact 1,024,000 cap (`driver_capped` indicates host-side extension/fallback); CLI adds `security_flags`, `security_decoded` (layout_version/date/mode/status, V2/V3 second date + `esc_data_oem_info` + V3 trailing words), `status_string`, `status_string_known_sentinel`. Catalog/tests updated. |
+| `info.get-vbios` | VBIOS image handler `0x1801A9B50` accepts V2 only at exact 1,024,000 B (escape `0x0700003E`); security block `0x1801AA9D0` accepts structured V1 `0x1000C` / V2 `0x21010` / V3 `0x31014` and V2/V3 expose RM slot-1 `escDataOEMInfo`; status string handler `0x18010BB30` returns `"Unexpected value "` sentinel. | Requested cap starts at the exact 1,024,000 cap (`driver_capped` indicates host-side extension/fallback); CLI adds `security_flags`, `security_decoded` (layout_version/date/mode/status, V2/V3 second date + `esc_data_oem_info` + V3 trailing words), `oem_info`, `mxm_version`, `status_string`, `status_string_raw`, `status_string_note`, `status_string_known_sentinel`. Catalog/tests updated. |
 | `perf.get-boost-locks` | PerfClientLimits GetStatus handler `0x18028DBC0` yields 7 entries (id 0..6); schema lacked `supported`/raw status. | `BoostLockProbe` returns decoded entries (`supported:true`) or raw `status_code`/`status_name`; CLI/catalog/tests updated. Live 621.47: `supported:true`, 7 entries. |
 | `perf.get-framerate-limit` | DRS 621.40 GetSetting `0x1803C6060` blacklists legacy setting `0x10834FEE` (table 1 index 96 flag 1) → `-160 NVAPI_SETTING_NOT_FOUND`; allowed replacement `0x1057EB71` (index 94 flag 0) unproved/unused. | `FramerateLimitProbe` preserves raw `status_code`/`status_name`; CLI emits `-160/SettingNotFound` with explanatory note; legacy `supported` computation remains status-based. Pynvoc output updated. |
 | `voltage.get-lock-status` | CLI kept only display `id` 1..7, hiding raw PerfClientLimits enum 0..6. | Added `perf_limit_id` 0..6 while retaining `id` 1..7. Catalog fields/sanity updated. |
@@ -169,7 +169,7 @@ workspace + `nvapi-rs` clippy, and workspace tests pass on Windows):
 | `get-private-freq-domain-status` (no arg) | **Major output change:** baseline `freqs:[]` + all 7 domains in `skipped_unreadable` (bare OK); final `supported:true`, `source:"direct_measure"`, 7 frequencies (Gpc/Xbar/M/Sys/Hub/Disp/Host ~210/826/404/780/452/675/827 MHz at idle), `skipped_unreadable:[]`, 9 `freq_ranges` entries on 621.47; no V3 call. |
 | `get-power-command` | 621.40 baseline value `100000`; 621.47 returns `value:4294967295`, `unset:true`; sanity now treats documented unset sentinel as OK (verdict OK). |
 | `get-power-ceiling` / `get-perf-policies` / `get-thermal-channels` / `get-public-temp-limit` / `get-status` / `get-legacy-temp-sensor` | Verdicts unchanged; observed values differ because the live host driver changed 621.40→621.47 and idle loads changed (e.g. `power-ceiling` requested/ceiling null vs 100 W on 621.47; temp limit policy 2 still 87/75; `get-status` all_clocks dynamic). Not code regressions. |
-| `get-vbios` | Adds `security_flags`, `security_decoded` (V1/V2/V3; V2/V3 add second date, RM slot-1 `esc_data_oem_info`, V3 `subcmd11_low16`/`aux_24_word`), `status_string`, `status_string_known_sentinel`; exact 1,024,000 request ordering (`driver_capped:false` on 621.47 final). |
+| `get-vbios` | Adds `security_flags`, `security_decoded` (V1/V2/V3; V2/V3 add second date, RM slot-1 `esc_data_oem_info`, V3 `subcmd11_low16`/`aux_24_word`), `oem_info`, `mxm_version`, `status_string`, `status_string_raw`, `status_string_note`, `status_string_known_sentinel`; exact 1,024,000 request ordering (`driver_capped:false` on 621.47 final). |
 | `get-boost-locks` | Adds `supported:true` + entries on success, `status_code`/`status_name` on refusal (baseline had `supported:null` effectively). |
 | `get-framerate-limit` | Adds raw `status_code:-160`, `status_name:"SettingNotFound"` and note; `fps` remains null. |
 | `get-lock-status` | Adds `perf_limit_id` 0..6 to each of 7 entries (`id` 1..7 retained). |
@@ -248,6 +248,57 @@ authorized probe run.
   `sys::gpu::{mod,pstate,power}` / `sys::sysgeneral` and safe types/helpers in
   `nvapi-rs::{gpu,power,info}`. The 400-row `UNWRAPPED_APIS` audit inventory
   remains in `nvapi-rs/sys/src/unwrapped.rs` with updated metadata.
+
+## Adversarial audit follow-ups (2026-12-16)
+
+Post-pull adversarial review of `e50c1cc1` + `nvapi-rs b9bed3c`, cross-checked
+against the local Windows 621.01 IDB (`reverse/nvapi64-62101/nvapi64_impl.dll.i64`,
+handlers resolved through the static QI `{handler_ptr, id}` table) and the
+official `nvapi.h`, found and fixed:
+
+- **GSync public alias regression / native layout correction:** restored
+  `NV_GSYNC_DISPLAY` to the documented V1 16-byte field-decoded layout and
+  `NV_GSYNC_CONTROL_PARAMS` to the documented field-exposed legacy V2 72-byte
+  layout (both aliases had been repointed to opaque native tiers). 621.01
+  `GetTopology` (`0x1803B6510`) accepts display stamps `0x10010`/`0x20060` via
+  converters `0x1803B11A0`/`0x1803B1060`; V2's first four fields mirror V1.
+  621.01 `GetControlParameters` (`0x1803B5850`) accepts exact native
+  `0x10048`/`0x20050` and legacy low-16 `0x40`/`0x48`; converters
+  `0x1803B1770`/`0x1803B1C60` show the native V1 72-byte buffer is the first
+  72 bytes of native V2, with multiply/divide fields only in native V2 at
+  `+0x48`/`+0x4C` (not `+0x40`/`+0x44`). Native structs remain explicit
+  opt-ins.
+- **Pstates20Private V1→V2 retry stale-tail fix:** `restamp_pstates20_private_extended`
+  now truncates to the exact V2 layout and clears `[0x3C94..0x3D98)` before
+  restamping, even when the caller supplied a longer base-stamped buffer.
+  Previously accepted extra bytes in that range would become active extended
+  entries on the `-9` retry. Added a regression test for oversized and
+  mid-sized base inputs.
+- **Pstates20Private block-layout bounds:** corrected the 968-byte pstate
+  block description to 8-byte header + 16 × 44-byte clock slots + 8 × 32-byte
+  voltage entries (the `22` is the block stride in 44-byte units, not the clock
+  count). The read-only parser and delta locator now cap pstate/clock counts at
+  16 and bound each slot inside its 968-byte block, preventing malformed
+  headers from reading or writing voltage/next-pstate bytes; added parity test.
+- **VoltPolicies status header default:** `NV_GPU_VOLT_POLICIES_STATUS_HEADER::default()`
+  now stamps the preferred V3 tier (`0x35248`) instead of zero, so direct raw
+  header/`Fn` callers get an accepted default.
+- **Wire-layout verification / comment fixes:** 621.01 `GetPCIELtrInfo`
+  (`0x1801A0060`) writes wire offsets flags `+4`, `value_a` `+6`, `scale_a`
+  `+8`, `value_b` `+10`, `scale_b` `+12` (corrected the decoded-field comments
+  that were off by two bytes). 621.01 `GetVbiosSecurityInfo` (`0x1801AA950`)
+  confirms accepted stamps `0x1000C`/`0x21010`/`0x31014`, V2 second date
+  `+0x0C` and string `+0x10`, V3 second date `+0x0A`, string `+0x0E`, and
+  trailing words `+0x100E`/`+0x1010`.
+- **Wrapper/metadata/catalog consistency:** updated five stale `UNWRAPPED_APIS`
+  rows (`GetPstateLimitsInfo`, `GetPstates`, `GetPstatesInfo`,
+  `PerfVfTablesGetInfo`, `SYS_GetDriverAndBranchVersionEx`), corrected the
+  split-module count comment (334, not 360), typed single-tier raw `Fn` aliases
+  (`PCIELtrInfo`, `PCIELinkSwitchErrorInfo`, `VbiosMxmVersion` `*mut u32`,
+  `VbiosOemInfo`) while keeping multi-tier `*mut c_void` entries documented,
+  added `oem_info`/`mxm_version`/`status_string_raw`/`status_string_note` to the
+  `get-vbios` catalog/docs field lists, refreshed the catalog sanity prose for
+  V2/V3 security decoding, and fixed the misplaced `OperationKind` doc comment.
 
 ## Deferred / out of scope
 

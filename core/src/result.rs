@@ -231,7 +231,8 @@ pub enum OperationKind {
     /// kernel-unimplemented, making it the viable path to the V/F curve
     /// (BIT VoltageTable) on old GPUs.
     QueryVbiosImage,
-    /// Read the VBIOS version string via `NvAPI_GPU_GetVbiosVersionString`.
+    /// Read the VBIOS security info block via `NvAPI_GPU_GetVbiosSecurityInfo`
+    /// (0x8D3AC6B9, V1/V2/V3 layouts).
     QueryVbiosSecurityInfo,
     /// Read neutral VBIOS OEM strings via `NvAPI_GPU_GetVbiosOemInfo`
     /// (0xBCA92AD5, stamp 0x100C4).
@@ -241,6 +242,7 @@ pub enum OperationKind {
     /// units are unproven; `0` does not prove a non-MXM board.
     QueryVbiosMxmVersion,
     QueryVbiosStatusString,
+    /// Read the VBIOS version string via `NvAPI_GPU_GetVbiosVersionString`.
     QueryVbiosVersion,
     /// Read the vix-lane `vbios` registry override status (presence / size /
     /// prefix) across display adapters via SetupDi enumeration. Read-only.

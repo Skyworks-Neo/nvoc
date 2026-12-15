@@ -5126,7 +5126,11 @@ fn parse_pstates20_private(buf: &[u8]) -> Pstates20PrivateDump {
     let num_clocks = u32_at(buf, 12);
     let num_voltages = u32_at(buf, 16);
     let mut pstates = Vec::new();
-    for i in 0..num_pstates.min(32) {
+    // 968-byte pstate block layout: 8-byte header + 16 x 44-byte clock
+    // slots (+8..+712) + 8 x 32-byte voltage entries (+712..+968). Cap the
+    // counts to the fixed layout so corrupted/adversarial headers cannot read
+    // voltage or next-pstate bytes as clock slots.
+    for i in 0..num_pstates.min(16) {
         let base = 20 + 968 * i as usize;
         if base + 968 > buf.len() {
             break;
@@ -5134,9 +5138,9 @@ fn parse_pstates20_private(buf: &[u8]) -> Pstates20PrivateDump {
         let pstate_id = u32_at(buf, base);
         let enabled = u32_at(buf, base + 4) & 1 == 1;
         let mut clocks = Vec::new();
-        for j in 0..num_clocks.min(22) {
+        for j in 0..num_clocks.min(16) {
             let slot = base + 8 + 44 * j as usize;
-            if slot + 44 > buf.len() {
+            if slot + 44 > base + 968 {
                 break;
             }
             clocks.push(Pstates20PrivateClock {
@@ -5218,8 +5222,8 @@ fn locate_pstates20_private_delta_slot(
             buf.len()
         )));
     }
-    let num_pstates = pstates20_private_u32_at(buf, 8).min(32);
-    let num_clocks = pstates20_private_u32_at(buf, 12).min(22);
+    let num_pstates = pstates20_private_u32_at(buf, 8).min(16);
+    let num_clocks = pstates20_private_u32_at(buf, 12).min(16);
     let mut hit = None;
     let mut slot_disabled = false;
     'outer: for i in 0..num_pstates {
@@ -5233,6 +5237,9 @@ fn locate_pstates20_private_delta_slot(
         }
         for j in 0..num_clocks {
             let slot = base + 8 + 44 * j as usize;
+            if slot + 44 > base + 968 {
+                break;
+            }
             if pstates20_private_u32_at(buf, slot) == domain_raw {
                 slot_disabled = pstates20_private_u32_at(buf, slot + 8) & 1 == 0;
                 hit = Some(slot + 12);
@@ -8964,6 +8971,29 @@ mod tests {
                 .to_string();
         assert!(disabled.contains("DISABLED"), "{disabled}");
         assert!(locate_pstates20_private_delta_slot(&[0u8; 19], 0, 0).is_err());
+    }
+
+    #[test]
+    fn pstates20_private_caps_counts_to_fixed_block_layout() {
+        // 968-byte block: +8..+712 = 16 clocks, +712..+968 = 8 voltages.
+        // Header says 22 clocks; bytes at +712 must not parse as a clock slot.
+        let mut buf = vec![0u8; 20 + 968];
+        buf[0..4].copy_from_slice(&81044u32.to_ne_bytes());
+        buf[8..12].copy_from_slice(&1u32.to_ne_bytes()); // num_pstates
+        buf[12..16].copy_from_slice(&22u32.to_ne_bytes()); // num_clocks
+        let voltage_marker = 20 + 712;
+        buf[voltage_marker..voltage_marker + 4].copy_from_slice(&0xABCDu32.to_ne_bytes());
+        let dump = parse_pstates20_private(&buf);
+        assert_eq!(dump.num_clocks, 22);
+        assert_eq!(dump.pstates.len(), 1);
+        assert_eq!(dump.pstates[0].clocks.len(), 16);
+        assert!(
+            dump.pstates[0]
+                .clocks
+                .iter()
+                .all(|clock| clock.domain_id != 0xABCD)
+        );
+        assert!(locate_pstates20_private_delta_slot(&buf, 0, 0xABCD).is_err());
     }
 
     #[test]

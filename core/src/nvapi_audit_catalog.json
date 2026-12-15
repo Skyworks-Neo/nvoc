@@ -147,7 +147,7 @@
       "mode": "read-only",
       "nvapi_api": "sysfs ROM / NVML VBIOS version",
       "nvapi_id": null,
-      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict. Windows 621.40 handler 0x1801A9B50 accepts V2 only with exact 1,024,000 B capacity (escape 0x0700003E); wrapper tries that exact cap first then larger historical rungs and sets driver_capped only when a larger cap was needed. VBIOS security V1 is decoded (status/mode/day/month/year); GetVbiosStatusString returns the trailing-space 'Unexpected value ' sentinel when called with a GPU handle and is flagged status_string_known_sentinel.",
+      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict. Windows 621.40 handler 0x1801A9B50 accepts V2 only with exact 1,024,000 B capacity (escape 0x0700003E); wrapper tries that exact cap first then larger historical rungs and sets driver_capped only when a larger cap was needed. VBIOS security V1/V2/V3 are decoded (status/mode/day/month/year; V2/V3 add second date and RM slot-1 esc_data_oem_info; V3 adds subcmd11_low16/aux_24_word), with best-effort oem_info/mxm_version. GetVbiosStatusString returns the trailing-space 'Unexpected value ' sentinel when called with a GPU handle; status_string_raw retains the raw string and status_string_known_sentinel flags it (status_string_note explains when triggered).",
       "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning. Windows 621.40 Ada: exact-cap-first read with driver_capped=false; structured security decode; status sentinel flagged.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
@@ -163,6 +163,8 @@
         "oem_info",
         "mxm_version",
         "status_string",
+        "status_string_raw",
+        "status_string_note",
         "status_string_known_sentinel"
       ]
     },
