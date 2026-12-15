@@ -108,14 +108,14 @@ below).
 | `thermal-fan.get-fan-curve` / legacy policy / temp limit | Probe gate `0x200DC` then conditional `0x2004C` only on `-9/-3`; legacy V2 all-zero block on EC-managed mobile; V1 temp-limit ladder `0x1034C` and policy_id 0 `Unspecified`. | Probe gate wording corrected (Windows 621.47 emits only `0x200DC` + legacy `0x10038`); mobile EC wording; `ThermalPolicyId::Unspecified=0` and V3 decode test added. |
 | `voltage.get-legacy-gpc-rail-volt-range` / overvolt | Pstates20 baseVoltage exposes no Core/GPC range entries on this GPU; old reason blamed GB10 only. | Platform-neutral reason "legacy GPC rail voltage-range table is not exposed by this driver"; legacy rail/boost docs note `0x10028/40B` handlers `0x1801CB810`/`0x1801CC330`. |
 | VFP/VFE/rated-TDP/escapes static corrections | 621.40 public VFP stamps `{0x11C28,0x21C28,0x35B0C}` (GetStatus), `{0x12420,0x22420}` (Get/SetControl, `-9` on `0x12421/0x22421`); VFP RM `0x2080902B/2C`, Set shadow `0x2080902A`+SET `0x2080D02D`, escape `0x07000049`. VFE handlers `0x1802B5110/4640/6810/6550/5A90/78F0`, VarInfo 5 stamps incl. `0x15F424`, VarControl 3 stamps incl. `0x3ABBC`/43,964 B, VarSet RM `0x2080E0B4`, escape `0x070001C6`; VarSet elevation gate unverified. Rated-TDP slot order `+16,+32,+20,+28,+24` → `[mode_0,mode_4,mode_1,mode_3,mode_2]`. BarInfo escape `0x0700004D`; VBIOS image escape `0x0700003E`; I2C V3 64 B. | Source/catalog/test docs updated with handler VAs, exact stamps, RM commands, and acceptance criteria; rated-TDP test fixture corrected; typo `0x40BDDDB36`→`0x40BDDB36`; ClkDomains V2/V1 checks renamed to caller-prefill invariants (handler does not echo version/mask). |
-| Audit/scripts/tooling | Catalog notes provenance mixed GB10/Windows; stale probe counts; `i2c` scan phrasing implied NACK; `nvapi_audit` meta catalog snapshot. | Catalog updated to 62 probes / 90 doctor entries / 688 matrix rows with mixed manual annotation basis; `tools/README.md` provenance updated; tests updated (`meta.doctor` matrix_summary, `get-vbios` fields, headers). |
+| Audit/scripts/tooling | Catalog notes provenance mixed GB10/Windows; stale probe counts; `i2c` scan phrasing implied NACK; `nvapi_audit` meta catalog snapshot. | Catalog updated to 62 probes / 90 doctor entries / 688 matrix rows with mixed manual annotation basis; later 63 probes with `power.get-power-rails`; `tools/README.md` provenance updated; tests updated (`meta.doctor` matrix_summary, `get-vbios` fields, headers). |
 | Audit harness / Windows Event Log guard | Windows previously auto-disabled the Linux kernel-log Xid guard (`disabled (non-linux)`), so probe-induced TDRs (observed in Event Viewer as `nvlddmkm` EventID 153/14 at 22:25–22:27) were not detected. Querying `System` by EventID alone also matches unrelated providers (observed Wininit ID 14, Kernel-Boot ID 153). | Cross-platform guard added: Linux `journalctl -k`/`dmesg` behavior unchanged; Windows queries `System` + `DriverFrameworks-UserMode/Operational` event IDs 13/14/153/4101/10110/10111, filters providers `nvlddmkm` (and `Display` 4101), classifies FECS/TDR, matches `GPUID:` hex/decimal against target GPU (`pci_bus * 256`), and uses a 30-second baseline mirroring auto-optimizer criteria. Any new target-GPU event aborts as `ABORTED_XID` (exit 3). Tests cover parser/provider false positives, GPUID matching, fake-source baseline/probe aborts, and Linux path preservation. |
 
 ## Adversarial review follow-ups (2026-12-15)
 
 Post-merge review of the 621.40 remediation found and fixed four follow-up
-defects (unit/regression tests added; `cargo fmt`, workspace + `nvapi-rs`
-clippy, and workspace tests pass on Windows):
+defects plus one catalog coverage gap (unit/regression tests added; `cargo fmt`,
+workspace + `nvapi-rs` clippy, and workspace tests pass on Windows):
 
 - **Python mobile fallback domain mapping:** `normalize_status` passed
   ClkDomains GET_CONTROL record bits directly into
@@ -137,12 +137,22 @@ clippy, and workspace tests pass on Windows):
 - **CLI VBIOS helper doc/cfg placement:** restored the
   `validate_vbios_image_adapter_identity` doc comment and non-Windows
   `dead_code` allow to the correct function.
+- **Audit catalog coverage for `get-power-rails`:** the new read-only command
+  was missing from the curated audit catalog. Added `power.get-power-rails` as
+  the 63rd probe (59 unique commands, family `power`), and refreshed catalog
+  metadata counts (63 probes / 59 commands; CLI inventory 147 commands / 10
+  groups), CLI help, `tools/README.md`, and catalog tests. Read-only 621.47
+  verification with the Windows Event Log guard active: 63/63 probes, OK 47 /
+  UNSUPPORTED 13 / ERROR 1 / EMPTY 2 / SUSPICIOUS 0 / Xid 0, mutating 88 never
+  executed; `power.get-power-rails` verdict OK (`supported:true`, draw 2.003 W,
+  limit 55 W, 9 detail rows, low-draw note at idle).
 
 ## Output / top-level command changes (baseline → final)
 
 | Top-level command | Change |
 |---|---|
-| `nvapi-audit -g 0x0100 --compare <baseline>` | 62/62, `SUSPICIOUS 2→0`, `ERROR 2→1`, `EMPTY 3→2`, `OK 43→46` (621.47 final); Xid 0; no mutate. Windows Event Log guard active (`windows_event_log` backend) with clean baseline/probe/final scans. |
+| `nvapi-audit -g 0x0100 --compare <baseline>` | 62/62, `SUSPICIOUS 2→0`, `ERROR 2→1`, `EMPTY 3→2`, `OK 43→46` (621.47 final); Xid 0; no mutate. Windows Event Log guard active (`windows_event_log` backend) with clean baseline/probe/final scans. Follow-up 63-probe catalog adds `power.get-power-rails`: 63/63, `OK 47`, same verdicts otherwise. |
+| `get-power-rails` | New read-only detail view split from `get-status`: per-rail watts with confidence markers (`Measured` plain / `Inferred` `~` / `Ambiguous` `?`), contributing sum vs NVML board draw, 9-row detail with raw offsets/confidence, legend, and low-draw/mismatch notes; f64 watts. Live 621.47: `supported:true`, `power_draw_w:2.003`, `power_limit_w:55.0`, `power_rails_sum_w:5.88`, idle low-draw note, verdict OK. |
 | `get-display-list` | Verdict EMPTY→OK; still returns empty list on mixed laptop but explains success/no NVIDIA display. |
 | `get-edid` | Verdict ERROR→UNSUPPORTED; status `NVAPI_INVALID_ARGUMENT(-5)`→`no-nvidia-display`; no bogus `0x00010001` probe. |
 | `get-dnotifier` | Verdict SUSPICIOUS→OK; D1 Unlimited null watts accepted without changing data shape. |
@@ -194,10 +204,10 @@ Committed full table: `docs/reverse-engineering/nvapi/evidence/query-interface-t
   policy/arbiter/autoboost family F-03..F-10, framerate replacement
   `0x1057EB71` (unproved), and new 621.40/621.47 IDs without Windows layout
   evidence.
-- Live verification caveat: final 62-probe run executed on driver **621.47**
-  after the host driver changed during the session; static handler VAs/stamps
-  in this document are from the local **621.40** DLL. Driver-updated 621.47
-  binaries are not committed.
+- Live verification caveat: final 62-probe run and the follow-up 63-probe run
+  executed on driver **621.47** after the host driver changed during the
+  session; static handler VAs/stamps in this document are from the local
+  **621.40** DLL. Driver-updated 621.47 binaries are not committed.
 - `info.get-i2c` generic `-1` is not converted to a guessed NACK/unsupported
   status; it remains an honest ERROR.
 - 621.47 `power.get-power-command` returned `value=u32::MAX, unset:true` on

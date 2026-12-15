@@ -8,9 +8,9 @@
       "backend": "none",
       "needs_gpu": false,
       "mode": "read-only",
-      "nvapi_api": "nvapi_QueryInterface (62 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)",
+      "nvapi_api": "nvapi_QueryInterface (63 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)",
       "nvapi_id": null,
-      "sanity": "QI null-check only; no GPU needed. Curated 62 probes (58 unique read-only commands), 90 curated doctor entries, and the full 688-entry matrix. Linux 620 expects Wrapped/Unwrapped present and LinuxAbsent absent; Windows treats LinuxAbsent as platform-optional and expects the Linux-only IDs absent (one curated NvAPI_SYS_GetDriverAndBranchVersionEx 0xBF75A81E plus two matrix-only rows Unknown_4E0B05ED / Unknown_7B9681DA; 589 expected shim rows on Windows vs 592 on Linux). compat_ok/all_expected_resolved/matrix_drift/matrix_summary are platform-aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
+      "sanity": "QI null-check only; no GPU needed. Curated 63 probes (59 unique read-only commands), 90 curated doctor entries, and the full 688-entry matrix. Linux 620 expects Wrapped/Unwrapped present and LinuxAbsent absent; Windows treats LinuxAbsent as platform-optional and expects the Linux-only IDs absent (one curated NvAPI_SYS_GetDriverAndBranchVersionEx 0xBF75A81E plus two matrix-only rows Unknown_4E0B05ED / Unknown_7B9681DA; 589 expected shim rows on Windows vs 592 on Linux). compat_ok/all_expected_resolved/matrix_drift/matrix_summary are platform-aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
       "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620 reference: legacy 52/53 resolved; Windows 621.01: compat_ok=true despite Linux-only missing IDs; Windows 621.40 RTX 4060 Laptop: 90 curated entries (89 resolved), matrix 688 total / 683 resolved / 589-589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent (94 resolved), unexpected arrays empty, compat_ok=true, matrix_drift=false.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
@@ -33,10 +33,10 @@
       "backend": "none",
       "needs_gpu": false,
       "mode": "read-only",
-      "nvapi_api": "CLI inventory (145 commands / 10 groups)",
+      "nvapi_api": "CLI inventory (147 commands / 10 groups)",
       "nvapi_id": null,
-      "sanity": "Raw JSON groups[]; expect 10 groups / 145 commands; `list info` filters one group. Ignores backend/GPU flags.",
-      "notes": "Audit OK; meta command absent from 145-command inventory; no execution envelope.",
+      "sanity": "Raw JSON groups[]; expect 10 groups / 147 commands; `list info` filters one group. Ignores backend/GPU flags.",
+      "notes": "Audit OK; meta command absent from 147-command inventory; no execution envelope.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": []
     },
@@ -478,6 +478,33 @@
         "active",
         "mode_mask",
         "max_mode_idx"
+      ]
+    },
+    {
+      "id": "power.get-power-rails",
+      "family": "power",
+      "command": "get-power-rails",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetStatus/PowerMonitor per-rail detail (0xC12EB19E/0xF40238EF) + NVML board draw/limit",
+      "nvapi_id": "0xF40238EF",
+      "sanity": "Detailed per-rail PowerMonitor view split from get-status: supported flag + reason when unavailable, per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML power_draw_w, full detail rows (raw offsets/confidence/contributes_to_total), and confidence legend. Ambiguous or zero-mW rails are excluded from the sum; power_rails_sum_mismatch is emitted only at draw >=10 W (>50% over), idle (<10 W) excess goes to power_rails_sum_low_draw_note; watts are exact f64 mW/1000 values (no f32 rounding noise).",
+      "notes": "Added as the 63rd probe after the 621.40 adversarial follow-ups (get-power-rails split from get-status compact rails summary). Live Windows 621.47 RTX 4060 Laptop: supported:true, power_draw_w 1.861 W, power_limit_w 55 W, power_rails_sum_w 5.911 W, 9 detail rows, 5 nonzero rail keys, power_rails_sum_low_draw_note at idle. Unsupported path returns supported:false + reason with an empty detail array and legend.",
+      "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "reason",
+        "power_draw_w",
+        "power_limit_w",
+        "power_rails_w",
+        "power_rails_sum_w",
+        "power_rails_detail",
+        "power_rails_confidence_legend",
+        "power_rails_sum_mismatch",
+        "power_rails_sum_note",
+        "power_rails_sum_low_draw_note"
       ]
     },
     {

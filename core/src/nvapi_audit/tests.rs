@@ -63,18 +63,18 @@ fn evaluate(probe: &ProbeCatalogEntry, rr: &RunResult) -> ProbeRecord {
 #[test]
 fn catalog_counts_and_disjointness() {
     let stats = catalog_stats();
-    assert_eq!(stats.probe_count, 62);
-    assert_eq!(stats.probe_command_count, 58);
+    assert_eq!(stats.probe_count, 63);
+    assert_eq!(stats.probe_command_count, 59);
     assert_eq!(stats.mutating_count, 88);
     assert_eq!(stats.mutating_command_count, 88);
-    assert_eq!(catalog().len(), 62);
+    assert_eq!(catalog().len(), 63);
     assert_eq!(mutating_catalog().len(), 88);
     assert_eq!(FAMILIES.len(), 8);
     assert_eq!(VERDICTS.len(), 8);
 
     let ids: std::collections::BTreeSet<&str> =
         catalog().iter().map(|entry| entry.id.as_str()).collect();
-    assert_eq!(ids.len(), 62, "probe ids must be unique");
+    assert_eq!(ids.len(), 63, "probe ids must be unique");
 
     let mut mutating_commands: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for entry in mutating_catalog() {
@@ -110,7 +110,7 @@ fn catalog_counts_and_disjointness() {
         assert_eq!(&argv[1..3], ["-O", "json"]);
         assert!(!argv.iter().any(|arg| arg == "--force"));
     }
-    assert_eq!(backends.get("nvapi"), Some(&52));
+    assert_eq!(backends.get("nvapi"), Some(&53));
     assert_eq!(backends.get("nvml"), Some(&7));
     assert_eq!(backends.get("none"), Some(&3));
     let no_gpu: Vec<&str> = catalog()
@@ -286,6 +286,22 @@ fn catalog_fields_match_live_shapes() {
                 "supported",
                 "reason",
                 "source",
+            ],
+        ),
+        (
+            "power.get-power-rails",
+            &[
+                "supported",
+                "reason",
+                "power_draw_w",
+                "power_limit_w",
+                "power_rails_w",
+                "power_rails_sum_w",
+                "power_rails_detail",
+                "power_rails_confidence_legend",
+                "power_rails_sum_mismatch",
+                "power_rails_sum_note",
+                "power_rails_sum_low_draw_note",
             ],
         ),
         (
@@ -2147,7 +2163,7 @@ fn sample_report(probes: Vec<ProbeRecord>) -> AuditReport {
             env_vars_stripped: Vec::new(),
             never_pass_flags: vec!["--force".to_string()],
             skip_identity: false,
-            read_only_whitelist_commands: 58,
+            read_only_whitelist_commands: 59,
             mutating_commands_catalogued: 88,
             catalog_notes_basis: CATALOG_NOTES_BASIS.to_string(),
         },
@@ -2374,11 +2390,11 @@ fn load_baseline_validates_file_json_and_probes() {
 #[test]
 fn render_catalog_text_matches_listing_shape() {
     let text = render_catalog_text(None);
-    assert!(text.starts_with("READ-ONLY CATALOG: 62 probes / 58 commands (mode=read-only)\n"));
+    assert!(text.starts_with("READ-ONLY CATALOG: 63 probes / 59 commands (mode=read-only)\n"));
     assert!(text.contains("ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (manual audit annotations)"));
     assert!(
         text.contains(
-            "meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (62 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)\t-\t"
+            "meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (63 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)\t-\t"
         )
     );
     assert!(text.contains(
@@ -2828,7 +2844,7 @@ fn run_completed_writes_json_markdown_and_compatible_schema() {
     assert_eq!(runner.only_family, Some(vec!["meta".to_string()]));
     assert_eq!(runner.xid_guard_backend, "journalctl");
     assert_eq!(runner.xid_guard_summary, "journalctl: baseline clean");
-    assert_eq!(runner.read_only_whitelist_commands, 58);
+    assert_eq!(runner.read_only_whitelist_commands, 59);
     assert_eq!(runner.mutating_commands_catalogued, 88);
     assert!(runner.script.contains("nvapi_audit.rs"));
     assert_eq!(runner.never_pass_flags, ["--force"]);

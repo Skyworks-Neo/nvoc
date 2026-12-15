@@ -108,7 +108,7 @@ Outputs are written to `--out-dir`:
 
 ### Catalog
 
-- **Read-only probes**: 62 probe entries covering all 57 read-only commands from
+- **Read-only probes**: 63 probe entries covering all 58 read-only commands from
   the CLI inventory (plus meta `list`), with 4 high-value variants (positional
   domain status, I2C scan, private VFT `--domain sys`, NVML fan-info). Every
   entry has a stable `id`, `family`, `command`, exact `args`, `backend`
