@@ -93,10 +93,19 @@ pub fn query_nvml_minor_number(nvml: &Nvml, gpu_id: u32) -> Result<u32, Error> {
 // Power queries
 // ---------------------------------------------------------------------------
 
+/// Convert NVML's integer milliwatt readings to watts in binary64.
+///
+/// NVML reports power in integer milliwatts. Dividing in `f32` quantizes
+/// e.g. 16286 mW to 16.285999298095703 W; binary64 keeps the 3-decimal
+/// milliwatt value exact enough that JSON/human output renders `16.286`.
+fn milliwatts_to_watts(mw: u32) -> f64 {
+    mw as f64 / 1000.0
+}
+
 /// Query power limits for a GPU via NVML.
 ///
 /// `gpu_id` uses the NVAPI encoding: `PCI_Bus_Number × 256`.
-pub fn query_nvml_power_watts(nvml: &Nvml, gpu_id: u32) -> Option<(f32, f32, f32)> {
+pub fn query_nvml_power_watts(nvml: &Nvml, gpu_id: u32) -> Option<(f64, f64, f64)> {
     let device = find_nvml_device(nvml, gpu_id)?;
     let current_mw = device.power_management_limit().ok()?;
     let constraints = device.power_management_limit_constraints();
@@ -105,9 +114,9 @@ pub fn query_nvml_power_watts(nvml: &Nvml, gpu_id: u32) -> Option<(f32, f32, f32
         Err(_) => (0, 0),
     };
     Some((
-        min_mw as f32 / 1000.0,
-        current_mw as f32 / 1000.0,
-        max_mw as f32 / 1000.0,
+        milliwatts_to_watts(min_mw),
+        milliwatts_to_watts(current_mw),
+        milliwatts_to_watts(max_mw),
     ))
 }
 
@@ -115,9 +124,9 @@ pub fn query_nvml_power_watts(nvml: &Nvml, gpu_id: u32) -> Option<(f32, f32, f32
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NvmlPcieTelemetry {
     /// GPU-to-host throughput, averaged by NVML over its sampling interval.
-    pub tx_mibps: Option<f32>,
+    pub tx_mibps: Option<f64>,
     /// Host-to-GPU throughput, averaged by NVML over its sampling interval.
-    pub rx_mibps: Option<f32>,
+    pub rx_mibps: Option<f64>,
     /// Cumulative transaction replay count since the driver was loaded.
     pub replay_counter: Option<u32>,
     /// Currently negotiated PCIe generation.
@@ -137,11 +146,11 @@ pub fn query_nvml_pcie_telemetry(nvml: &Nvml, gpu_id: u32) -> NvmlPcieTelemetry 
         tx_mibps: device
             .pcie_throughput(PcieUtilCounter::Send)
             .ok()
-            .map(|kbps| kbps as f32 / 1024.0),
+            .map(|kbps| kbps as f64 / 1024.0),
         rx_mibps: device
             .pcie_throughput(PcieUtilCounter::Receive)
             .ok()
-            .map(|kbps| kbps as f32 / 1024.0),
+            .map(|kbps| kbps as f64 / 1024.0),
         replay_counter: device.pcie_replay_counter().ok(),
         current_generation: device.current_pcie_link_gen().ok(),
         max_generation: device.max_pcie_link_gen().ok(),
@@ -160,25 +169,25 @@ pub fn query_nvml_pcie_telemetry(nvml: &Nvml, gpu_id: u32) -> NvmlPcieTelemetry 
 /// returns `None`).
 ///
 /// `gpu_id` uses the NVAPI encoding: `PCI_Bus_Number × 256`.
-pub fn query_nvml_power_draw_watts(nvml: &Nvml, gpu_id: u32) -> Option<f32> {
+pub fn query_nvml_power_draw_watts(nvml: &Nvml, gpu_id: u32) -> Option<f64> {
     let device = find_nvml_device(nvml, gpu_id)?;
     let mw = device.power_usage().ok()?;
-    Some(mw as f32 / 1000.0)
+    Some(milliwatts_to_watts(mw))
 }
 
 /// Query the current enforced power limit (live TGP cap) via NVML
 /// `nvmlDeviceGetEnforcedPowerLimit` — the same "Current Power Limit"
 /// nvidia-smi -q -d POWER reports. Preferred over the configurable management
 /// limit, which returns NotSupported on most mobile GPUs.
-pub fn query_nvml_power_limit_watts(nvml: &Nvml, gpu_id: u32) -> Option<f32> {
+pub fn query_nvml_power_limit_watts(nvml: &Nvml, gpu_id: u32) -> Option<f64> {
     let device = find_nvml_device(nvml, gpu_id)?;
     let mw = device.enforced_power_limit().ok()?;
-    Some(mw as f32 / 1000.0)
+    Some(milliwatts_to_watts(mw))
 }
 
 /// Query bidirectional real-time PCIe bandwidth (TX, RX) in MiB/s, as a thin
 /// wrapper over [`query_nvml_pcie_telemetry`].
-pub fn query_nvml_pcie_throughput_mibps(nvml: &Nvml, gpu_id: u32) -> (Option<f32>, Option<f32>) {
+pub fn query_nvml_pcie_throughput_mibps(nvml: &Nvml, gpu_id: u32) -> (Option<f64>, Option<f64>) {
     let t = query_nvml_pcie_telemetry(nvml, gpu_id);
     (t.tx_mibps, t.rx_mibps)
 }
@@ -904,4 +913,16 @@ pub fn reset_nvml_mem_locked_clocks(nvml: &Nvml, gpu_id: u32) -> Result<(), Erro
     device
         .reset_mem_locked_clocks()
         .map_err(|e| Error::Custom(format!("NVML Reset Memory Locked Clocks Error: {:?}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::milliwatts_to_watts;
+
+    #[test]
+    fn milliwatt_conversion_avoids_f32_rounding_noise() {
+        let watts = milliwatts_to_watts(16286);
+        assert_eq!(watts, 16.286);
+        assert_eq!(serde_json::json!(watts).to_string(), "16.286");
+    }
 }

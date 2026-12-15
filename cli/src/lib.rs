@@ -220,6 +220,7 @@ pub enum Command {
     GetTempLimit,
     GetLegacyTempSensor,
     GetPowerMode,
+    GetPowerRails,
     SetPowerMode,
     GetThrottleReasons,
     GetPublicPowerLimit,
@@ -405,6 +406,7 @@ impl Command {
             | GetTempLimit
             | GetLegacyTempSensor
             | GetPowerMode
+            | GetPowerRails
             | GetThrottleReasons
             | GetPublicPowerLimit
             | GetPublicTempLimit
@@ -943,6 +945,13 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     formatter: Some(output::format_power_mode),
                     ..CommandSpec::new("get-power-mode", Group::Power, "Read NVIDIA App power mode (Balanced/Max with support gate)")
+                },
+            ),
+            (
+                Command::GetPowerRails,
+                CommandSpec {
+                    formatter: Some(output::format_power_rails),
+                    ..CommandSpec::new("get-power-rails", Group::Power, "Read detailed PowerMonitor per-rail power telemetry: per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML board draw, full per-rail detail (raw offsets/confidence), and confidence legend")
                 },
             ),
             (Command::GetPrivateFreqDomainInfo, CommandSpec::new("get-private-freq-domain-info", Group::Vfp, "Read the private ClockClient domain-control block: controllable mask + per-domain offset/range records (XBar physical-clock path)")),
@@ -6037,7 +6046,7 @@ fn list_gpus_execution(
 fn discovery_backend_set(command: Command, adapter: BackendAdapter) -> BackendSet {
     match (command, adapter) {
         (Command::GetInfo, BackendAdapter::Nvapi) => BackendSet::Both,
-        (Command::GetStatus, BackendAdapter::Nvapi) => BackendSet::Both,
+        (Command::GetStatus | Command::GetPowerRails, BackendAdapter::Nvapi) => BackendSet::Both,
         // Linux get-vbios reads the image from pci-sysfs and needs the NVML
         // minor number to resolve the BDF (the NVAPI image read has no
         // implementation in GSP-RM). Without `Both`, discovery never calls
@@ -6773,101 +6782,23 @@ fn execute_target(
                     map.insert("p0_voltage".to_string(), p0);
                 }
                 // Per-rail power (watts) from NVAPI PowerMonitor GetStatus,
-                // keyed by the descriptor's rail IDENTITY. Only Measured /
-                // Inferred rails contribute to the total; Ambiguous shared-
-                // offset rails are marked `?` (and excluded from the sum so
-                // they cannot double-count the board total — F12/G39).
-                // Structured detail keeps primary_offset/raw_offsets and the
-                // per-row confidence for provenance.
+                // keyed by the descriptor's rail IDENTITY. Keep only the
+                // compact map/sum (and mismatch notes) in get-status; the
+                // detailed per-rail objects + legend live in `get-power-rails`.
+                let draw_w = map.get("power_draw_w").and_then(Value::as_f64);
                 if let Some(rails) = map.remove("power_rails")
-                    && let Some(rail_array) = rails.as_array()
+                    && let Some(summary) = summarize_power_rails(&rails, draw_w)
                 {
-                    let mut rail_map = serde_json::Map::new();
-                    let mut detail = Vec::new();
-                    let mut sum_w = 0.0f64;
-                    for r in rail_array {
-                        let name = r
-                            .get("rail_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("UNNAMED");
-                        let mw = r.get("pwr_mw").and_then(Value::as_u64).unwrap_or(0);
-                        let watts = mw as f64 / 1000.0;
-                        let confidence_value = r.get("confidence").cloned().unwrap_or(Value::Null);
-                        let confidence_name = confidence_value
-                            .as_str()
-                            .map(str::to_string)
-                            .or_else(|| {
-                                confidence_value
-                                    .get("bits")
-                                    .and_then(Value::as_u64)
-                                    .map(|b| format!("bits {b}"))
-                            })
-                            .unwrap_or_else(|| confidence_value.to_string());
-                        let confidence_key = confidence_name.to_ascii_lowercase();
-                        let contributes =
-                            matches!(confidence_key.as_str(), "measured" | "inferred") && mw != 0;
-                        if contributes {
-                            sum_w += watts;
-                        }
-                        if mw != 0 {
-                            let key = match confidence_key.as_str() {
-                                "measured" => name.to_string(),
-                                "inferred" => format!("{name}~"),
-                                _ => format!("{name}?"),
-                            };
-                            rail_map.insert(key, json!(watts));
-                        }
-                        let mut detail_obj = r.as_object().cloned().unwrap_or_default();
-                        detail_obj.insert("watts".to_string(), json!(watts));
-                        detail_obj.insert("contributes_to_total".to_string(), json!(contributes));
-                        detail_obj.insert("confidence_name".to_string(), json!(confidence_name));
-                        detail.push(Value::Object(detail_obj));
+                    if let Some(rails_w) = summary.rails_w {
+                        map.insert("power_rails_w".to_string(), rails_w);
                     }
-                    if !rail_map.is_empty() {
-                        map.insert("power_rails_w".to_string(), Value::Object(rail_map));
+                    map.insert("power_rails_sum_w".to_string(), json!(summary.sum_w));
+                    if let Some(note) = summary.sum_note {
+                        map.insert("power_rails_sum_mismatch".to_string(), json!(true));
+                        map.insert("power_rails_sum_note".to_string(), json!(note));
                     }
-                    map.insert("power_rails_sum_w".to_string(), json!(sum_w));
-                    map.insert("power_rails_detail".to_string(), Value::Array(detail));
-                    map.insert(
-                            "power_rails_confidence_legend".to_string(),
-                            json!({
-                                "measured": "plain key; included in power_rails_sum_w",
-                                "inferred": "~ suffix; disambiguated from shared offset; included in sum",
-                                "ambiguous": "? suffix; excluded from sum (shared full-board offset)",
-                                "unavailable": "omitted",
-                            }),
-                        );
-                    // Compare the per-rail sum against NVML board draw only at
-                    // meaningful load: at idle P8 (draw ~5 W on GB10) the two
-                    // measured rails (InputMisc0 + OutputFbvdd) can exceed
-                    // NVML draw by >1.5x because the rail telemetry is not a
-                    // board-power accounting sum at low draw. Above 10 W the
-                    // comparison is meaningful (P0 live 8.7 W vs 18.4 W draw
-                    // does not misfire).
-                    if let Some(draw_w) = map.get("power_draw_w").and_then(Value::as_f64)
-                        && draw_w > 0.0
-                        && sum_w > draw_w * 1.5
-                    {
-                        if draw_w >= 10.0 {
-                            map.insert("power_rails_sum_mismatch".to_string(), json!(true));
-                            map.insert(
-                                "power_rails_sum_note".to_string(),
-                                json!(format!(
-                                    "sum of contributing rails {sum_w:.3} W exceeds NVML power_draw_w \
-                                     {draw_w:.3} W by more than 50% — treat the per-rail split with \
-                                     caution"
-                                )),
-                            );
-                        } else {
-                            map.insert(
-                                "power_rails_sum_low_draw_note".to_string(),
-                                json!(format!(
-                                    "sum of contributing rails {sum_w:.3} W exceeds NVML power_draw_w \
-                                     {draw_w:.3} W at low idle draw (<10 W); per-rail telemetry is \
-                                     not a reliable board-power sum at idle — mismatch flag suppressed"
-                                )),
-                            );
-                        }
+                    if let Some(note) = summary.low_draw_note {
+                        map.insert("power_rails_sum_low_draw_note".to_string(), json!(note));
                     }
                 }
                 // Bidirectional real-time PCIe bandwidth (MiB/s),
@@ -6904,6 +6835,75 @@ fn execute_target(
             // was superseded by V1) onto ecc.last_error.
             nvoc_core::clear_status_error();
             Ok(value)
+        }
+        Command::GetPowerRails => {
+            let status = run(target, QueryGpuStatus)?.output;
+            let status_value = serde_json::to_value(&status)?;
+            let mut map = status_value.as_object().cloned().unwrap_or_default();
+            // Live NVML board draw/limit for the same comparison get-status
+            // performs; best-effort (the power-rail detail still works without).
+            if let Ok(nvml) = target.nvml() {
+                if let Some(draw_w) =
+                    nvoc_core::nvml::query_nvml_power_draw_watts(nvml, target.id.0)
+                {
+                    map.insert("power_draw_w".to_string(), json!(draw_w));
+                }
+                if let Some(limit_w) =
+                    nvoc_core::nvml::query_nvml_power_limit_watts(nvml, target.id.0)
+                {
+                    map.insert("power_limit_w".to_string(), json!(limit_w));
+                }
+            }
+            let draw_w = map.get("power_draw_w").and_then(Value::as_f64);
+            let summary = map
+                .remove("power_rails")
+                .as_ref()
+                .and_then(|rails| summarize_power_rails(rails, draw_w));
+            let mut out = serde_json::Map::new();
+            if let Some(draw) = draw_w {
+                out.insert("power_draw_w".to_string(), json!(draw));
+            }
+            if let Some(limit) = map.get("power_limit_w") {
+                out.insert("power_limit_w".to_string(), limit.clone());
+            }
+            match summary.filter(|s| !s.detail.is_empty()) {
+                Some(summary) => {
+                    out.insert("supported".to_string(), json!(true));
+                    if let Some(rails_w) = summary.rails_w {
+                        out.insert("power_rails_w".to_string(), rails_w);
+                    }
+                    out.insert("power_rails_sum_w".to_string(), json!(summary.sum_w));
+                    out.insert(
+                        "power_rails_detail".to_string(),
+                        Value::Array(summary.detail),
+                    );
+                    out.insert("power_rails_confidence_legend".to_string(), summary.legend);
+                    if let Some(note) = summary.sum_note {
+                        out.insert("power_rails_sum_mismatch".to_string(), json!(true));
+                        out.insert("power_rails_sum_note".to_string(), json!(note));
+                    }
+                    if let Some(note) = summary.low_draw_note {
+                        out.insert("power_rails_sum_low_draw_note".to_string(), json!(note));
+                    }
+                }
+                None => {
+                    out.insert("supported".to_string(), json!(false));
+                    out.insert(
+                        "reason".to_string(),
+                        json!(
+                            "NVAPI PowerMonitor returned no per-rail power readings on this \
+                             GPU/driver"
+                        ),
+                    );
+                    out.insert("power_rails_detail".to_string(), Value::Array(Vec::new()));
+                    out.insert(
+                        "power_rails_confidence_legend".to_string(),
+                        power_rails_confidence_legend(),
+                    );
+                }
+            }
+            nvoc_core::clear_status_error();
+            Ok(Value::Object(out))
         }
         Command::GetSettings => {
             let mut value = serde_json::to_value(run(target, QueryGpuSettings)?.output)?;
@@ -17988,6 +17988,98 @@ fn power_live_raw_is_sentinel(raw: u32) -> bool {
     power_raw_is_sentinel(raw) || raw >= 5_000_000
 }
 
+/// Per-rail NVAPI PowerMonitor summary shared by `get-status` (compact
+/// summary only) and `get-power-rails` (full detail + legend).
+struct PowerRailsSummary {
+    rails_w: Option<Value>,
+    sum_w: f64,
+    detail: Vec<Value>,
+    legend: Value,
+    sum_note: Option<String>,
+    low_draw_note: Option<String>,
+}
+
+fn power_rails_confidence_legend() -> Value {
+    json!({
+        "measured": "plain key; included in power_rails_sum_w",
+        "inferred": "~ suffix; disambiguated from shared offset; included in sum",
+        "ambiguous": "? suffix; excluded from sum (shared full-board offset)",
+        "unavailable": "omitted",
+    })
+}
+
+fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRailsSummary> {
+    let rail_array = rails.as_array()?;
+    let mut rail_map = serde_json::Map::new();
+    let mut detail = Vec::new();
+    let mut sum_w = 0.0f64;
+    for r in rail_array {
+        let name = r
+            .get("rail_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNNAMED");
+        let mw = r.get("pwr_mw").and_then(Value::as_u64).unwrap_or(0);
+        let watts = mw as f64 / 1000.0;
+        let confidence_value = r.get("confidence").cloned().unwrap_or(Value::Null);
+        let confidence_name = confidence_value
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                confidence_value
+                    .get("bits")
+                    .and_then(Value::as_u64)
+                    .map(|b| format!("bits {b}"))
+            })
+            .unwrap_or_else(|| confidence_value.to_string());
+        let confidence_key = confidence_name.to_ascii_lowercase();
+        let contributes = matches!(confidence_key.as_str(), "measured" | "inferred") && mw != 0;
+        if contributes {
+            sum_w += watts;
+        }
+        if mw != 0 {
+            let key = match confidence_key.as_str() {
+                "measured" => name.to_string(),
+                "inferred" => format!("{name}~"),
+                _ => format!("{name}?"),
+            };
+            rail_map.insert(key, json!(watts));
+        }
+        let mut detail_obj = r.as_object().cloned().unwrap_or_default();
+        detail_obj.insert("watts".to_string(), json!(watts));
+        detail_obj.insert("contributes_to_total".to_string(), json!(contributes));
+        detail_obj.insert("confidence_name".to_string(), json!(confidence_name));
+        detail.push(Value::Object(detail_obj));
+    }
+    let mut sum_note = None;
+    let mut low_draw_note = None;
+    if let Some(draw_w) = draw_w
+        && draw_w > 0.0
+        && sum_w > draw_w * 1.5
+    {
+        if draw_w >= 10.0 {
+            sum_note = Some(format!(
+                "sum of contributing rails {sum_w:.3} W exceeds NVML power_draw_w \
+                 {draw_w:.3} W by more than 50% — treat the per-rail split with \
+                 caution"
+            ));
+        } else {
+            low_draw_note = Some(format!(
+                "sum of contributing rails {sum_w:.3} W exceeds NVML power_draw_w \
+                 {draw_w:.3} W at low idle draw (<10 W); per-rail telemetry is \
+                 not a reliable board-power sum at idle — mismatch flag suppressed"
+            ));
+        }
+    }
+    Some(PowerRailsSummary {
+        rails_w: (!rail_map.is_empty()).then_some(Value::Object(rail_map)),
+        sum_w,
+        detail,
+        legend: power_rails_confidence_legend(),
+        sum_note,
+        low_draw_note,
+    })
+}
+
 /// Machine JSON for a TgpWattRangeInfo: policy_index is null when unknown
 /// (never usize::MAX), with provenance fields always present.
 fn tgp_range_json(range: &nvoc_core::TgpWattRangeInfo) -> Value {
@@ -18876,6 +18968,7 @@ mod tests {
             | Command::GetTempLimit
             | Command::GetLegacyTempSensor
             | Command::GetPowerMode
+            | Command::GetPowerRails
             | Command::SetPowerMode
             | Command::GetThrottleReasons
             | Command::GetPublicPowerLimit
@@ -21255,5 +21348,32 @@ mod fixer_regression_tests {
         let mut empty = json!({"size": 1});
         merge_vbios_readout_warnings(&mut empty, &[]);
         assert_eq!(empty["warnings"], json!([]));
+    }
+
+    #[test]
+    fn power_rails_summary_keeps_detail_but_marks_contribution() {
+        let rails = json!([
+            {"rail_name": "InputMisc0", "pwr_mw": 896, "confidence": "Measured"},
+            {"rail_name": "OutputFbvdd", "pwr_mw": 7740, "confidence": "Measured"},
+            {"rail_name": "Shared", "pwr_mw": 1000, "confidence": "Ambiguous"}
+        ]);
+        let summary = summarize_power_rails(&rails, Some(16.286)).unwrap();
+        assert!((summary.sum_w - 8.636).abs() < 1e-9);
+        assert_eq!(summary.detail.len(), 3);
+        assert_eq!(summary.detail[2]["contributes_to_total"], json!(false));
+        assert_eq!(summary.detail[0]["contributes_to_total"], json!(true));
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputMisc0"], json!(0.896));
+        assert_eq!(rails_w["Shared?"], json!(1.0));
+        assert!(summary.sum_note.is_none());
+        assert!(summary.legend.get("measured").is_some());
+    }
+
+    #[test]
+    fn get_power_rails_command_is_registered_read_only() {
+        let inv = parse_args(["get-power-rails"]).unwrap();
+        assert_eq!(inv.command, Some(Command::GetPowerRails));
+        assert!(!Command::GetPowerRails.is_mutating());
+        assert_eq!(Command::GetPowerRails.name(), "get-power-rails");
     }
 }

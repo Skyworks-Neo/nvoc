@@ -694,24 +694,15 @@ fn normalize_info(target: &GpuTarget<'_>) -> PyResultValue {
         );
     }
     if let Ok(power) = run(target, QueryPowerLimits).map(|report| report.output) {
-        map.insert(
-            "power_limit_nvml_min_w".into(),
-            f64_value(power.min_watts as f64),
-        );
+        map.insert("power_limit_nvml_min_w".into(), f64_value(power.min_watts));
         map.insert(
             "power_limit_nvml_current_w".into(),
-            f64_value(power.current_watts as f64),
+            f64_value(power.current_watts),
         );
-        map.insert(
-            "power_limit_nvml_max_w".into(),
-            f64_value(power.max_watts as f64),
-        );
-        map.insert("power_watt_min".into(), f64_value(power.min_watts as f64));
-        map.insert(
-            "power_watt_current".into(),
-            f64_value(power.current_watts as f64),
-        );
-        map.insert("power_watt_max".into(), f64_value(power.max_watts as f64));
+        map.insert("power_limit_nvml_max_w".into(), f64_value(power.max_watts));
+        map.insert("power_watt_min".into(), f64_value(power.min_watts));
+        map.insert("power_watt_current".into(), f64_value(power.current_watts));
+        map.insert("power_watt_max".into(), f64_value(power.max_watts));
     }
     // Populate the process-level enforced-power-limit cache for the 1Hz
     // `normalize_status` poll. `nvmlDeviceGetEnforcedPowerLimit` (the live TGP
@@ -1117,7 +1108,7 @@ fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
             if !map.contains_key("power_w")
                 && let Some(watts) = nvoc_core::nvml::query_nvml_power_draw_watts(nvml, target.id.0)
             {
-                map.insert("power_w".into(), f64_value(f64::from(watts)));
+                map.insert("power_w".into(), f64_value(watts));
             }
             if status.memory.is_none()
                 && let Some((used_kib, total_kib, free_kib)) =
@@ -1327,18 +1318,12 @@ fn normalize_settings(target: &GpuTarget<'_>) -> PyResultValue {
     }
 
     if let Ok(power) = run(target, QueryPowerLimits).map(|report| report.output) {
-        map.insert(
-            "power_limit_nvml_min_w".into(),
-            f64_value(power.min_watts as f64),
-        );
+        map.insert("power_limit_nvml_min_w".into(), f64_value(power.min_watts));
         map.insert(
             "power_limit_nvml_current_w".into(),
-            f64_value(power.current_watts as f64),
+            f64_value(power.current_watts),
         );
-        map.insert(
-            "power_limit_nvml_max_w".into(),
-            f64_value(power.max_watts as f64),
-        );
+        map.insert("power_limit_nvml_max_w".into(), f64_value(power.max_watts));
     }
     if let Ok(fan) = run(target, QueryFanInfo).map(|report| report.output) {
         map.insert("fan_count".into(), u64_value(fan.count as u64));
@@ -1421,9 +1406,9 @@ fn normalize_supported_app_clocks(target: &GpuTarget<'_>) -> PyResultValue {
 fn normalize_power_limits(target: &GpuTarget<'_>) -> PyResultValue {
     let power = run(target, QueryPowerLimits).map_err(to_py_err)?.output;
     Ok(value_object([
-        ("min_watt", f64_value(power.min_watts as f64)),
-        ("current_watt", f64_value(power.current_watts as f64)),
-        ("max_watt", f64_value(power.max_watts as f64)),
+        ("min_watt", f64_value(power.min_watts)),
+        ("current_watt", f64_value(power.current_watts)),
+        ("max_watt", f64_value(power.max_watts)),
     ]))
 }
 

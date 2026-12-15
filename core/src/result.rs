@@ -560,9 +560,9 @@ pub enum TargetOutcome<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerLimits {
-    pub min_watts: f32,
-    pub current_watts: f32,
-    pub max_watts: f32,
+    pub min_watts: f64,
+    pub current_watts: f64,
+    pub max_watts: f64,
 }
 
 /// One temperature→RPM point of a GPU fan curve (`ClientFanPolicies` table,

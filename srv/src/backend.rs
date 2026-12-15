@@ -235,7 +235,7 @@ impl ControlBackend for NvapiBackend {
 
     fn read_power_watts(&mut self, gpu_index: usize) -> Option<f32> {
         let id = self.gpu_id(gpu_index).ok()?;
-        nvoc_core::nvml::query_nvml_power_draw_watts(&self.nvml, id.0)
+        nvoc_core::nvml::query_nvml_power_draw_watts(&self.nvml, id.0).map(|w| w as f32)
     }
 
     fn read_core_clock_mhz(&mut self, gpu_index: usize) -> Option<f32> {

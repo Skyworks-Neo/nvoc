@@ -628,6 +628,124 @@ pub(super) fn format_power_mode(output: &Value) -> Vec<String> {
     }
 }
 
+/// Human output for the dedicated `get-power-rails` detail view.
+pub(super) fn format_power_rails(output: &Value) -> Vec<String> {
+    let styled_field = |label: &str, value: &str| {
+        format!(
+            "  {}: {}",
+            nvoc_cli_common::color::stylize_title(label),
+            nvoc_cli_common::color::stylize(value, false)
+        )
+    };
+    let mut lines = Vec::new();
+    if let Some(draw) = output.get("power_draw_w").and_then(Value::as_f64) {
+        lines.push(styled_field("Power Draw", &format_measurement(draw, "W")));
+    }
+    if let Some(limit) = output.get("power_limit_w").and_then(Value::as_f64) {
+        lines.push(styled_field("Power Limit", &format_measurement(limit, "W")));
+    }
+    if output.get("supported").and_then(Value::as_bool) == Some(false) {
+        let reason = output
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("PowerMonitor per-rail power unavailable");
+        lines.push(styled_field("Power Rails", &format!("N/A ({reason})")));
+        return lines;
+    }
+    if let Some(sum) = output.get("power_rails_sum_w").and_then(Value::as_f64) {
+        lines.push(styled_field(
+            "Power Rails Sum",
+            &format_measurement(sum, "W"),
+        ));
+    }
+    if let Some(rails) = output.get("power_rails_w").and_then(Value::as_object) {
+        let text = rails
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{} {}",
+                    nvoc_cli_common::color::stylize_title(key),
+                    nvoc_cli_common::color::stylize(
+                        &format_measurement(value.as_f64().unwrap_or(0.0), "W"),
+                        false
+                    )
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "  {}: {text}",
+            nvoc_cli_common::color::stylize_title("Power Rails")
+        ));
+    }
+    if let Some(note) = output.get("power_rails_sum_note").and_then(Value::as_str) {
+        lines.push(styled_field("Mismatch", note));
+    }
+    if let Some(note) = output
+        .get("power_rails_sum_low_draw_note")
+        .and_then(Value::as_str)
+    {
+        lines.push(styled_field("Note", note));
+    }
+    if let Some(detail) = output.get("power_rails_detail").and_then(Value::as_array)
+        && !detail.is_empty()
+    {
+        lines.push(format!(
+            "  {}:",
+            nvoc_cli_common::color::stylize_title("Power Rails Detail")
+        ));
+        for item in detail {
+            let name = item.get("rail_name").and_then(Value::as_str).unwrap_or("?");
+            let watts = item.get("watts").and_then(Value::as_f64).unwrap_or(0.0);
+            let confidence = item
+                .get("confidence_name")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let suffix = match confidence.to_ascii_lowercase().as_str() {
+                "measured" => "",
+                "inferred" => "~",
+                _ => "?",
+            };
+            let gpuz = item
+                .get("gpuz_name")
+                .and_then(Value::as_str)
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
+            let contributes = item
+                .get("contributes_to_total")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rail = item
+                .get("pwr_rail")
+                .and_then(Value::as_u64)
+                .map(|rail| format!(" rail={rail}"))
+                .unwrap_or_default();
+            let offset = item
+                .get("primary_offset")
+                .and_then(Value::as_u64)
+                .map(|offset| format!(" offset=0x{offset:x}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "    {}: {} {}",
+                nvoc_cli_common::color::stylize_title(&format!("{name}{suffix}{gpuz}")),
+                nvoc_cli_common::color::stylize(&format_measurement(watts, "W"), false),
+                nvoc_cli_common::color::stylize(
+                    &format!(
+                        "[{confidence}, contributes={}]{rail}{offset}",
+                        if contributes { "yes" } else { "no" }
+                    ),
+                    false
+                )
+            ));
+        }
+    }
+    lines.push(styled_field(
+        "Legend",
+        "Measured plain / Inferred ~ / Ambiguous ? (excluded from sum) / Unavailable omitted",
+    ));
+    lines
+}
+
 pub(super) fn format_set_power_mode(output: &Value) -> Vec<String> {
     vec![format!(
         "  Power Mode set: {}",
@@ -5616,6 +5734,9 @@ fn format_scalar(key: &str, value: &Value) -> String {
         Value::Bool(true) => "yes".to_string(),
         Value::Bool(false) => "no".to_string(),
         Value::Number(number) => {
+            if key.ends_with("_mibps") {
+                return format_mibps(number.as_f64().unwrap_or(0.0));
+            }
             let rendered = number.to_string();
             format_with_unit(key, &rendered)
         }
@@ -5639,6 +5760,9 @@ fn format_contextual_scalar(context_key: &str, value_key: &str, value: &Value) -
     let Some(number) = value.as_f64() else {
         return format_scalar(value_key, value);
     };
+    if value_key.ends_with("_mibps") {
+        return format_mibps(number);
+    }
     let context = context_key.to_ascii_lowercase();
     if context.contains("frequency")
         || context.contains("clock")
@@ -5737,6 +5861,17 @@ fn format_measurement(value: f64, unit: &str) -> String {
     format!("{rendered} {unit}")
 }
 
+fn format_mibps(value: f64) -> String {
+    if !value.is_finite() {
+        return format!("{value} MiB/s");
+    }
+    // NVML reports PCIe throughput in KiB/s; MiB/s is kB/1024 and can
+    // serialize as e.g. 1682.3291015625. One decimal keeps the readout
+    // useful without exposing meaningless sub-kB decimal tails.
+    let rounded = (value * 10.0).round() / 10.0;
+    format_measurement(rounded, "MiB/s")
+}
+
 fn format_with_unit(key: &str, rendered: &str) -> String {
     if key.ends_with("_mhz") {
         format!("{rendered} MHz")
@@ -5753,7 +5888,7 @@ fn format_with_unit(key: &str, rendered: &str) -> String {
     } else if key.ends_with("_c") || key == "celsius" {
         format!("{rendered} C")
     } else if key.ends_with("_mibps") {
-        format!("{rendered} MiB/s")
+        format_mibps(rendered.parse::<f64>().unwrap_or(0.0))
     } else if key == "voltage" {
         // Core voltage is reported in microvolts.
         format!("{rendered} uV")
@@ -6332,6 +6467,81 @@ mod tests {
         assert!(rendered.contains("Memory Controller: 0%"));
         assert!(rendered.contains("Graphics: 100%"));
         assert!(!rendered.contains("FrameBuffer"));
+    }
+
+    #[test]
+    fn human_output_formats_power_draw_without_f32_noise() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({"power_draw_w": 16.286});
+        let rendered = render_command_output(Command::GetStatus, &output).join("\n");
+        assert!(rendered.contains("Power Draw W: 16.286 W"), "{rendered}");
+        assert!(!rendered.contains("16.285999"), "{rendered}");
+    }
+
+    #[test]
+    fn human_output_formats_power_rails_detail() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "supported": true,
+            "power_draw_w": 16.286,
+            "power_limit_w": 175.0,
+            "power_rails_sum_w": 8.636,
+            "power_rails_w": {"InputMisc0": 0.896, "OutputFbvdd": 7.74},
+            "power_rails_detail": [
+                {
+                    "rail_name": "InputMisc0",
+                    "gpuz_name": "Chip",
+                    "pwr_rail": 246,
+                    "primary_offset": 20,
+                    "confidence_name": "Measured",
+                    "watts": 0.896,
+                    "contributes_to_total": true
+                },
+                {
+                    "rail_name": "Shared",
+                    "confidence_name": "Ambiguous",
+                    "watts": 1.0,
+                    "contributes_to_total": false
+                }
+            ],
+            "power_rails_confidence_legend": {
+                "measured": "plain key; included in power_rails_sum_w"
+            }
+        });
+        let rendered = render_command_output(Command::GetPowerRails, &output).join("\n");
+        assert!(rendered.contains("Power Draw: 16.286 W"), "{rendered}");
+        assert!(rendered.contains("Power Limit: 175 W"), "{rendered}");
+        assert!(rendered.contains("Power Rails Sum: 8.636 W"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "InputMisc0 (Chip): 0.896 W [Measured, contributes=yes] rail=246 offset=0x14"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Shared?: 1 W [Ambiguous, contributes=no]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Legend:"), "{rendered}");
+    }
+
+    #[test]
+    fn human_output_rounds_pcie_throughput() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "pcie_tx_mibps": 219.5830078125,
+            "pcie_rx_mibps": 1682.3291015625
+        });
+        let rendered = render_command_output(Command::GetStatus, &output).join("\n");
+        assert!(
+            rendered.contains("Pcie Tx Mibps: 219.6 MiB/s"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Pcie Rx Mibps: 1682.3 MiB/s"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("1682.3291015625"), "{rendered}");
     }
 
     #[test]

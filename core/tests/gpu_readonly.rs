@@ -188,19 +188,19 @@ fn assert_sorted_unique<T: Ord + Copy + std::fmt::Debug>(values: &[T]) {
     }
 }
 
-fn assert_optional_min(value: Option<&Value>, actual: f32) {
+fn assert_optional_min(value: Option<&Value>, actual: f64) {
     if let Some(expected) = value.and_then(Value::as_f64) {
         assert!(
-            actual as f64 >= expected,
+            actual >= expected,
             "{actual} is below expected minimum {expected}"
         );
     }
 }
 
-fn assert_optional_max(value: Option<&Value>, actual: f32) {
+fn assert_optional_max(value: Option<&Value>, actual: f64) {
     if let Some(expected) = value.and_then(Value::as_f64) {
         assert!(
-            actual as f64 <= expected,
+            actual <= expected,
             "{actual} is above expected maximum {expected}"
         );
     }
