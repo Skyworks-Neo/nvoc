@@ -88,3 +88,20 @@ libnvidia-ml.so.610.57.04 与 libnvidia-api 一样是**独立 RM 客户端**：�
 
 - 表解析：`python reverse/qi_table.py <so/dll> --va <表VA>`（种子已修正为 0x0150E828/0xD22BDD7E/0x33C7358C/0x593E8644）。
 - JSON：`reverse/woa-qi-tables/linux610-libnvidia-api.json`（590 项）、`win610-x64-impl.json`、`win610-arm64-impl.json`（2345 项）、`nvid-rs-reconcile.json`、`linux-nvml-exports.json`。
+
+## 9. 后续审计：NVIDIA GB10（GB20B）× aarch64 Linux 620.73.04
+
+- 新文档：[`gb10-gb20b-620.73.04-nvapi-compat-audit.md`](gb10-gb20b-620.73.04-nvapi-compat-audit.md)
+  （2026-12-15）覆盖 GB10/GB20B SoC + Linux NVAPI shim 620.73.04 的
+  592 项 QI/lifecycle 矩阵、struct-version/stamp 矩阵（47 条结构化记录）、
+  SoC 特性（无 ROM BAR / 无风扇 / 统一内存 / PowerChannels 重复行按唯一 index 写入 /
+  5001000 哨兵 / PMU RM 0x20809018 与安全直测 0x20809006 / ClkDomains per-bit 0x1F）、
+  44 条 HIGH finding 的修复状态及复现工具（原生 `nvoc-cli nvapi-audit`：
+  `core/src/nvapi_audit.rs` + `core/src/nvapi_audit_catalog.json`，以及
+  `tools/nvapi-rs-compat-audit.workflow.js`；已移除旧的 Python 运行器）。
+- 与本文 610 x86-64 基线相比，Linux aarch64 620.73.04 shim 为 592 项（+2 新 ID），
+  且 `0xBF75A81E SYS_GetDriverAndBranchVersionEx` 已在 620 实际暴露并完成绑定；
+  Linux shim 的 handler 地址与 accepted-stamp 白名单均以新文档为准。
+- 审计证据位于本地 lab 目录 `/home/dgx/nvoc-vbios-lab/nvapi-compat-audit/`
+  （`SUMMARY.md`/`SUMMARY.json`、`01..09-*.md`）与
+  `/home/dgx/nvoc-vbios-lab/remediation/`，不入库。

@@ -345,6 +345,15 @@ pub(super) fn format_pstates20_private(output: &Value) -> Vec<String> {
     }
 
     let mut lines = Vec::new();
+    for (key, label) in [("source", "Source"), ("stamp", "Stamp")] {
+        if let Some(v) = output.get(key) {
+            let text = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            lines.push(format!("{} {text}", stylize_title(label)));
+        }
+    }
     let caps = output.get("caps_editable").and_then(Value::as_bool);
     if let Some(editable) = caps {
         lines.push(format!(
@@ -450,12 +459,42 @@ pub(super) fn format_power_ceiling(output: &Value) -> Vec<String> {
             None => "N/A".to_string(),
         }
     }
-    vec![
-        format!("  Ceiling (effective): {}", watts(output, "ceiling_watt")),
+    let unbounded = output
+        .get("unbounded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ceiling = if unbounded && output.get("ceiling_watt").and_then(Value::as_f64).is_none() {
+        "unbounded (no numeric ceiling; sentinel row)".to_string()
+    } else {
+        watts(output, "ceiling_watt")
+    };
+    let mut lines = vec![
+        format!("  Ceiling (effective): {ceiling}"),
         format!("  Requested TGP: {}", watts(output, "requested_watt")),
         format!("  D-Notifier Cap: {}", watts(output, "dnotify_watt")),
         format!("  Default TGP: {}", watts(output, "default_watt")),
-    ]
+    ];
+    let index = match output.get("policy_index") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Null) | None => "unknown".to_string(),
+        Some(other) => other.to_string(),
+    };
+    let source = output
+        .get("policy_index_source")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let identity = output
+        .get("policy_identity")
+        .and_then(Value::as_str)
+        .map(|s| format!(" identity {s}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "  Policy row: {index} (source {source}){identity} — unbounded={unbounded}"
+    ));
+    if let Some(note) = output.get("ceiling_note").and_then(Value::as_str) {
+        lines.push(format!("  note: {note}"));
+    }
+    lines
 }
 
 /// Human output for `get-power-command`: one ExtendedLimits power-command
@@ -4144,6 +4183,13 @@ fn format_value_block_with_context(value: &Value, indent: usize, context: &str) 
                     // `performance_decrease` is the serde form of nvapi-rs's
                     // `PerformanceDecreaseReason` bitflags struct (`{"bits": N}`);
                     // decode the bitmask to friendly reason text.
+                    Value::Null if key == "performance_decrease" => {
+                        lines.push(format!(
+                            "{}{}: unavailable",
+                            indent_spaces(indent),
+                            nvoc_cli_common::color::stylize_title("Performance Decrease")
+                        ));
+                    }
                     Value::Object(_) if key == "performance_decrease" => {
                         lines.extend(format_performance_decrease(indent, value));
                     }
@@ -5063,17 +5109,15 @@ fn format_perf_block(indent: usize, object: &serde_json::Map<String, Value>) -> 
     ));
 
     if let Some(unknown) = object.get("unknown").and_then(Value::as_u64) {
-        let load_text = match unknown {
-            1 => "Load".to_string(),
-            3 => "Low Clock".to_string(),
-            7 => "Idle".to_string(),
-            other => format!("{other} (raw)"),
-        };
+        // The raw +0x18 word has conflicting interpretations (load-level
+        // enum 1/3/7 vs active-policy bitmask) and live idle reads 1, so it
+        // is displayed raw with a provenance note instead of as "Load".
+        let state_text = format!("{unknown} (raw; load-level vs active-bits semantics unverified)");
         lines.push(format!(
             "{}{}: {}",
             indent_spaces(indent),
-            nvoc_cli_common::color::stylize_title("Load Level"),
-            nvoc_cli_common::color::stylize(&load_text, false)
+            nvoc_cli_common::color::stylize_title("Policy State Raw"),
+            nvoc_cli_common::color::stylize(&state_text, false)
         ));
     }
 
@@ -5388,6 +5432,20 @@ pub(super) fn format_thermal_channels(output: &Value) -> Vec<String> {
                     "  {}: {}",
                     nvoc_cli_common::color::stylize_title("Blackwell hotspot register"),
                     nvoc_cli_common::color::stylize(&format_measurement(temp, "C"), false)
+                ));
+            } else if let Some(error) = views.get("blackwell_hotspot_error").and_then(Value::as_str)
+            {
+                let hint = if error.contains("NVAPI_ERROR") {
+                    "; the register lane requires an elevated (admin) process"
+                } else if error.contains("out of range") {
+                    "; the register reported a poison/absent-sensor sentinel (e.g. 0xBADF****) or invalid reading — not a temperature"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  {}: {}",
+                    nvoc_cli_common::color::stylize_title("Blackwell hotspot register"),
+                    nvoc_cli_common::color::stylize(&format!("unavailable ({error}){hint}"), false)
                 ));
             }
         }
@@ -6442,8 +6500,7 @@ mod tests {
     fn human_output_decodes_perf_bitset() {
         nvoc_cli_common::color::init(true);
         // On the native get-status path serde renders PerfFlags as `{"bits": N}`;
-        // perf.unknown is a load-level indicator (7 = idle). Both must be decoded,
-        // not shown as raw ints.
+        // perf.unknown is an unresolved raw state word (do not claim Idle/Load).
         let output = json!({
             "perf": { "unknown": 7, "limits": { "bits": 16 } }
         });
@@ -6451,7 +6508,12 @@ mod tests {
         let rendered = render_command_output(Command::GetStatus, &output).join("\n");
 
         assert!(rendered.contains("Limits: No Load"));
-        assert!(rendered.contains("Load Level: Idle"));
+        assert!(
+            rendered.contains(
+                "Policy State Raw: 7 (raw; load-level vs active-bits semantics unverified)"
+            )
+        );
+        assert!(!rendered.contains("Load Level:"));
         // Raw-int rendering is gone.
         assert!(!rendered.contains("Bits: 16"));
         assert!(!rendered.contains("Unknown"));
@@ -6468,7 +6530,7 @@ mod tests {
         )
         .join("\n");
         assert!(rendered_obj.contains("Limits: Power, Temperature"));
-        assert!(rendered_obj.contains("Load Level: Load"));
+        assert!(rendered_obj.contains("Policy State Raw: 1 (raw;"));
 
         let rendered_raw = render_command_output(
             Command::GetStatus,

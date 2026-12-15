@@ -920,10 +920,11 @@ fn nvapi_raw_payload_probe() {
         }
 
         // 5. NV_GPU_CLIENT_POWER_POLICIES — try V1 version magic (V2 returned
-        //    -9 here). V1 returns min/def/max in MILLIWATTS (absolute watts),
-        //    the prime candidate for GPU-Z's "Board Power Draw" readouts. The FFI
-        //    symbol is typed V2, but the version magic selects layout — allocate
-        //    a V2-sized buffer, stamp V1 magic, read back as V1 fields.
+        //    -9 here). The fields are percentage-of-TDP in units of 1/1000 %
+        //    (Percentage1000 in nvapi-rs; xOCD's 125% <-> 125000 raw agrees);
+        //    an older probe comment calling them milliwatts was speculative.
+        //    The FFI symbol is typed V2, but the version magic selects layout —
+        //    allocate a V2-sized buffer, stamp V1 magic, read back V1 fields.
         {
             let mut pinfo = std::mem::zeroed::<pw::NV_GPU_CLIENT_POWER_POLICIES_INFO>();
             *pinfo.nvapi_version_mut() =

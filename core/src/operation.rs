@@ -36,6 +36,144 @@ fn nvapi_clock_domain_to_nvml(
 }
 use nvml_wrapper::enums::device::FanControlPolicy;
 
+/// Environment escape hatch for the GB10/GB20B default-deny write gate.
+///
+/// Unverified mutating operations are refused on a GB10/GB20B integrated SoC
+/// unless this variable is set to an explicit truthy value (`1`, `true`,
+/// `yes`, or `on`). It exists only as a deliberate, documented debugging
+/// override; the SoC PMU/clock tree is fragile (RM 0x20809018 halts the PMU
+/// with Xid 62 and needs a host reboot).
+pub const GB10_ALLOW_UNVERIFIED_WRITES_ENV: &str = "NVOC_GB10_ALLOW_UNVERIFIED_WRITES";
+
+fn gb10_flag_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn gb10_unverified_write_escape_enabled() -> bool {
+    std::env::var(GB10_ALLOW_UNVERIFIED_WRITES_ENV)
+        .ok()
+        .is_some_and(|value| gb10_flag_enabled(Some(&value)))
+}
+
+/// Mutating operations allowed through the GB10 SoC default-deny gate.
+///
+/// * `SetNvapiPowerChannelValue` — the power-channel index write
+///   (`set-pwr-cur-limit` compact lane, keyed by the unique info-table index);
+///   live-verified on GB10 (SET mask `1<<index`, readback, restore).
+/// * Existing clk-domain controls already guarded in nvapi-rs
+///   (`set_clk_domain_offset` and the TopRels/subdomain ratio SETs all refuse
+///   GB10 with `NotSupported`): letting them reach their own guard preserves
+///   the specific refusal/readback semantics.
+fn gb10_soc_write_allowed(operation: OperationKind) -> bool {
+    matches!(
+        operation,
+        OperationKind::SetNvapiPowerChannelValue
+            | OperationKind::SetNvapiClkDomainOffset
+            | OperationKind::SetNvapiTopRelsRatio
+            | OperationKind::ResetTopRelsRatioToDefault
+            | OperationKind::SetTopRelsRatioSlotRaw
+            | OperationKind::SetSubdomainFreqRatio
+            | OperationKind::ResetSubdomainFreqRatio
+    )
+}
+
+/// Pure GB10/GB20B SoC target classification from gathered identity facts.
+///
+/// `nvapi_is_gb10_soc` is nvapi-rs's fail-closed per-handle classifier
+/// (`Some(true)` also covers identity-unknown). `nvapi_identity` is the
+/// `(name, codename)` pair when readable; `nvml_name` is the NVML product
+/// name used when no NVAPI target is available.
+fn classify_gb10_soc_target(
+    nvapi_is_gb10_soc: Option<bool>,
+    nvapi_identity: Option<(&str, &str)>,
+    nvml_name: Option<&str>,
+) -> bool {
+    if nvapi_is_gb10_soc == Some(true) {
+        return true;
+    }
+    if let Some((name, codename)) = nvapi_identity
+        && super::gpu_type::is_gb10_soc_identity(name, codename)
+    {
+        return true;
+    }
+    nvapi_is_gb10_soc.is_none()
+        && nvml_name.is_some_and(|name| super::gpu_type::is_gb10_soc_identity(name, ""))
+}
+
+fn target_is_gb10_soc(target: &GpuTarget<'_>) -> bool {
+    let nvapi = target.nvapi().ok();
+    let nvapi_soc = nvapi.map(|gpu| gpu.inner().is_gb10_soc());
+    if nvapi_soc == Some(true) {
+        return true;
+    }
+    let nvapi_identity = if nvapi_soc.is_some() {
+        nvapi
+            .and_then(|gpu| gpu.info().ok())
+            .map(|info| (info.name, info.codename))
+    } else {
+        None
+    };
+    let nvml_name = if nvapi_soc.is_none() {
+        target
+            .nvml()
+            .ok()
+            .and_then(|nvml| low_nvml::query_nvml_name(nvml, target.id.0))
+    } else {
+        None
+    };
+    classify_gb10_soc_target(
+        nvapi_soc,
+        nvapi_identity
+            .as_ref()
+            .map(|(name, codename)| (name.as_str(), codename.as_str())),
+        nvml_name.as_deref(),
+    )
+}
+
+/// Default-deny mutating operations on a GB10/GB20B integrated SoC unless the
+/// operation is explicitly qualified (`gb10_soc_write_allowed`) or the
+/// documented env escape hatch is set. Read-only operations pass untouched.
+fn gb10_soc_write_denial(
+    operation: OperationKind,
+    target_is_soc: bool,
+    escape_enabled: bool,
+) -> Result<(), Error> {
+    if !operation.is_nvapi_write()
+        || gb10_soc_write_allowed(operation)
+        || !target_is_soc
+        || escape_enabled
+    {
+        return Ok(());
+    }
+    Err(Error::Custom(format!(
+        "refused: {operation:?} is not qualified for writes on a GB10/GB20B integrated SoC — \
+         the SoC PMU/clock tree is fragile (the counter-measure path RM 0x20809018 halts the PMU \
+         with Xid 62 and requires a host reboot) and this mutating operation has not been verified \
+         on GB10. Read-only operations remain available. Qualified GB10 writes are the \
+         power-channel index write (set-pwr-cur-limit compact lane) and clk-domain controls that \
+         enforce their own GB10 refusal. Set {GB10_ALLOW_UNVERIFIED_WRITES_ENV}=1 to deliberately \
+         override this gate (only if you accept the risk of an unrecoverable GPU reset)."
+    )))
+}
+
+/// Enforce the GB10/GB20B write-qualification gate for one operation on one
+/// target. Read-only operations and allow-listed qualified writes pass.
+fn enforce_gb10_write_gate(target: &GpuTarget<'_>, operation: OperationKind) -> Result<(), Error> {
+    if operation.is_nvapi_write() && !gb10_soc_write_allowed(operation) {
+        gb10_soc_write_denial(
+            operation,
+            target_is_gb10_soc(target),
+            gb10_unverified_write_escape_enabled(),
+        )?;
+    }
+    Ok(())
+}
+
 pub trait GpuOperation {
     type Output;
 
@@ -48,6 +186,10 @@ pub fn run<O: GpuOperation>(
     op: O,
 ) -> Result<OperationReport<O::Output>, Error> {
     let operation = op.kind();
+    // GB10/GB20B SoC write qualification default-deny: refuse unverified
+    // mutating operations BEFORE the GC6 pre-wake or any driver call, so an
+    // unqualified write cannot disturb the fragile SoC PMU/clock tree.
+    enforce_gb10_write_gate(target, operation)?;
     // Pre-wake the dGPU before NVAPI write ops. 610+ mobile drivers aggressively
     // enter GC6/GCOFF at idle (5-20s), making NVAPI writes fail with
     // GpuNotPowered (-220). force_gc6_exit independently wakes a GCOFF'd dGPU
@@ -444,9 +586,10 @@ impl GpuOperation for ResetFanCurve {
 /// NOT_SUPPORTED).
 ///
 /// Chain: control-block rewrite (bit0=0) on every present cooler, then the
-/// 0x214AC policy-block reset as a harmless best-effort cleanup of
-/// curve-slot state. Callers keep the public RestoreCoolerSettings fallback
-/// for legacy drivers (R391 rejects the NDA family outright — GT730).
+/// 0x214AC policy-block reset of curve-slot state (propagated on failure —
+/// never silently dropped). Callers keep the public RestoreCoolerSettings
+/// fallback for legacy drivers (R391 rejects the NDA family outright —
+/// GT730).
 #[derive(Clone, Copy, Debug)]
 pub struct ResetNvapiFanControl;
 
@@ -494,9 +637,10 @@ impl GpuOperation for ResetNvapiFanControl {
                 )
             }))
             .map_err(Error::from)?;
-        // Best-effort: also clear curve-slot state in the 0x214AC block
-        // (no-op on stock, accepted rc=0 everywhere observed).
-        let _ = gpu.inner().reset_fan_curve(0);
+        // Also clear curve-slot state in the 0x214AC block. This is a real
+        // write (accepted rc=0 everywhere observed); a failure must not be
+        // swallowed while the receipt still claims applied:true (G17).
+        gpu.inner().reset_fan_curve(0).map_err(Error::from)?;
         Ok(())
     }
 }
@@ -615,6 +759,8 @@ impl GpuOperation for QueryNvapiFanPolicyInfo {
                     flags: e.flags,
                 })
                 .collect(),
+            supported: i.supported,
+            reason: i.reason,
         }))
     }
 }
@@ -1500,7 +1646,12 @@ impl GpuOperation for OemOcScanner {
     type Output = ();
 
     fn kind(&self) -> OperationKind {
-        OperationKind::OemOcScanner
+        match self.action {
+            OemOcScannerAction::Status => OperationKind::QueryOemOcScannerStatus,
+            OemOcScannerAction::Start | OemOcScannerAction::Stop | OemOcScannerAction::Revert => {
+                OperationKind::OemOcScanner
+            }
+        }
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
@@ -1800,28 +1951,38 @@ impl GpuOperation for QueryNvapiVfeTables {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let gpu = target.nvapi()?;
+        // Query all four tables independently via the partial-result snapshot,
+        // preserving per-table stamps/errors instead of aborting with `?`.
+        let snap = target.nvapi()?.vfe_tables();
         Ok(VfeTablesState {
-            var_info: gpu.vfe_var_info()?,
-            var_control: gpu.vfe_var_control()?,
-            equ_info: gpu.vfe_equ_info()?,
-            equ_control: gpu.vfe_equ_control()?,
+            var_info: snap.var_info,
+            var_control: snap.var_control,
+            equ_info: snap.equ_info,
+            equ_control: snap.equ_control,
+            var_info_error: snap.var_info_error,
+            var_control_error: snap.var_control_error,
+            equ_info_error: snap.equ_info_error,
+            equ_control_error: snap.equ_control_error,
         })
     }
 }
 
 /// One typed PerfVfeVar write — snapshot → patch → SET → converge → rollback
-/// (mVolt+ protocol). `index` picks the 88-byte variable record, `dword` the
-/// 4-byte word within it (0..21, payload starts at word 1). The writable
-/// surface spans every policy the VFE engine consumes (voltage walls, power
-/// and current limits, offset ranges, Speedo calibrations) — consult
-/// `get-vfe-tables` for entry semantics; non-writable fields are reported
-/// honestly via the converge-readback failure.
+/// (mVolt+ protocol). `index` picks the variable record, `dword` the 4-byte
+/// word within it (1..=21; word 0 is the record type tag and is NOT writable
+/// as payload). This is an EXPERIMENTAL, crash-documented lane (blind VFE
+/// perturbation has caused kernel deadlocks) and requires the caller's
+/// explicit `experimental` opt-in; the library additionally enforces the
+/// boost-0% and identity preconditions and fails closed where they cannot be
+/// established (e.g. GB10). Non-writable fields are reported honestly via the
+/// converge-readback failure.
 #[derive(Clone, Copy, Debug)]
 pub struct SetNvapiVfeVarEntry {
     pub index: usize,
     pub dword: usize,
     pub value: u32,
+    /// Explicit opt-in for the experimental VFE write lane.
+    pub experimental: bool,
 }
 
 impl GpuOperation for SetNvapiVfeVarEntry {
@@ -1832,6 +1993,20 @@ impl GpuOperation for SetNvapiVfeVarEntry {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        if !self.experimental {
+            return Err(Error::Custom(
+                "set-vfe-var is an experimental, crash-documented VFE write lane; \
+                 pass --experimental to opt in"
+                    .into(),
+            ));
+        }
+        if self.dword == 0 || self.dword > 21 {
+            return Err(Error::Custom(format!(
+                "VFE variable dword {} out of range: payload occupies dwords 1..=21 \
+                 (dword 0 is the record type tag and is not writable)",
+                self.dword
+            )));
+        }
         let old = target
             .nvapi()?
             .set_vfe_var_entry(self.index, self.dword, self.value)?;
@@ -1931,9 +2106,9 @@ fn poison_write_gate(target: &GpuTarget<'_>, force: bool) -> Result<(), Error> {
 /// control table through the compact core (NDA GET 0x8B3E7343 / SET 0xAFFC2279,
 /// stamp 0x0001_0A4C): mask-scoped RMW (mask = 1<<index, so OCP rows are never
 /// touched), clamp to the driver window, readback, rollback. `policy_index`
-/// selects the entry (use [`QueryNvapiTgpWattRange`]); if None, defaults to
-/// index 2 like the ref tool. Pre-Ampere GPUs are refused unless `force` is
-/// set (see [`poison_write_gate`]).
+/// selects the entry (use [`QueryNvapiTgpWattRange`]); if None, resolve the
+/// driver-reported target index from the TGP range (no hardcoded index 2).
+/// Pre-Ampere GPUs are refused unless `force` is set (see [`poison_write_gate`]).
 #[derive(Clone, Debug)]
 pub struct SetNvapiTgpWatt {
     pub watts: u32,
@@ -1950,11 +2125,31 @@ impl GpuOperation for SetNvapiTgpWatt {
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
         poison_write_gate(target, self.force)?;
-        let idx = self.policy_index.unwrap_or(2);
-        target
-            .nvapi()?
-            .set_tgp_watt(self.watts, idx)
-            .map_err(Error::from)
+        let gpu = target.nvapi()?;
+        let idx = match self.policy_index {
+            Some(idx) => idx,
+            None => {
+                let range = gpu
+                    .tgp_watt_range()
+                    .map_err(Error::from)?
+                    .ok_or_else(|| {
+                        Error::Custom(
+                            "TGP/watt range is unavailable on this GPU/driver; pass --policy-index explicitly"
+                                .into(),
+                        )
+                    })?;
+                if !range.has_known_policy_index() {
+                    return Err(Error::Custom(format!(
+                        "TGP/watt policy row index is unknown on this GPU/driver \
+                         (source={}, raw_row_offset={:?}); pass --policy-index explicitly",
+                        tgp_policy_index_source_label(range.policy_index_source),
+                        range.raw_row_offset
+                    )));
+                }
+                range.policy_index
+            }
+        };
+        gpu.set_tgp_watt(self.watts, idx).map_err(Error::from)
     }
 }
 
@@ -2078,8 +2273,15 @@ impl GpuOperation for ResetNvapiTgpWatt {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let idx = self.policy_index.unwrap_or(2);
-        target.nvapi()?.reset_tgp_watt(idx).map_err(Error::from)
+        let gpu = target.nvapi()?;
+        let idx = match self.policy_index {
+            Some(idx) => idx,
+            None => match gpu.tgp_watt_range().map_err(Error::from)? {
+                Some(range) if range.has_known_policy_index() => range.policy_index,
+                Some(_) | None => return Ok(None),
+            },
+        };
+        gpu.reset_tgp_watt(idx).map_err(Error::from)
     }
 }
 
@@ -2088,14 +2290,39 @@ impl GpuOperation for ResetNvapiTgpWatt {
 #[derive(Clone, Debug, Default)]
 pub struct QueryNvapiTgpWattRange;
 
+/// Stable label for the policy-index provenance reported by nvapi-rs.
+fn tgp_policy_index_source_label(source: ::nvapi::TgpPolicyIndexSource) -> &'static str {
+    use ::nvapi::TgpPolicyIndexSource;
+    match source {
+        TgpPolicyIndexSource::DriverActive => "driver_active",
+        TgpPolicyIndexSource::ScannedPolicyRow => "scanned_policy_row",
+        TgpPolicyIndexSource::UnindexedPatternScan => "unindexed_pattern_scan",
+        TgpPolicyIndexSource::Unavailable => "unavailable",
+    }
+}
+
 /// TGP-watts range result (all values in **watts**, derived from the NDA
 /// milliwatt struct for ergonomic CLI output).
 #[derive(Clone, Debug)]
 pub struct TgpWattRangeInfo {
+    /// Selected policy-table row index. When `policy_index_known` is false this
+    /// is nvapi-rs's `TGP_POLICY_INDEX_UNKNOWN` sentinel (`usize::MAX`) — do
+    /// not use it as a write target; pass an explicit `--policy-index`.
     pub policy_index: usize,
+    /// Whether `policy_index` names an actual policy-table entry.
+    pub policy_index_known: bool,
+    /// Provenance of `policy_index`: `"driver_active"`, `"scanned_policy_row"`,
+    /// `"unindexed_pattern_scan"`, or `"unavailable"`.
+    pub policy_index_source: &'static str,
+    /// Raw GetInfo buffer byte offset of the decoded triplet when the
+    /// small-stamp pattern-scan fallback was used.
+    pub raw_row_offset: Option<usize>,
     pub min_watt: Option<f64>,
     pub default_watt: Option<f64>,
     pub max_watt: Option<f64>,
+    /// True when the selected row carries the unbounded sentinel (no real
+    /// numeric ceiling; max_watt is None by design).
+    pub unbounded: bool,
 }
 
 impl GpuOperation for QueryNvapiTgpWattRange {
@@ -2112,9 +2339,13 @@ impl GpuOperation for QueryNvapiTgpWattRange {
             .map_err(Error::from)?
             .map(|r| TgpWattRangeInfo {
                 policy_index: r.policy_index,
+                policy_index_known: r.has_known_policy_index(),
+                policy_index_source: tgp_policy_index_source_label(r.policy_index_source),
+                raw_row_offset: r.raw_row_offset,
                 min_watt: r.min_mw.map(|mw| mw as f64 / 1000.0),
                 default_watt: r.default_mw.map(|mw| mw as f64 / 1000.0),
                 max_watt: r.max_mw.map(|mw| mw as f64 / 1000.0),
+                unbounded: r.unbounded,
             }))
     }
 }
@@ -2179,8 +2410,22 @@ impl GpuOperation for QueryNvapiPowerCeiling {
         let status = gpu.tgp_watt_status().map_err(Error::from)?;
         let dnotify = gpu.dnotify_info().map_err(Error::from)?;
         // The private family is all-or-nothing: no range ⇒ no ceiling surface.
-        let (policy_index, default_watt) = match range {
-            Some(r) => (r.policy_index, r.default_mw.map(|mw| mw as f64 / 1000.0)),
+        let (
+            policy_index,
+            policy_index_known,
+            policy_index_source,
+            raw_row_offset,
+            default_watt,
+            unbounded,
+        ) = match range {
+            Some(r) => (
+                r.policy_index,
+                r.has_known_policy_index(),
+                tgp_policy_index_source_label(r.policy_index_source),
+                r.raw_row_offset,
+                r.default_mw.map(|mw| mw as f64 / 1000.0),
+                r.unbounded,
+            ),
             None => return Ok(None),
         };
         // tgp_watt_status resolves its own policy index; trust it when it
@@ -2199,10 +2444,14 @@ impl GpuOperation for QueryNvapiPowerCeiling {
             .reduce(f64::min);
         Ok(Some(PowerCeilingInfo {
             policy_index,
+            policy_index_known,
+            policy_index_source,
+            raw_row_offset,
             default_watt,
             requested_watt,
             dnotify_watt,
             ceiling_watt,
+            unbounded,
         }))
     }
 }
@@ -2333,7 +2582,7 @@ pub struct NvapiVoltRailSlotApplied {
     pub min_hold_uV: i32,
 }
 
-/// Write one melonVolt payload slot (0..6) of a volt-rail control entry.
+/// Write one melonVolt payload slot (0..3) of a volt-rail control entry.
 ///
 /// Slot semantics pinned on Tesla P100 / 582.41 (slot-probe, live diff):
 /// slot 0 = µV operating offset ([`SetNvapiVoltRailOffset`]); slot 2 =
@@ -2342,10 +2591,9 @@ pub struct NvapiVoltRailSlotApplied {
 /// retained-but-quiet firmware-opaque dwords. Same snapshot → patch →
 /// SET → readback protocol as the offset path.
 ///
-/// Slots 4/5 are honored as-is per user choice (2026-10-06): no known use,
-/// and a -300 write crashed the driver on 4060 Laptop / 610 (-100..-200
-/// observed safe) — the crash matrix lives in the CLI help, the gate does
-/// not second-guess the caller.
+/// Slots 4/5 are crash-documented: a -300 write crashed the driver on 4060
+/// Laptop / 610. nvapi-rs refuses slots >= 4 unconditionally (F120), so the
+/// library never forwards them to the driver.
 #[derive(Clone, Copy, Debug)]
 #[allow(non_snake_case)] // uV suffix matches the nvapi-rs field naming
 pub struct SetNvapiVoltRailSlot {
@@ -2363,9 +2611,9 @@ impl GpuOperation for SetNvapiVoltRailSlot {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        if self.slot > 5 {
+        if self.slot > 3 {
             return Err(Error::Custom(format!(
-                "volt-rail slot {} out of range (melonVolt payload is 0..6)",
+                "volt-rail slot {} out of range (writable melonVolt payload slots are 0..3; slots 4/5 are crash-documented and refused)",
                 self.slot
             )));
         }
@@ -2421,13 +2669,13 @@ impl GpuOperation for SetNvapiVoltRailSlot {
 /// Reset volt-rail payload slots back to 0 (stock: payload offsets are
 /// deltas from the driver baseline, so 0 = factory). Default resets the
 /// mapped writable slots 0..3 (µV offset, VBIOS wall offset, VRM max wall
-/// offset, VMIN/min-hold offset); `slot` narrows it to one slot — 4/5 are
-/// honored as-is per user choice (no known use; -300 crashed 4060L/610,
-/// -100..-200 observed safe).
+/// offset, VMIN/min-hold offset); `slot` narrows it to one slot. Slots 4/5
+/// are crash-documented (a -300 write crashed 4060L/610) and refused by
+/// nvapi-rs, so this layer rejects them too.
 #[derive(Clone, Copy, Debug)]
 pub struct ResetNvapiVoltRailLimit {
     pub rail_bit: u32,
-    /// `None` = reset the mapped slots 0..3; `Some(n)` = only slot n (0..5).
+    /// `None` = reset the mapped slots 0..3; `Some(n)` = only slot n (0..3).
     pub slot: Option<usize>,
     pub expected_type: Option<u32>,
 }
@@ -2472,9 +2720,9 @@ impl GpuOperation for ResetNvapiVoltRailLimit {
         }
         let slots: Vec<usize> = match self.slot {
             Some(slot) => {
-                if slot > 5 {
+                if slot > 3 {
                     return Err(Error::Custom(format!(
-                        "volt-rail slot {} out of range (melonVolt payload is 0..6)",
+                        "volt-rail slot {} out of range (writable melonVolt payload slots are 0..3; slots 4/5 are crash-documented and refused)",
                         slot
                     )));
                 }
@@ -2489,14 +2737,13 @@ impl GpuOperation for ResetNvapiVoltRailLimit {
                 resets.push(VoltRailSlotReset { slot, previous });
                 continue;
             }
-            let applied = gpu
+            let _applied = gpu
                 .set_volt_rail_slot(self.rail_bit, slot, 0)
                 .map_err(Error::from)?
                 .ok_or_else(|| Error::Custom("volt-rails family vanished between reads".into()))?;
-            resets.push(VoltRailSlotReset {
-                slot,
-                previous: applied,
-            });
+            // Report the pre-reset offset, not the retained post-SET value
+            // (which is 0 by construction) — F122.
+            resets.push(VoltRailSlotReset { slot, previous });
         }
         // Post-reset walls for the record (0 = driver hasn't refreshed).
         let status = gpu.volt_rails().map_err(Error::from)?.and_then(|r| {
@@ -3031,6 +3278,9 @@ pub struct RegisterThermalViews {
     /// Blackwell+ register hotspot fallback (°C); `None` off-Blackwell or
     /// when the register reports the absent-sensor sentinels (0/255).
     pub blackwell_hotspot_c: Option<u32>,
+    /// Driver error from the RegisterOp hotspot read (permission/poison/
+    /// unsupported) — surfaced instead of being swallowed by `.ok()`.
+    pub blackwell_hotspot_error: Option<String>,
 }
 
 pub struct QueryNvapiRegisterThermals;
@@ -3058,12 +3308,20 @@ impl GpuOperation for QueryNvapiRegisterThermals {
 
         // LACT gates the register hotspot on Blackwell+ (arch >= Blackwell);
         // generation classification reuses the project-canonical GpuType.
-        let blackwell_hotspot_c = match QueryGpuInfo.run(target) {
+        // Surface RegisterOp errors (permission/poison/not-supported) instead
+        // of `.ok()`-swallowing them.
+        let (blackwell_hotspot_c, blackwell_hotspot_error) = match QueryGpuInfo.run(target) {
             Ok(info) => match fetch_gpu_type(&info) {
-                Ok(gpu_type) if gpu_type.is_blackwell() => gpu.blackwell_hotspot_register_c().ok(),
-                _ => None,
+                Ok(gpu_type) if gpu_type.is_blackwell() => {
+                    match gpu.blackwell_hotspot_register_c() {
+                        Ok(v) => (Some(v), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    }
+                }
+                Ok(_) => (None, None),
+                Err(e) => (None, Some(e.to_string())),
             },
-            Err(_) => None,
+            Err(e) => (None, Some(e.to_string())),
         };
 
         Ok(RegisterThermalViews {
@@ -3071,6 +3329,7 @@ impl GpuOperation for QueryNvapiRegisterThermals {
             vram_chips,
             vram_chip_error,
             blackwell_hotspot_c,
+            blackwell_hotspot_error,
         })
     }
 }
@@ -3686,6 +3945,115 @@ impl GpuOperation for QueryNvapiClkDomains {
     }
 }
 
+/// Runtime ClkDomains slot resolution result (xOCD annotation).
+#[derive(Clone, Copy, Debug)]
+pub struct ClkDomainFieldSlotsInfo {
+    pub bit: u32,
+    /// Runtime record type byte (0x0F = Blackwell-family semantics).
+    pub entry_type: u8,
+    /// VALUES[] slot for signed kHz frequency offset under the normal
+    /// (privateId != 0) routed layout; None when not addressable in VALUES[].
+    pub freq_slot: Option<usize>,
+    /// VALUES[] slot for µV voltage demand under the normal routed layout.
+    pub volt_slot: usize,
+    /// Where the mapping came from (`clk_domain_field_slots` or the V1
+    /// record-type fallback).
+    pub source: &'static str,
+    /// privateId == 0 variant slots (never auto-detected).
+    pub freq_slot_private_id_zero: Option<usize>,
+    pub volt_slot_private_id_zero: Option<usize>,
+    /// Always false: resolving privateId requires the 0x57B5A5DF routing
+    /// table; callers must report the ambiguity or take an explicit slot.
+    pub private_id_zero_auto_detected: bool,
+    /// Human-readable caveat describing the assumed routed map.
+    pub ambiguity_note: Option<&'static str>,
+}
+
+/// Resolve one ClkDomains record's runtime type and xOCD semantic slot pair
+/// (type 0x0F → freq=VALUES[2], volt=VALUES[4]; other types → 0/1). The
+/// privateId==0 shifted map is reported alongside but not auto-detected.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiClkDomainFieldSlots {
+    pub domain_bit: u32,
+}
+
+impl GpuOperation for QueryNvapiClkDomainFieldSlots {
+    type Output = Option<ClkDomainFieldSlotsInfo>;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiClkDomainFieldSlots
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let gpu = target.nvapi()?;
+        let control = gpu.clk_domains_control().map_err(Error::from)?;
+        let Some(control) = control else {
+            return Ok(None);
+        };
+        let control_type = control
+            .entries
+            .iter()
+            .find(|e| e.bit == self.domain_bit)
+            .map(|e| e.entry_type);
+        let Some(control_type) = control_type else {
+            return Ok(None);
+        };
+        let (entry_type, freq_slot, volt_slot, pid0_freq, pid0_volt, source) =
+            match gpu.inner().clk_domain_field_slots_info(self.domain_bit) {
+                Ok(info) => (
+                    info.record_type,
+                    info.freq_slot,
+                    info.volt_slot,
+                    info.freq_slot_private_id_zero,
+                    info.volt_slot_private_id_zero,
+                    "clk_domain_field_slots",
+                ),
+                Err(::nvapi::Error::Nvapi(ne))
+                    if matches!(
+                        ne.status,
+                        ::nvapi::Status::NotSupported
+                            | ::nvapi::Status::NoImplementation
+                            | ::nvapi::Status::IncompatibleStructVersion
+                    ) =>
+                {
+                    // V1/legacy fallback uses the control record type. V1
+                    // writes offset via its own fixed field, but the semantic
+                    // labels still need a slot pair for value parsing.
+                    let (f, v) = if control_type == 0x0F {
+                        (Some(2), 4)
+                    } else {
+                        (Some(0), 1)
+                    };
+                    let (pf, pv) = if control_type == 0x0F {
+                        (Some(1), Some(3))
+                    } else {
+                        (None, Some(1))
+                    };
+                    (control_type, f, v, pf, pv, "legacy-v1-record-type-fallback")
+                }
+                Err(::nvapi::Error::ArgumentRange(_)) => return Ok(None),
+                Err(e) => return Err(Error::from(e)),
+            };
+        let blackwell = entry_type == 0x0F;
+        let ambiguity_note = if blackwell {
+            "slots resolved from runtime record type 0x0F under the normal route (privateId!=0): freq=VALUES[2], volt=VALUES[4]. The privateId==0 GPC-class layout uses freq=VALUES[1], volt=VALUES[3] and is NOT auto-detected — pass --slot N to target a raw dword explicitly"
+        } else {
+            "slots resolved from runtime record type (non-0x0F) under the normal route (privateId!=0): freq=VALUES[0], volt=VALUES[1]. A privateId==0 layout moves freq to rec+264 (before VALUES[], not addressable via --slot) and is NOT auto-detected — pass --slot N only if the layout was verified"
+        };
+        Ok(Some(ClkDomainFieldSlotsInfo {
+            bit: self.domain_bit,
+            entry_type,
+            freq_slot,
+            volt_slot,
+            source,
+            freq_slot_private_id_zero: pid0_freq,
+            volt_slot_private_id_zero: pid0_volt,
+            private_id_zero_auto_detected: false,
+            ambiguity_note: Some(ambiguity_note),
+        }))
+    }
+}
+
 /// Detailed single-domain measure (private MEASURE_FREQ) — frequency plus
 /// the second sample's raw {counter, timestamp, extra} and the accepted
 /// protocol form (V1 0x10020 / V2 0x20020).
@@ -3914,22 +4282,11 @@ impl GpuOperation for QueryNvapiPmgrVoltageArbiter {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        use ::nvapi::sys::gpu::power::undocumented::NV_PMGR_VOLTAGE_ARBITER_VALUES;
-        use ::nvapi::sys::nvapi::NvVersion;
-        use ::nvapi::sys::nvapi::VersionedStructField;
-
-        let handle = *target.nvapi()?.inner().handle();
-        let mut values = unsafe { std::mem::zeroed::<NV_PMGR_VOLTAGE_ARBITER_VALUES>() };
-        *values.nvapi_version_mut() = NvVersion::with_version(0x20030);
-        let status = unsafe {
-            ::nvapi::sys::api::NvAPI_GPU_GetPMGRVoltageRequestArbiterValues(handle, &mut values)
-        };
-        if status == 0 {
-            Ok(PmgrArbiterProbe::Values(values.values))
-        } else {
-            Ok(PmgrArbiterProbe::Unsupported {
-                status_code: status,
-            })
+        match target.nvapi()?.inner().pmgr_voltage_arbiter() {
+            Ok(values) => Ok(PmgrArbiterProbe::Values(values)),
+            Err(e) => Ok(PmgrArbiterProbe::Unsupported {
+                status_code: e.raw_status.unwrap_or_else(|| e.status.raw()),
+            }),
         }
     }
 }
@@ -4102,11 +4459,17 @@ impl GpuOperation for QueryNvapiClkDomainFreqsBatch {
         // must use the per-domain V1/V2 measure: an unsupported V3 batch
         // there stalls the clock-measurement path and marks the GPU lost
         // (live T10 ERR!; the per-domain path reads gpc fine).
-        let allow_batch = gpu
-            .info()
-            .ok()
-            .and_then(|info| fetch_gpu_type(&info).ok())
-            .is_some_and(|gpu_type| gpu_type.supports_clk_measure_batch());
+        let allow_batch = !gpu.inner().is_gb10_soc()
+            && gpu.info().ok().is_some_and(|info| {
+                // Explicit SoC guard in addition to GpuType: GB10/GB20B must
+                // never take the V3 counter-measure batch path (PMU halt hazard).
+                // `is_gb10_soc()` above is nvapi-rs's fail-closed identity gate
+                // (Unknown → treated as SoC); this name/codename check is the
+                // core-side belt-and-braces guard.
+                !super::gpu_type::is_gb10_soc_identity(&info.name, &info.codename)
+                    && fetch_gpu_type(&info)
+                        .is_ok_and(|gpu_type| gpu_type.supports_clk_measure_batch())
+            });
         gpu.clk_domain_freqs_batch(&self.domains, allow_batch)
             .map_err(Error::from)
     }
@@ -4211,7 +4574,11 @@ impl GpuOperation for QueryVbiosImage {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target.nvapi()?.vbios_image().map_err(Error::from)
+        target
+            .nvapi()?
+            .vbios_image_detailed()
+            .map(|image| image.bytes)
+            .map_err(Error::from)
     }
 }
 
@@ -4744,11 +5111,14 @@ impl GpuOperation for QueryNvapiPstates20Private {
 }
 
 /// RMW write of one delta in the private pstates-2.0 table
-/// (SetPstates20Private 0x4C0B519A): GET → locate the (pstate, domain) clock
-/// slot → patch the delta dword → SET → GET verify. `delta` is in the
-/// table's native percent-of-domainMax units. `domain_raw`/`pstate_id` use
-/// the raw ids found by [`QueryNvapiPstates20Private`] (0xFFFF wildcard
-/// matches the first slot with that id).
+/// (SetPstates20Private 0x4C0B519A): GET → locate the exact (pstate, domain)
+/// clock slot → snapshot the pre-write table → patch the delta dword → SET →
+/// GET verify at the echoed stamp tier. `delta` is in the table's native
+/// percent-of-domainMax units. `domain_raw`/`pstate_id` use the raw ids found
+/// by [`QueryNvapiPstates20Private`]; both are matched exactly (no wildcard).
+/// On a readback mismatch or a failed/inconsistent verification GET, the
+/// pre-write snapshot is restored and any rollback failure is surfaced in the
+/// returned error.
 #[derive(Clone, Copy, Debug)]
 pub struct SetNvapiPstates20PrivateDelta {
     pub pstate_id: u32,
@@ -4757,6 +5127,62 @@ pub struct SetNvapiPstates20PrivateDelta {
     /// Extra bits ORed into the flags word at byte@+4 (bit1 = the RM apply
     /// flag the public path sets from NV_GPU_PERF_PSTATES20_INFO bit1).
     pub flags: u32,
+}
+
+fn pstates20_private_u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Locate the delta dword offset for the exact `(pstate_id, domain_raw)`
+/// clock slot in a private pstates-2.0 table. Refuses disabled slots (the
+/// kernel rejects writes to them) and missing slots.
+fn locate_pstates20_private_delta_slot(
+    buf: &[u8],
+    pstate_id: u32,
+    domain_raw: u32,
+) -> Result<usize, Error> {
+    if buf.len() < 20 {
+        return Err(Error::from(format!(
+            "private pstates table too short: {} bytes (need at least the 20-byte header)",
+            buf.len()
+        )));
+    }
+    let num_pstates = pstates20_private_u32_at(buf, 8).min(32);
+    let num_clocks = pstates20_private_u32_at(buf, 12).min(22);
+    let mut hit = None;
+    let mut slot_disabled = false;
+    'outer: for i in 0..num_pstates {
+        let base = 20 + 968 * i as usize;
+        if base + 968 > buf.len() {
+            break;
+        }
+        let pid = pstates20_private_u32_at(buf, base);
+        if pid != pstate_id {
+            continue;
+        }
+        for j in 0..num_clocks {
+            let slot = base + 8 + 44 * j as usize;
+            if pstates20_private_u32_at(buf, slot) == domain_raw {
+                slot_disabled = pstates20_private_u32_at(buf, slot + 8) & 1 == 0;
+                hit = Some(slot + 12);
+                break 'outer;
+            }
+        }
+    }
+    if slot_disabled {
+        return Err(Error::from(format!(
+            "the pstate {} domain {} slot is DISABLED in the private table \
+             (see get-private-legacy-pstates20-freq-domain-info) — the kernel rejects writes to \
+             disabled slots with NVAPI_ERROR",
+            pstate_id, domain_raw
+        )));
+    }
+    hit.ok_or_else(|| {
+        Error::from(format!(
+            "no clock slot with pstate_id={} domain_raw={} in the private pstates table",
+            pstate_id, domain_raw
+        ))
+    })
 }
 
 impl GpuOperation for SetNvapiPstates20PrivateDelta {
@@ -4769,63 +5195,83 @@ impl GpuOperation for SetNvapiPstates20PrivateDelta {
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
         let gpu = target.nvapi()?;
         const STAMP: u32 = 81044;
+        const ACCEPTED_STAMPS: [u32; 2] = [81044, 146840];
+
         let mut buf = gpu.pstates20_private_raw(STAMP).map_err(Error::from)?;
+        if buf.len() < 20 {
+            return Err(Error::from(format!(
+                "private pstates GET returned {} bytes (need at least the 20-byte header)",
+                buf.len()
+            )));
+        }
+        // The driver's echoed stamp at +0 selects the continuation tier
+        // (81044 base or 146840 extended). nvapi-rs validates the echo, but
+        // re-check here so error/provenance strings always name the actual
+        // tier and verification GETs use the same stamp.
+        let echoed_stamp = pstates20_private_u32_at(&buf, 0);
+        if !ACCEPTED_STAMPS.contains(&echoed_stamp) {
+            return Err(Error::from(format!(
+                "private pstates GET echoed unexpected stamp {echoed_stamp} (expected 81044 or 146840)"
+            )));
+        }
+        // Full pre-write snapshot (including original flags word) for rollback
+        // if the driver does not retain the patch or verification fails.
+        let snapshot = buf.clone();
+
         if self.flags != 0 {
             buf[4] |= (self.flags & 0xFF) as u8;
         }
-
-        fn u32_at(b: &[u8], off: usize) -> u32 {
-            u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-        }
-        fn set_u32(b: &mut [u8], off: usize, v: u32) {
-            b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-        }
-
-        let num_pstates = u32_at(&buf, 8).min(32);
-        let num_clocks = u32_at(&buf, 12).min(22);
-        let mut hit = None;
-        let mut slot_disabled = false;
-        'outer: for i in 0..num_pstates {
-            let base = 20 + 968 * i as usize;
-            if base + 968 > buf.len() {
-                break;
-            }
-            let pid = u32_at(&buf, base);
-            if pid != self.pstate_id {
-                continue;
-            }
-            for j in 0..num_clocks {
-                let slot = base + 8 + 44 * j as usize;
-                if u32_at(&buf, slot) == self.domain_raw {
-                    slot_disabled = u32_at(&buf, slot + 8) & 1 == 0;
-                    hit = Some(slot + 12);
-                    break 'outer;
-                }
-            }
-        }
-        if slot_disabled {
-            return Err(Error::from(format!(
-                "the pstate {} domain {} slot is DISABLED in the private table \
-                 (see get-private-legacy-pstates20-freq-domain-info) — the kernel rejects writes to \
-                 disabled slots with NVAPI_ERROR",
-                self.pstate_id, self.domain_raw
-            )));
-        }
-        let off = hit.ok_or_else(|| {
-            Error::from(format!(
-                "no clock slot with pstate_id={} domain_raw={} in the private pstates table",
-                self.pstate_id, self.domain_raw
-            ))
-        })?;
-        set_u32(&mut buf, off, self.delta as u32);
+        let off = locate_pstates20_private_delta_slot(&buf, self.pstate_id, self.domain_raw)?;
+        buf[off..off + 4].copy_from_slice(&(self.delta as u32).to_ne_bytes());
         gpu.set_pstates20_private_raw(&buf).map_err(Error::from)?;
 
-        // Verify via fresh GET.
-        let verify = gpu.pstates20_private_raw(STAMP).map_err(Error::from)?;
-        let got = u32_at(&verify, off) as i32;
+        // Restore the pre-write table on any post-SET verification failure.
+        // A rollback failure is explicitly included in the returned error.
+        let rollback = |reason: String| -> Error {
+            match gpu.set_pstates20_private_raw(&snapshot) {
+                Ok(()) => Error::from(format!(
+                    "{reason}; pre-write snapshot at stamp {echoed_stamp} restored"
+                )),
+                Err(rb) => Error::from(format!(
+                    "{reason}; ROLLBACK FAILED restoring pre-write snapshot at stamp {echoed_stamp}: {rb}"
+                )),
+            }
+        };
+
+        // Verify via a fresh GET at the write's echoed stamp tier.
+        let verify = match gpu.pstates20_private_raw(echoed_stamp) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(rollback(format!(
+                    "private pstates delta write succeeded at echoed stamp {echoed_stamp} \
+                     but the verification GET failed: {e}"
+                )));
+            }
+        };
+        if verify.len() < 4 {
+            return Err(rollback(format!(
+                "private pstates verification GET returned {} bytes (no echoed stamp)",
+                verify.len()
+            )));
+        }
+        let verify_stamp = pstates20_private_u32_at(&verify, 0);
+        if verify_stamp != echoed_stamp {
+            return Err(rollback(format!(
+                "private pstates verification GET echoed stamp {verify_stamp}, expected the \
+                 write's echoed stamp {echoed_stamp} (layout tier changed)"
+            )));
+        }
+        if off + 4 > verify.len() {
+            return Err(rollback(format!(
+                "private pstates verification GET (stamp {verify_stamp}) is {} bytes, too short \
+                 for delta offset {off:#x}",
+                verify.len()
+            )));
+        }
+        let got = pstates20_private_u32_at(&verify, off) as i32;
         if got != self.delta {
-            return Err(Error::from(format!(
-                "driver did not retain the delta (wrote {}, read back {})",
+            return Err(rollback(format!(
+                "driver did not retain the delta at stamp {echoed_stamp} (wrote {}, read back {})",
                 self.delta, got
             )));
         }
@@ -4899,28 +5345,36 @@ pub struct SetNvapiTargetTemp {
 }
 
 impl GpuOperation for SetNvapiTargetTemp {
-    type Output = ();
+    /// The policy slot actually written (resolved from the driver, not a
+    /// hardcoded fallback).
+    type Output = usize;
 
     fn kind(&self) -> OperationKind {
         OperationKind::SetNvapiTargetTemp
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        // Default policy_index is auto-discovered via the private GetInfo
-        // (GPS idx, else acoustics fallback) rather than hardcoded. Falls back
-        // to 2 only if discovery itself fails (legacy path).
+        let gpu = target.nvapi()?;
         let idx = match self.policy_index {
             Some(i) => i,
-            None => target
-                .nvapi()?
+            None => gpu
                 .target_temp_policy_index()
                 .map_err(Error::from)?
-                .unwrap_or(2),
+                .ok_or_else(|| {
+                    Error::Custom(
+                        "no target-temperature policy slot exposed by the driver's private GetInfo; pass --policy-index explicitly"
+                            .into(),
+                    )
+                })?,
         };
-        target
-            .nvapi()?
-            .set_target_temperature(self.celsius, idx)
-            .map_err(Error::from)
+        if idx >= 16 {
+            return Err(Error::Custom(format!(
+                "target-temperature policy index {idx} out of range (slots are 0..15)"
+            )));
+        }
+        gpu.set_target_temperature(self.celsius, idx)
+            .map_err(Error::from)?;
+        Ok(idx)
     }
 }
 
@@ -5038,8 +5492,62 @@ impl GpuOperation for QueryTdpTempLimits {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let (min_tdp, default_tdp, max_tdp, min_temp, default_temp, max_temp, throttle_curve) =
-            low_nvapi::get_gpu_tdp_temp_limit(&[target.nvapi()?], || {})?;
+        let (
+            min_tdp,
+            default_tdp,
+            max_tdp,
+            mut min_temp,
+            mut default_temp,
+            mut max_temp,
+            throttle_curve,
+        ) = low_nvapi::get_gpu_tdp_temp_limit(&[target.nvapi()?], || {})?;
+        let documented_present = min_temp.is_some() || default_temp.is_some() || max_temp.is_some();
+        let mut fallback_used = false;
+        let mut fallback_error: Option<String> = None;
+        if !documented_present {
+            // GB10 / RTX 50 desktop: documented ClientThermalPoliciesGetInfo
+            // returns zero entries. Fall back to the private target-temp
+            // policy range (slot 0: min/default/max) so the command is not
+            // four silent nulls; provenance is surfaced below.
+            match target.nvapi()?.target_temperature_policies_with_info() {
+                Ok(entries) => {
+                    if let Some(entry) = entries
+                        .iter()
+                        .find(|e| e.min.is_some() || e.default.is_some() || e.max.is_some())
+                    {
+                        let clean = |v: Option<f32>| {
+                            v.filter(|c| c.is_finite() && *c > 0.0)
+                                .map(|c| ::nvapi::hi::Celsius(c.round() as i32))
+                        };
+                        min_temp = clean(entry.min);
+                        default_temp = clean(entry.default);
+                        max_temp = clean(entry.max);
+                        fallback_used =
+                            min_temp.is_some() || default_temp.is_some() || max_temp.is_some();
+                    }
+                }
+                Err(e) => fallback_error = Some(e.to_string()),
+            }
+        }
+        let temp_limit_supported = documented_present || fallback_used;
+        let temp_limit_source = if documented_present {
+            Some("client-thermal-policies-getinfo")
+        } else if fallback_used {
+            Some("private-target-temp-policy")
+        } else {
+            None
+        };
+        let temp_limit_reason = if temp_limit_supported {
+            None
+        } else {
+            Some(match fallback_error {
+                Some(err) => format!(
+ "ClientThermalPoliciesGetInfo returned no temperature-limit entries (GB10/RTX 50 desktop documented table is empty) and the private target-temp policy fallback failed: {err}"
+                ),
+ None => "ClientThermalPoliciesGetInfo returned no temperature-limit entries (GB10/RTX 50 desktop documented table is empty) and no private target-temp policy range was reported"
+                    .to_string(),
+            })
+        };
         Ok(TdpTempLimits {
             min_tdp,
             default_tdp,
@@ -5048,6 +5556,9 @@ impl GpuOperation for QueryTdpTempLimits {
             default_temp,
             max_temp,
             throttle_curve,
+            temp_limit_supported,
+            temp_limit_source,
+            temp_limit_reason,
         })
     }
 }
@@ -5517,6 +6028,9 @@ pub fn set_nvapi_pstate_clock_offsets<I>(target: &GpuTarget<'_>, offsets: I) -> 
 where
     I: IntoIterator<Item = (PState, ClockDomain, KilohertzDelta)>,
 {
+    // Direct write helper (auto-optimizer): bypasses operation::run, so it
+    // must enforce the same GB10 write-qualification gate explicitly.
+    enforce_gb10_write_gate(target, OperationKind::SetPstateClockOffset)?;
     target
         .nvapi()?
         .inner()
@@ -5528,6 +6042,8 @@ pub fn set_nvapi_cooler_settings<I>(target: &GpuTarget<'_>, settings: I) -> Resu
 where
     I: IntoIterator<Item = (::nvapi::hi::FanCoolerId, ::nvapi::hi::CoolerSettings)>,
 {
+    // Direct write helper: bypasses operation::run, so enforce the GB10 gate.
+    enforce_gb10_write_gate(target, OperationKind::SetCoolerLevels)?;
     target
         .nvapi()?
         .set_cooler_levels(settings)
@@ -5535,6 +6051,9 @@ where
 }
 
 pub fn sync_memory_pstate_as_p0(target: &GpuTarget<'_>) -> Result<(), Error> {
+    // Direct write helper: fail early with the GB10 write-qualification gate
+    // error instead of probing the VFP table first.
+    enforce_gb10_write_gate(target, OperationKind::SetDomainVfpDeltas)?;
     let info = run(target, QueryGpuInfo)?.output;
     let gpu_type = fetch_gpu_type(&info).unwrap_or(super::gpu_type::GpuType::Unknown);
     let memory_points =
@@ -6329,6 +6848,62 @@ pub fn match_nvidia_adapter(target: &GpuTarget<'_>) -> Result<(String, String), 
     )))
 }
 
+/// Rewrite the romOverride chain from a raw snapshot, then read it back.
+/// Any write failure is returned in the error list rather than swallowed; a
+/// readback mismatch is reported as a failed restore too (G44/F7).
+#[cfg(windows)]
+fn restore_romoverride_chain_snapshot(
+    instance_id: &str,
+    previous_fragments: &[Vec<u8>],
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    if let Err(e) =
+        crate::vbios_override::write_romoverride_fragments(instance_id, previous_fragments)
+    {
+        errs.push(format!("romOverride restore: {e}"));
+    }
+    match crate::vbios_override::read_romoverride_fragments(instance_id) {
+        Ok(now) => {
+            let raw: Vec<Vec<u8>> = now.into_iter().map(|f| f.raw).collect();
+            if raw != previous_fragments {
+                errs.push("romOverride chain readback differs from snapshot".to_string());
+            }
+        }
+        Err(e) => errs.push(format!("romOverride chain readback failed: {e}")),
+    }
+    errs
+}
+
+/// Restore both VBIOS override surfaces (whole-image value + romOverride
+/// chain) from snapshots and verify each readback. Returns every failed
+/// step; an empty vector means the previous registry state is confirmed back.
+#[cfg(windows)]
+fn restore_vbios_snapshot(
+    instance_id: &str,
+    previous_override: Option<&[u8]>,
+    previous_fragments: &[Vec<u8>],
+) -> Vec<String> {
+    let mut errs = restore_romoverride_chain_snapshot(instance_id, previous_fragments);
+    match previous_override {
+        Some(prev) => {
+            if let Err(e) = crate::vbios_override::write_override(instance_id, prev) {
+                errs.push(format!("vbios restore: {e}"));
+            }
+        }
+        None => {
+            if let Err(e) = crate::vbios_override::delete_vbios_value(instance_id) {
+                errs.push(format!("vbios delete: {e}"));
+            }
+        }
+    }
+    match crate::vbios_override::read_override(instance_id) {
+        Ok(now) if now.as_deref() == previous_override => {}
+        Ok(_) => errs.push("vbios readback differs from snapshot".to_string()),
+        Err(e) => errs.push(format!("vbios readback failed: {e}")),
+    }
+    errs
+}
+
 #[cfg(windows)]
 fn prefix_hex(bytes: &[u8], n: usize) -> String {
     bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
@@ -6354,15 +6929,24 @@ impl GpuOperation for QueryVbiosOverrideStatus {
                 .into_iter()
                 .map(|a| {
                     let session = crate::vbios_override::read_session_state(&a.instance_id);
+                    let mut read_errors: Vec<String> = Vec::new();
                     let romoverride =
-                        crate::vbios_override::read_romoverride_fragments(&a.instance_id)
-                            .unwrap_or_default();
-                    let (len, prefix, err) =
-                        match crate::vbios_override::read_override(&a.instance_id) {
-                            Ok(Some(v)) => (Some(v.len()), Some(prefix_hex(&v, 32)), None),
-                            Ok(None) => (None, None, None),
-                            Err(e) => (None, None, Some(format!("{e}"))),
+                        match crate::vbios_override::read_romoverride_fragments(&a.instance_id) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                read_errors.push(format!("romOverride: {e}"));
+                                Vec::new()
+                            }
                         };
+                    let (len, prefix) = match crate::vbios_override::read_override(&a.instance_id) {
+                        Ok(Some(v)) => (Some(v.len()), Some(prefix_hex(&v, 32))),
+                        Ok(None) => (None, None),
+                        Err(e) => {
+                            read_errors.push(format!("vbios: {e}"));
+                            (None, None)
+                        }
+                    };
+                    let err = (!read_errors.is_empty()).then(|| read_errors.join("; "));
                     super::result::VbiosOverrideAdapterStatus {
                         instance_id: a.instance_id,
                         description: a.description,
@@ -6807,7 +7391,7 @@ fn locate_pascal_profile_any_family(
         .find(|t| !t.profiles.is_empty())
         .ok_or_else(|| {
             Error::from(
-                "vbios: no VP profile array in any image (P100-style ladder-only                  variant is not covered by this lane)",
+                "vbios: no VP profile array in any image (P100-style ladder-only variant is not covered by this lane)",
             )
         })?;
     if table.generation != crate::vbios::legacy::VpGeneration::Pascal {
@@ -7031,7 +7615,11 @@ impl GpuOperation for SetVbiosOverride {
                 }
                 (bytes.clone(), Vec::new(), Vec::new(), Vec::new())
             } else {
-                let mut img = target.nvapi()?.vbios_image().map_err(Error::from)?;
+                let mut img = target
+                    .nvapi()?
+                    .vbios_image_detailed()
+                    .map_err(Error::from)?
+                    .bytes;
                 let mut patched = Vec::new();
                 if let Some(peak) = self.power_peak_mw {
                     patched = crate::vbios::power_p2::patch_power_budget_peak_mw(&mut img, peak)?;
@@ -7245,24 +7833,106 @@ impl GpuOperation for SetVbiosOverride {
                     .collect();
                 (img, patched, thermal_patches, factory_clock_patches)
             };
-            // 旧值回执（供回滚对照；读失败不阻断写入本体）。
-            let previous_len = if self.dry_run {
-                None
+            // Snapshot the previous override + romOverride chain before any
+            // mutation. A snapshot read failure fails closed BEFORE touching
+            // the registry (F4/G44: never clear/overwrite a chain we could not
+            // inspect, and never claim a rollback we cannot perform).
+            let (previous_len, previous_override, previous_fragments) = if self.dry_run {
+                (None, None, Vec::new())
             } else {
-                crate::vbios_override::read_override(&instance_id)
-                    .ok()
-                    .flatten()
-                    .map(|v| v.len())
+                let prev = crate::vbios_override::read_override(&instance_id)?;
+                let prev_len = prev.as_ref().map(|v| v.len());
+                let prev_frags = crate::vbios_override::read_romoverride_fragments(&instance_id)?;
+                (prev_len, prev, prev_frags)
             };
+            let snapshot_fragments: Vec<Vec<u8>> =
+                previous_fragments.iter().map(|f| f.raw.clone()).collect();
             // 仿 vix load：整镜像车道写前清 romOverride 片段链——两车道叠
             // 加时片段会 patch 到新镜像基线上，基线必须干净。报告清除数。
+            // Clear/verify failures are propagated AND the previous chain is
+            // restored+verified before returning (a partial clear must not
+            // destroy the prior baseline).
             let cleared_romoverride = if self.dry_run {
                 0
             } else {
-                crate::vbios_override::clear_romoverride_all(&instance_id).unwrap_or(0)
+                let clear_result = (|| -> Result<usize, Error> {
+                    let cleared = crate::vbios_override::clear_romoverride_all(&instance_id)?;
+                    // Verify the chain is actually empty before writing the new
+                    // whole image (stacked stale fragments would patch the new
+                    // baseline at driver init). Read failures fail closed.
+                    let leftover = crate::vbios_override::read_romoverride_fragments(&instance_id)?;
+                    if !leftover.is_empty() {
+                        return Err(Error::from(format!(
+                            "romOverride clear reported success but {} fragment(s) remain — aborting before writing the new image",
+                            leftover.len()
+                        )));
+                    }
+                    Ok(cleared)
+                })();
+                match clear_result {
+                    Ok(cleared) => cleared,
+                    Err(clear_err) => {
+                        let restore_errs =
+                            restore_romoverride_chain_snapshot(&instance_id, &snapshot_fragments);
+                        return Err(Error::from(if restore_errs.is_empty() {
+                            format!(
+                                "set-vbios-override: {clear_err} (previous romOverride chain restored and verified)"
+                            )
+                        } else {
+                            format!(
+                                "set-vbios-override: {clear_err}; ROLLBACK FAILED restoring previous romOverride chain: {}",
+                                restore_errs.join("; ")
+                            )
+                        }));
+                    }
+                }
             };
             if !self.dry_run {
-                crate::vbios_override::write_override(&instance_id, &image)?;
+                let write_result = crate::vbios_override::write_override(&instance_id, &image);
+                let mut write_failure = write_result
+                    .err()
+                    .map(|e| format!("vbios override write failed: {e}"));
+                if write_failure.is_none() {
+                    // Verify the write landed verbatim; a silent short write
+                    // must trigger the same restore as an explicit error.
+                    match crate::vbios_override::read_override(&instance_id) {
+                        Ok(Some(now)) if now == image => {}
+                        Ok(Some(now)) => {
+                            write_failure = Some(format!(
+                                "vbios override readback mismatch: wrote {} bytes, read back {} bytes",
+                                image.len(),
+                                now.len()
+                            ));
+                        }
+                        Ok(None) => {
+                            write_failure =
+                                Some("vbios override readback missing after write".to_string());
+                        }
+                        Err(e) => {
+                            write_failure = Some(format!("vbios override readback failed: {e}"));
+                        }
+                    }
+                }
+                if let Some(write_err) = write_failure {
+                    // Restore the previous chain and vbios override so a
+                    // failed/unverified write does not leave the registry
+                    // without its prior baseline; surface restore/verify
+                    // failures explicitly.
+                    let restore_errs = restore_vbios_snapshot(
+                        &instance_id,
+                        previous_override.as_deref(),
+                        &snapshot_fragments,
+                    );
+                    if restore_errs.is_empty() {
+                        return Err(Error::from(format!(
+                            "{write_err} (previous registry state restored and verified)"
+                        )));
+                    }
+                    return Err(Error::from(format!(
+                        "{write_err}; ROLLBACK FAILED: {}",
+                        restore_errs.join("; ")
+                    )));
+                }
             }
             let restart_hint = if self.dry_run {
                 "dry run: no registry write; diff this image against get-vbios --out (live) / get-vbios-override --dump-dir (registry) with diff-vbios".to_string()
@@ -7286,6 +7956,7 @@ impl GpuOperation for SetVbiosOverride {
         {
             let _ = (
                 target,
+                &self.dry_run,
                 &self.power_peak_mw,
                 &self.image,
                 &self.voltage_walls_mv,
@@ -7369,6 +8040,9 @@ pub struct SetVbiosDirectPatch {
     /// true = --overwrite：清空既有 romOverride 链只写新片段；
     /// false = --append（默认）：按 offset 合并，保留其它既有片段。
     pub overwrite_chain: bool,
+    /// true = --dry-run: build the complete fragment plan but NEVER touch
+    /// the romOverride registry chain.
+    pub dry_run: bool,
 }
 
 impl GpuOperation for SetVbiosDirectPatch {
@@ -7410,7 +8084,11 @@ impl GpuOperation for SetVbiosDirectPatch {
             }
             let (instance_id, description) = match_nvidia_adapter(target)?;
             // live 镜像定位（与整镜像 patch 车道共用目标选择器=同字节）。
-            let image = target.nvapi()?.vbios_image().map_err(Error::from)?;
+            let image = target
+                .nvapi()?
+                .vbios_image_detailed()
+                .map_err(Error::from)?
+                .bytes;
             let mut new_pairs: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut patches: Vec<super::result::VbiosDirectPatchEntry> = Vec::new();
             if let Some(peak) = self.power_peak_mw {
@@ -7708,19 +8386,32 @@ impl GpuOperation for SetVbiosDirectPatch {
                 }
             }
             for (off, bytes) in &self.raw_patches {
-                let old = (*off as usize)
+                if bytes.is_empty() || bytes.len() > 246 {
+                    return Err(Error::from(format!(
+                        "--patch offset {off:#x}: data length {} is outside 1..=246 bytes (romOverride fragment payload limit)",
+                        bytes.len()
+                    )));
+                }
+                let offset = *off as usize;
+                let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+                    Error::from(format!("--patch offset {off:#x} length overflow"))
+                })?;
+                if end > image.len() {
+                    return Err(Error::from(format!(
+                        "--patch offset {off:#x} + {} bytes = {end:#x} exceeds the live image ({} bytes) — refusing an out-of-range fragment",
+                        bytes.len(),
+                        image.len()
+                    )));
+                }
+                let old = offset
                     .checked_add(4)
-                    .filter(|&end| end <= image.len())
-                    .map(|end| u32::from_le_bytes(image[*off as usize..end].try_into().unwrap()));
+                    .filter(|&e| e <= image.len())
+                    .map(|e| u32::from_le_bytes(image[offset..e].try_into().unwrap()));
                 patches.push(super::result::VbiosDirectPatchEntry {
                     offset: *off,
                     data_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
                     old_peak_mw: old.map(i64::from),
-                    source: if old.is_some() {
-                        "raw".to_string()
-                    } else {
-                        "raw(offset beyond live image)".to_string()
-                    },
+                    source: "raw".to_string(),
                 });
                 new_pairs.push((*off, bytes.clone()));
             }
@@ -7735,11 +8426,12 @@ impl GpuOperation for SetVbiosDirectPatch {
                 }
             }
             let new_pairs = deduped;
+            // Snapshot read is fail-closed in BOTH modes: append needs the
+            // chain to merge; overwrite still needs it as the rollback anchor.
+            let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)?;
+            let previous_chain: Vec<Vec<u8>> = existing.iter().map(|f| f.raw.clone()).collect();
             let (chain, kept_existing, replaced_existing) = if self.overwrite_chain {
-                let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)
-                    .unwrap_or_default();
                 // --overwrite：抹掉既有链（write 函数自身先清再写），只写新片段。
-                let _ = existing.len();
                 (
                     new_pairs
                         .iter()
@@ -7756,13 +8448,78 @@ impl GpuOperation for SetVbiosDirectPatch {
                     0usize,
                 )
             } else {
-                let existing = crate::vbios_override::read_romoverride_fragments(&instance_id)
-                    .unwrap_or_default();
                 let r = crate::vbios_override::merge_romoverride_chain(&existing, &new_pairs);
                 (r.chain, r.kept, r.replaced)
             };
-            let fragments_written =
-                crate::vbios_override::write_romoverride_fragments(&instance_id, &chain)?;
+            for (idx, frag) in chain.iter().enumerate() {
+                if frag.len() < 10 || frag.len() > 256 {
+                    return Err(Error::from(format!(
+                        "romOverride fragment {idx} length {} outside 10..=256 bytes",
+                        frag.len()
+                    )));
+                }
+            }
+            let fragments_written = if self.dry_run {
+                0
+            } else {
+                match crate::vbios_override::write_romoverride_fragments(&instance_id, &chain) {
+                    Ok(n) => {
+                        match crate::vbios_override::read_romoverride_fragments(&instance_id) {
+                            Ok(now)
+                                if now.iter().map(|f| f.raw.clone()).collect::<Vec<_>>()
+                                    == chain => {}
+                            Ok(_) => {
+                                let restore_errs = restore_romoverride_chain_snapshot(
+                                    &instance_id,
+                                    &previous_chain,
+                                );
+                                return Err(Error::from(if restore_errs.is_empty() {
+                                    "romOverride chain readback differs from the written chain \
+                                     (previous chain restored and verified)"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "romOverride chain readback differs from the written \
+                                         chain; ROLLBACK FAILED: {}",
+                                        restore_errs.join("; ")
+                                    )
+                                }));
+                            }
+                            Err(e) => {
+                                let restore_errs = restore_romoverride_chain_snapshot(
+                                    &instance_id,
+                                    &previous_chain,
+                                );
+                                return Err(Error::from(if restore_errs.is_empty() {
+                                    format!(
+                                        "romOverride chain readback failed: {e} (previous chain restored and verified)"
+                                    )
+                                } else {
+                                    format!(
+                                        "romOverride chain readback failed: {e}; ROLLBACK FAILED: {}",
+                                        restore_errs.join("; ")
+                                    )
+                                }));
+                            }
+                        }
+                        n
+                    }
+                    Err(write_err) => {
+                        let restore_errs =
+                            restore_romoverride_chain_snapshot(&instance_id, &previous_chain);
+                        return Err(Error::from(if restore_errs.is_empty() {
+                            format!(
+                                "romOverride chain write failed: {write_err} (previous chain restored and verified)"
+                            )
+                        } else {
+                            format!(
+                                "romOverride chain write failed: {write_err}; ROLLBACK FAILED: {}",
+                                restore_errs.join("; ")
+                            )
+                        }));
+                    }
+                }
+            };
             Ok(super::result::VbiosDirectPatchApply {
                 instance_id: instance_id.clone(),
                 description,
@@ -7770,13 +8527,19 @@ impl GpuOperation for SetVbiosDirectPatch {
                 kept_existing,
                 replaced_existing,
                 patches,
-                restart_hint: "disable/enable the GPU (or restart Windows) to apply; rollback = reset-vbios-override (clears the romOverride chain too)".to_string(),
+                dry_run: self.dry_run,
+                restart_hint: if self.dry_run {
+                    "dry run: the romOverride registry chain was NOT written".to_string()
+                } else {
+                    "disable/enable the GPU (or restart Windows) to apply; rollback = reset-vbios-override (clears the romOverride chain too)".to_string()
+                },
             })
         }
         #[cfg(not(windows))]
         {
             let _ = (
                 target,
+                &self.dry_run,
                 &self.power_peak_mw,
                 &self.ocp_milliamps,
                 &self.ocp_default_milliamps,
@@ -7804,8 +8567,29 @@ impl GpuOperation for ClearVbiosOverride {
         #[cfg(windows)]
         {
             let (instance_id, description) = match_nvidia_adapter(target)?;
-            let _rom = crate::vbios_override::clear_romoverride_all(&instance_id);
-            let cleared = crate::vbios_override::clear_override(&instance_id)?;
+            // Clear both surfaces and surface every failure. A failed chain
+            // clear must not be reported as a clean reset: stale fragments
+            // would keep patching the next driver init (G44/F4).
+            let chain_result = crate::vbios_override::clear_romoverride_all(&instance_id);
+            let value_result = crate::vbios_override::clear_override(&instance_id);
+            let cleared = match (chain_result, value_result) {
+                (Ok(_), Ok(cleared)) => cleared,
+                (Err(chain_err), Ok(_)) => {
+                    return Err(Error::from(format!(
+                        "vbios override reset: romOverride chain clear failed: {chain_err} (the `vbios` value was cleared, but the fragment chain may remain)"
+                    )));
+                }
+                (Ok(_), Err(value_err)) => {
+                    return Err(Error::from(format!(
+                        "vbios override reset: `vbios` value clear failed: {value_err} (romOverride chain was cleared)"
+                    )));
+                }
+                (Err(chain_err), Err(value_err)) => {
+                    return Err(Error::from(format!(
+                        "vbios override reset failed: romOverride chain: {chain_err}; `vbios` value: {value_err}"
+                    )));
+                }
+            };
             Ok(super::result::VbiosOverrideClear {
                 instance_id: instance_id.clone(),
                 description,
@@ -8015,6 +8799,27 @@ mod tests {
     }
 
     #[test]
+    fn oem_oc_scanner_wake_classification_is_action_aware() {
+        use crate::result::OperationKind;
+        for action in [
+            OemOcScannerAction::Start,
+            OemOcScannerAction::Stop,
+            OemOcScannerAction::Revert,
+        ] {
+            let op = OemOcScanner { action };
+            let kind = op.kind();
+            assert_eq!(kind, OperationKind::OemOcScanner);
+            assert!(kind.is_nvapi_write(), "{action:?} is a write");
+        }
+        let status = OemOcScanner {
+            action: OemOcScannerAction::Status,
+        };
+        let kind = status.kind();
+        assert_eq!(kind, OperationKind::QueryOemOcScannerStatus);
+        assert!(!kind.is_nvapi_write(), "status is read-only");
+    }
+
+    #[test]
     fn violation_report_uses_first_nonzero_reference_time() {
         let report = violation_status_report(vec![
             (
@@ -8059,5 +8864,184 @@ mod tests {
         ]);
 
         assert!(report.is_none());
+    }
+
+    fn synthetic_pstates20_private(enabled: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 20 + 968];
+        buf[0..4].copy_from_slice(&81044u32.to_ne_bytes());
+        buf[8..12].copy_from_slice(&1u32.to_ne_bytes()); // num_pstates
+        buf[12..16].copy_from_slice(&1u32.to_ne_bytes()); // num_clocks
+        let base = 20usize;
+        buf[base..base + 4].copy_from_slice(&0u32.to_ne_bytes()); // pstate_id P0
+        let slot = base + 8;
+        buf[slot..slot + 4].copy_from_slice(&0u32.to_ne_bytes()); // domain_raw 0
+        let enabled_word = u32::from(enabled);
+        buf[slot + 8..slot + 12].copy_from_slice(&enabled_word.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn pstates20_private_delta_slot_locator_finds_exact_slot_only() {
+        let buf = synthetic_pstates20_private(true);
+        assert_eq!(
+            locate_pstates20_private_delta_slot(&buf, 0, 0).expect("exact slot"),
+            20 + 8 + 12
+        );
+        let missing = locate_pstates20_private_delta_slot(&buf, 0, 1)
+            .expect_err("wrong domain must not match")
+            .to_string();
+        assert!(missing.contains("no clock slot"), "{missing}");
+        let wrong_pstate = locate_pstates20_private_delta_slot(&buf, 1, 0)
+            .expect_err("wrong pstate must not match")
+            .to_string();
+        assert!(wrong_pstate.contains("no clock slot"), "{wrong_pstate}");
+        let disabled =
+            locate_pstates20_private_delta_slot(&synthetic_pstates20_private(false), 0, 0)
+                .expect_err("disabled slot must be refused")
+                .to_string();
+        assert!(disabled.contains("DISABLED"), "{disabled}");
+        assert!(locate_pstates20_private_delta_slot(&[0u8; 19], 0, 0).is_err());
+    }
+
+    #[test]
+    fn gb10_escape_flag_parses_only_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", " yes ", "on", "On"] {
+            assert!(gb10_flag_enabled(Some(value)), "{value:?} should enable");
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+            Some("allow"),
+        ] {
+            assert!(!gb10_flag_enabled(value), "{value:?} should not enable");
+        }
+    }
+
+    #[test]
+    fn gb10_target_classification_uses_soc_identity_signals() {
+        assert!(classify_gb10_soc_target(Some(true), None, None));
+        assert!(classify_gb10_soc_target(
+            Some(false),
+            Some(("NVIDIA GB10", "GB20B")),
+            None
+        ));
+        assert!(classify_gb10_soc_target(
+            None,
+            Some(("NVIDIA DGX Spark", "GB20B")),
+            None
+        ));
+        assert!(classify_gb10_soc_target(None, None, Some("NVIDIA GB10")));
+        assert!(!classify_gb10_soc_target(
+            Some(false),
+            Some(("NVIDIA GeForce RTX 5090", "GB202")),
+            None
+        ));
+        assert!(!classify_gb10_soc_target(
+            None,
+            Some(("NVIDIA GeForce RTX 4090", "AD102")),
+            None
+        ));
+        assert!(!classify_gb10_soc_target(
+            None,
+            None,
+            Some("NVIDIA GeForce RTX 4090")
+        ));
+        // A populated nvapi-rs negative is authoritative over an NVML-only
+        // name fallback (which is only consulted without an NVAPI target).
+        assert!(!classify_gb10_soc_target(
+            Some(false),
+            None,
+            Some("NVIDIA GB10")
+        ));
+    }
+
+    #[test]
+    fn gb10_write_gate_denies_unverified_mutations_with_clear_error() {
+        let denied = [
+            OperationKind::SetNvapiVfpPointPrivate,
+            OperationKind::SetNvapiVfpRangePrivate,
+            OperationKind::ResetNvapiVfpPrivate,
+            OperationKind::SetNvapiTgpWatt,
+            OperationKind::ResetNvapiTgpWatt,
+            OperationKind::SetPowerControlRow,
+            OperationKind::SetPowerLimit,
+            OperationKind::SetNvapiPstates20PrivateDelta,
+            OperationKind::SetNvapiPstateLock,
+            OperationKind::SetNvapiPStateNative,
+            OperationKind::SetNvapiVfeVarEntry,
+            OperationKind::SetNvapiVoltRailOffset,
+            OperationKind::SetNvapiEccConfiguration,
+            OperationKind::SetNvapiThermalSim,
+            OperationKind::SetForcePstate,
+            OperationKind::ProbeVoltageLimits,
+            OperationKind::OemOcScanner,
+            OperationKind::RestartDisplayDriver,
+            OperationKind::SetNvmlPstateLock,
+        ];
+        for kind in denied {
+            assert!(kind.is_nvapi_write(), "{kind:?} should be a write");
+            assert!(!gb10_soc_write_allowed(kind), "{kind:?} must be gated");
+            let err = gb10_soc_write_denial(kind, true, false)
+                .expect_err("unverified GB10 write must be refused")
+                .to_string();
+            assert!(err.contains(&format!("{kind:?}")), "missing op name: {err}");
+            assert!(err.contains("GB10/GB20B"), "missing SoC name: {err}");
+            assert!(err.contains("PMU"), "missing PMU fragility: {err}");
+            assert!(err.contains("Xid 62"), "missing Xid 62 hazard: {err}");
+            assert!(
+                err.contains(GB10_ALLOW_UNVERIFIED_WRITES_ENV),
+                "missing env escape hatch: {err}"
+            );
+            // Non-SoC targets and the explicit escape hatch both pass.
+            assert!(gb10_soc_write_denial(kind, false, false).is_ok());
+            assert!(gb10_soc_write_denial(kind, true, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn gb10_write_gate_allows_read_only_and_qualified_writes() {
+        let read_only = [
+            QueryGpuInfo.kind(),
+            OperationKind::QueryNvapiClkDomains,
+            OperationKind::QueryNvapiClkDomainFreqsBatch,
+            OperationKind::QueryNvapiClkDomainFreqDirect,
+            OperationKind::QueryNvapiPowerChannels,
+            OperationKind::QueryNvapiTgpWattRange,
+            OperationKind::QueryNvapiPowerCeiling,
+        ];
+        for kind in read_only {
+            assert!(!kind.is_nvapi_write(), "{kind:?} should be read-only");
+            assert!(gb10_soc_write_denial(kind, true, false).is_ok());
+        }
+        // OemOcScanner Status is split into the read-only kind and must not
+        // be blocked by the write-qualification gate.
+        let status = OemOcScanner {
+            action: OemOcScannerAction::Status,
+        };
+        assert_eq!(status.kind(), OperationKind::QueryOemOcScannerStatus);
+        assert!(gb10_soc_write_denial(status.kind(), true, false).is_ok());
+
+        let qualified = [
+            OperationKind::SetNvapiPowerChannelValue,
+            OperationKind::SetNvapiClkDomainOffset,
+            OperationKind::SetNvapiTopRelsRatio,
+            OperationKind::ResetTopRelsRatioToDefault,
+            OperationKind::SetTopRelsRatioSlotRaw,
+            OperationKind::SetSubdomainFreqRatio,
+            OperationKind::ResetSubdomainFreqRatio,
+        ];
+        for kind in qualified {
+            assert!(kind.is_nvapi_write(), "{kind:?} should be a write");
+            assert!(gb10_soc_write_allowed(kind), "{kind:?} should be allowed");
+            assert!(
+                gb10_soc_write_denial(kind, true, false).is_ok(),
+                "{kind:?} must pass the central gate"
+            );
+        }
     }
 }

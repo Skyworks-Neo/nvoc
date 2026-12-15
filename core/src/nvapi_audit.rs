@@ -1,0 +1,1368 @@
+//! Native deterministic read-only NVAPI compatibility audit.
+//!
+//! This module replaces the standalone Python probe runner
+//! (`tools/nvapi_compat_audit.py`) with an in-process `nvoc-core` engine that
+//! the CLI can call directly. It keeps the exact safety model:
+//!
+//! * only the embedded 62-probe read-only catalog can ever be spawned;
+//! * the 88 mutating commands are catalogued for reference and never executed;
+//! * `--force` is rejected and all `NVOC_*` env overrides are stripped from
+//!   child processes;
+//! * a kernel-log Xid guard (`journalctl -k`, `dmesg` fallback) plus
+//!   `nvidia-smi` health checks abort the run on `Xid` / `PMU has halted` /
+//!   `RESET_REQUIRED` (exit 3) or an unhealthy GPU (exit 4);
+//! * verdicts come only from deterministic heuristics, and the JSON/Markdown
+//!   report schema stays compatible with the Python runner and workflow.
+//!
+//! The public entry points are [`run`] (with [`AuditOptions`] returning
+//! [`AuditOutcome`]), the embedded [`catalog`] / [`mutating_catalog`] accessors,
+//! and [`render_catalog_text`] for a `--list`-style listing. Pure helpers
+//! ([`evaluate_probe`], [`judge_doctor`], [`run_sanity_checks`],
+//! [`compare_with_baseline`], [`render_markdown`], ...) are exported for tests
+//! and CLI reuse.
+
+// Command-specific heuristics mirror the Python reference's nested
+// `if command == ... { if let Value::Object(..) = output { .. } }` shape for
+// line-by-line parity; keep the explicit nesting.
+#![allow(clippy::collapsible_if)]
+
+mod heuristics;
+mod process;
+mod render;
+mod sanity;
+#[cfg(test)]
+mod tests;
+mod util;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+pub use heuristics::{
+    DoctorEntry, DoctorInterfaces, DoctorSummary, EnvelopeInfo, ProbeRecord,
+    SILENT_SUCCESS_EMPTY_SUSPICIOUS_COMMANDS, analyze_envelope, classify_error, compact_value,
+    evaluate_probe, extract_selected, get_dotted_path, judge_doctor, make_not_run_record,
+    notes_for_md, parse_json_maybe, short_status_from_error, summarize_doctor,
+};
+pub use process::{
+    ChildEnv, DANGEROUS_ENV_EXACT, DANGEROUS_ENV_PREFIXES, HealthReport, ProcessExecutor,
+    RunResult, SMI_QUERY_ARG, SMI_QUERY_FIELDS, SystemExecutor, TIMEOUT_DRAIN_SECONDS, XidCheck,
+    XidEvent, XidGuard, check_gpu_health, extract_cli_xid_lines, extract_xid_lines,
+    find_unhealthy_marker, is_dangerous_env_key, make_child_env, run_process, strip_nvoc_env,
+    truncate_text,
+};
+pub use render::{
+    CompareBaseline, CompareChange, CompareCurrent, CompareProbeRef, CompareReport, CompareSummary,
+    compare_with_baseline, load_baseline, render_catalog_text, render_markdown, resolve_probe_args,
+    slugify_gpu,
+};
+pub use sanity::run_sanity_checks;
+
+/// Report schema identifier shared with the Python runner.
+pub const SCHEMA_VERSION: &str = "nvoc.nvapi-compat-audit/v1";
+/// Default `nvoc-cli` binary path.
+pub const DEFAULT_CLI_PATH: &str = "/home/dgx/nvoc/target/release/nvoc-cli";
+/// Default NVAPI GPU selector.
+pub const DEFAULT_GPU: &str = "0xF0100";
+/// Default report output directory.
+pub const DEFAULT_OUT_DIR: &str = "./nvapi-compat-audit";
+/// Default per-probe timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: f64 = 30.0;
+/// Known audit families in report display order.
+pub const FAMILIES: [&str; 8] = [
+    "info",
+    "meta",
+    "power",
+    "clock",
+    "vfp",
+    "thermal-fan",
+    "voltage",
+    "perf",
+];
+/// Verdict vocabulary in report summary order.
+pub const VERDICTS: [&str; 8] = [
+    "OK",
+    "UNSUPPORTED",
+    "ERROR",
+    "TIMEOUT",
+    "EMPTY",
+    "SUSPICIOUS",
+    "ABORTED_XID",
+    "NOT_RUN",
+];
+/// Flags that must never be passed to a probed child command.
+pub const FORBIDDEN_FLAGS: [&str; 1] = ["--force"];
+/// Provenance label for catalog `notes`/`sanity` annotations.
+pub const CATALOG_NOTES_BASIS: &str = "prior manual GB10 audit annotation (reference run); not automatically derived from live output";
+/// Exit code: completed run.
+pub const EXIT_OK: i32 = 0;
+/// Exit code: usage/baseline/safety refusal error.
+pub const EXIT_USAGE: i32 = 2;
+/// Exit code: Xid / PMU halt / reset required detected.
+pub const EXIT_ABORTED_XID: i32 = 3;
+/// Exit code: GPU unhealthy / requires reset.
+pub const EXIT_GPU_UNHEALTHY: i32 = 4;
+/// Exit code: preflight/Xid-guard failure.
+pub const EXIT_PREFLIGHT: i32 = 5;
+
+const CATALOG_JSON: &str = include_str!("nvapi_audit_catalog.json");
+
+/// One embedded read-only probe entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeCatalogEntry {
+    pub id: String,
+    pub family: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub backend: String,
+    pub needs_gpu: bool,
+    pub mode: String,
+    pub nvapi_api: String,
+    pub nvapi_id: Option<String>,
+    pub sanity: String,
+    pub notes: String,
+    pub notes_basis: String,
+    pub fields: Vec<String>,
+}
+
+/// One embedded mutating catalog entry (never executed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutatingCatalogEntry {
+    pub command: String,
+    pub family: String,
+    pub nvapi_api: String,
+    pub nvapi_id: Option<String>,
+    pub risk: String,
+    pub risk_note: String,
+    pub mode: String,
+    pub executed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogData {
+    probes: Vec<ProbeCatalogEntry>,
+    mutating: Vec<MutatingCatalogEntry>,
+}
+
+static CATALOG_DATA: LazyLock<CatalogData> = LazyLock::new(|| {
+    serde_json::from_str::<CatalogData>(CATALOG_JSON)
+        .expect("embedded nvapi_audit_catalog.json must be valid")
+});
+
+/// All embedded read-only probe entries.
+pub fn catalog() -> &'static [ProbeCatalogEntry] {
+    &CATALOG_DATA.probes
+}
+
+/// All embedded mutating catalog entries (reference only).
+pub fn mutating_catalog() -> &'static [MutatingCatalogEntry] {
+    &CATALOG_DATA.mutating
+}
+
+/// Summary counters for the embedded catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogStats {
+    pub probe_count: usize,
+    pub probe_command_count: usize,
+    pub mutating_count: usize,
+    pub mutating_command_count: usize,
+}
+
+/// Catalog size/coverage counters.
+pub fn catalog_stats() -> CatalogStats {
+    let probe_commands: BTreeSet<&str> = catalog()
+        .iter()
+        .map(|entry| entry.command.as_str())
+        .collect();
+    let mutating_commands: BTreeSet<&str> = mutating_catalog()
+        .iter()
+        .map(|entry| entry.command.as_str())
+        .collect();
+    CatalogStats {
+        probe_count: catalog().len(),
+        probe_command_count: probe_commands.len(),
+        mutating_count: mutating_catalog().len(),
+        mutating_command_count: mutating_commands.len(),
+    }
+}
+
+/// Find a probe catalog entry by stable probe id.
+pub fn find_probe(id: &str) -> Option<&'static ProbeCatalogEntry> {
+    catalog().iter().find(|entry| entry.id == id)
+}
+
+/// Safety-whitelist refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyError(pub String);
+
+impl fmt::Display for SafetyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SafetyError {}
+
+/// True when a command name matches the mutating-command pattern.
+pub fn is_mutating_command_name(command: &str) -> bool {
+    if ["set-", "reset-", "sync-", "restart-", "clear-", "build-"]
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+    {
+        return true;
+    }
+    if command == "oem-oc-scanner" {
+        return true;
+    }
+    if let Some(suffix) = command.strip_prefix("profile-") {
+        return matches!(
+            suffix,
+            "apply"
+                | "restore-last"
+                | "restore"
+                | "save"
+                | "capture-stock"
+                | "capture"
+                | "copy"
+                | "delete"
+                | "rename"
+                | "export"
+                | "import"
+        );
+    }
+    false
+}
+
+/// Hard read-only whitelist guard: refuses anything not catalogued read-only.
+pub fn assert_probe_allowed(
+    probe: &ProbeCatalogEntry,
+    resolved_args: &[String],
+) -> Result<(), SafetyError> {
+    if probe.mode != "read-only" {
+        return Err(SafetyError(format!(
+            "refusing non-read-only probe mode: '{}'",
+            probe.mode
+        )));
+    }
+    let entries: Vec<&ProbeCatalogEntry> = catalog()
+        .iter()
+        .filter(|entry| entry.command == probe.command)
+        .collect();
+    if entries.is_empty() {
+        return Err(SafetyError(format!(
+            "refusing command not in read-only whitelist: '{}'",
+            probe.command
+        )));
+    }
+    if entries.iter().any(|entry| entry.mode != "read-only") {
+        return Err(SafetyError(format!(
+            "read-only whitelist corrupted for command '{}'",
+            probe.command
+        )));
+    }
+    if mutating_catalog()
+        .iter()
+        .any(|entry| entry.command == probe.command)
+    {
+        return Err(SafetyError(format!(
+            "refusing mutating command: '{}'",
+            probe.command
+        )));
+    }
+    if is_mutating_command_name(&probe.command) {
+        return Err(SafetyError(format!(
+            "refusing command matching mutating pattern: '{}'",
+            probe.command
+        )));
+    }
+    for arg in probe.args.iter().chain(resolved_args.iter()) {
+        if arg.contains('\0') {
+            return Err(SafetyError(format!(
+                "invalid argument for '{}'",
+                probe.command
+            )));
+        }
+        for flag in FORBIDDEN_FLAGS {
+            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+                return Err(SafetyError(format!(
+                    "refusing forbidden flag '{}' for '{}'",
+                    arg, probe.command
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the CLI argv for one probe (`-O json` + backend/GPU + command/args).
+pub fn build_argv(
+    cli: &str,
+    gpu: &str,
+    probe: &ProbeCatalogEntry,
+    resolved_args: &[String],
+) -> Result<Vec<String>, SafetyError> {
+    let mut argv = vec![cli.to_string(), "-O".to_string(), "json".to_string()];
+    match probe.backend.as_str() {
+        "nvapi" => argv.push("--nvapi".to_string()),
+        "nvml" => argv.push("--nvml".to_string()),
+        "none" => {}
+        other => {
+            return Err(SafetyError(format!(
+                "unknown backend '{}' for probe {}",
+                other, probe.id
+            )));
+        }
+    }
+    if probe.needs_gpu {
+        argv.push("-g".to_string());
+        argv.push(gpu.to_string());
+    }
+    argv.push(probe.command.clone());
+    argv.extend(resolved_args.iter().cloned());
+    Ok(argv)
+}
+
+/// Options controlling a native audit run.
+#[derive(Debug, Clone)]
+pub struct AuditOptions {
+    pub cli: PathBuf,
+    pub gpu: String,
+    pub out_dir: PathBuf,
+    pub tag: Option<String>,
+    pub timeout_s: f64,
+    pub only_family: Vec<String>,
+    pub compare: Option<PathBuf>,
+    pub no_xid_check: bool,
+    pub skip_identity: bool,
+}
+
+impl Default for AuditOptions {
+    fn default() -> Self {
+        Self {
+            cli: PathBuf::from(DEFAULT_CLI_PATH),
+            gpu: DEFAULT_GPU.to_string(),
+            out_dir: PathBuf::from(DEFAULT_OUT_DIR),
+            tag: None,
+            timeout_s: DEFAULT_TIMEOUT_SECS,
+            only_family: Vec::new(),
+            compare: None,
+            no_xid_check: false,
+            skip_identity: false,
+        }
+    }
+}
+
+impl AuditOptions {
+    /// Options with reference defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Usage/baseline error (exit code 2; no report emitted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditError {
+    Usage(String),
+    Baseline(String),
+}
+
+impl AuditError {
+    /// Process exit code for this error (always 2).
+    pub fn exit_code(&self) -> i32 {
+        EXIT_USAGE
+    }
+
+    /// Human-readable message.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::Baseline(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+/// GPU identity block in `environment.gpu`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentGpu {
+    pub selector: String,
+    pub slug: String,
+    pub gpu_id: Option<String>,
+    pub name: Option<String>,
+    pub codename: Option<String>,
+    pub arch: Option<Value>,
+    pub bios_version: Option<String>,
+    pub gpu_type: Option<String>,
+    pub system_type: Option<String>,
+    pub driver_version: Option<String>,
+    pub pci_bus_id: Option<String>,
+    pub uuid: Option<String>,
+}
+
+impl EnvironmentGpu {
+    fn initial(selector: &str, slug: &str) -> Self {
+        Self {
+            selector: selector.to_string(),
+            slug: slug.to_string(),
+            gpu_id: None,
+            name: None,
+            codename: None,
+            arch: None,
+            bios_version: None,
+            gpu_type: None,
+            system_type: None,
+            driver_version: None,
+            pci_bus_id: None,
+            uuid: None,
+        }
+    }
+}
+
+/// `environment.nvidia_smi` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvidiaSmiReport {
+    pub health: HealthReport,
+    pub devices: Vec<BTreeMap<String, String>>,
+}
+
+/// Environment/identity capture in the JSON report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentInfo {
+    pub date: String,
+    pub date_utc: String,
+    pub hostname: String,
+    pub uname: String,
+    pub platform: String,
+    pub kernel: String,
+    pub driver_version: Option<String>,
+    pub gpu: EnvironmentGpu,
+    pub nvidia_smi: Option<NvidiaSmiReport>,
+    pub get_info: Option<Value>,
+    pub doctor: Option<Value>,
+    pub identity_skipped: bool,
+    pub captured_at: Option<String>,
+    pub captured_at_utc: Option<String>,
+    pub nvrm_version_file: Option<String>,
+    pub post_run_health: Option<HealthReport>,
+}
+
+/// Runner configuration/audit metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerInfo {
+    pub script: String,
+    pub cli: String,
+    pub gpu_selector: String,
+    pub timeout_s: f64,
+    pub out_dir: String,
+    pub only_family: Option<Vec<String>>,
+    pub xid_check_enabled: bool,
+    pub xid_guard_backend: String,
+    pub xid_guard_summary: String,
+    pub env_vars_stripped: Vec<String>,
+    pub never_pass_flags: Vec<String>,
+    pub skip_identity: bool,
+    pub read_only_whitelist_commands: usize,
+    pub mutating_commands_catalogued: usize,
+    pub catalog_notes_basis: String,
+}
+
+/// Verdict counters with the reference UPPERCASE JSON keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictCounts {
+    #[serde(rename = "OK")]
+    pub ok: usize,
+    #[serde(rename = "UNSUPPORTED")]
+    pub unsupported: usize,
+    #[serde(rename = "ERROR")]
+    pub error: usize,
+    #[serde(rename = "TIMEOUT")]
+    pub timeout: usize,
+    #[serde(rename = "EMPTY")]
+    pub empty: usize,
+    #[serde(rename = "SUSPICIOUS")]
+    pub suspicious: usize,
+    #[serde(rename = "ABORTED_XID")]
+    pub aborted_xid: usize,
+    #[serde(rename = "NOT_RUN")]
+    pub not_run: usize,
+}
+
+impl VerdictCounts {
+    /// Read one counter by verdict name.
+    pub fn get(&self, verdict: &str) -> usize {
+        match verdict {
+            "OK" => self.ok,
+            "UNSUPPORTED" => self.unsupported,
+            "ERROR" => self.error,
+            "TIMEOUT" => self.timeout,
+            "EMPTY" => self.empty,
+            "SUSPICIOUS" => self.suspicious,
+            "ABORTED_XID" => self.aborted_xid,
+            "NOT_RUN" => self.not_run,
+            _ => 0,
+        }
+    }
+
+    fn increment(&mut self, verdict: &str) {
+        match verdict {
+            "OK" => self.ok += 1,
+            "UNSUPPORTED" => self.unsupported += 1,
+            "ERROR" => self.error += 1,
+            "TIMEOUT" => self.timeout += 1,
+            "EMPTY" => self.empty += 1,
+            "SUSPICIOUS" => self.suspicious += 1,
+            "ABORTED_XID" => self.aborted_xid += 1,
+            "NOT_RUN" => self.not_run += 1,
+            _ => {}
+        }
+    }
+}
+
+/// Per-family coverage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyCount {
+    pub total: usize,
+    pub executed: usize,
+    pub verdicts: BTreeMap<String, usize>,
+}
+
+/// Report summary block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditSummary {
+    pub total_probes: usize,
+    pub executed: usize,
+    pub not_run: usize,
+    pub verdict_counts: VerdictCounts,
+    pub family_counts: BTreeMap<String, FamilyCount>,
+    pub families_selected: Vec<String>,
+    pub mutating_not_executed: usize,
+    pub doctor_total: Option<usize>,
+    pub doctor_resolved: Option<usize>,
+    pub xid_events: usize,
+}
+
+/// Complete JSON report (schema compatible with the Python runner).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub schema: String,
+    pub generated_at: String,
+    pub generated_at_utc: String,
+    pub tag: Option<String>,
+    pub run_status: String,
+    pub abort_reason: Option<String>,
+    pub exit_code: i32,
+    pub gpu_slug: String,
+    pub runner: RunnerInfo,
+    pub environment: EnvironmentInfo,
+    pub doctor_interfaces: Option<DoctorInterfaces>,
+    pub summary: AuditSummary,
+    pub probes: Vec<ProbeRecord>,
+    pub mutating_not_executed: Vec<MutatingCatalogEntry>,
+    pub xid_events: Vec<XidEvent>,
+    pub compare: Option<CompareReport>,
+    pub json_path: String,
+    pub md_path: String,
+}
+
+/// Result of a completed/aborted audit run and its written artifacts.
+#[derive(Debug, Clone)]
+pub struct AuditOutcome {
+    pub exit_code: i32,
+    pub run_status: String,
+    pub abort_reason: Option<String>,
+    pub json_path: PathBuf,
+    pub md_path: PathBuf,
+    pub report: AuditReport,
+}
+
+impl AuditOutcome {
+    /// One-line status summary matching the Python runner's stdout line.
+    pub fn summary_line(&self) -> String {
+        let counts = &self.report.summary.verdict_counts;
+        format!(
+            "[nvapi-compat] status={} probes={}/{} OK={} UNSUPPORTED={} ERROR={} \
+             TIMEOUT={} EMPTY={} SUSPICIOUS={} ABORTED_XID={} NOT_RUN={}",
+            self.run_status,
+            self.report.summary.executed,
+            self.report.summary.total_probes,
+            counts.ok,
+            counts.unsupported,
+            counts.error,
+            counts.timeout,
+            counts.empty,
+            counts.suspicious,
+            counts.aborted_xid,
+            counts.not_run
+        )
+    }
+
+    /// Three output lines (summary + artifact paths) for CLI printing.
+    pub fn output_lines(&self) -> Vec<String> {
+        vec![
+            self.summary_line(),
+            format!("[nvapi-compat] json: {}", self.json_path.display()),
+            format!("[nvapi-compat] md:   {}", self.md_path.display()),
+        ]
+    }
+}
+
+pub(crate) struct AuditDeps<'a> {
+    pub executor: &'a dyn ProcessExecutor,
+    pub journalctl: Option<PathBuf>,
+    pub dmesg: Option<PathBuf>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run the deterministic read-only audit and write JSON + Markdown reports.
+///
+/// Returns `Err` for usage/baseline problems (exit code 2, no report); all
+/// completed, aborted (Xid/unhealthy/preflight) runs return `Ok` with the
+/// report, artifact paths, status and process exit code.
+pub fn run(options: &AuditOptions) -> Result<AuditOutcome, AuditError> {
+    let executor = SystemExecutor;
+    let deps = AuditDeps {
+        executor: &executor,
+        journalctl: process::find_in_path("journalctl"),
+        dmesg: process::find_in_path("dmesg"),
+    };
+    run_with_deps(options, &deps)
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let expanded = render::expand_tilde(path);
+    PathBuf::from(render::clean_path_display(&expanded))
+}
+
+fn sanitize_tag(tag: &str) -> String {
+    let mut out = String::new();
+    let mut in_dash = false;
+    for ch in tag.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            in_dash = false;
+        } else if !in_dash {
+            out.push('-');
+            in_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn finalize_and_write_report(
+    report: &mut AuditReport,
+    tag: &Option<String>,
+    timestamp: &str,
+    out_dir: &Path,
+    selected_probes: &[&ProbeCatalogEntry],
+    baseline: Option<(&Value, &Path)>,
+) -> Result<AuditOutcome, AuditError> {
+    let mut probes = std::mem::take(&mut report.probes);
+    if probes.len() < selected_probes.len() {
+        let reason = report
+            .abort_reason
+            .clone()
+            .unwrap_or_else(|| "not executed".to_string());
+        for probe in &selected_probes[probes.len()..] {
+            probes.push(make_not_run_record(probe, &reason));
+        }
+    }
+    report.probes = probes;
+    if report.doctor_interfaces.is_none() {
+        for record in &report.probes {
+            if record.command == "doctor" {
+                if let Some(summary) = &record.doctor_summary {
+                    report.doctor_interfaces =
+                        Some(DoctorInterfaces::from_summary(record.rc, summary));
+                    break;
+                }
+            }
+        }
+    }
+    let mut verdict_counts = VerdictCounts::default();
+    let mut family_map: BTreeMap<String, FamilyCount> = BTreeMap::new();
+    let mut families_selected: Vec<String> = Vec::new();
+    for record in &report.probes {
+        let verdict = if record.verdict.is_empty() {
+            "ERROR"
+        } else {
+            record.verdict.as_str()
+        };
+        verdict_counts.increment(verdict);
+        let family = if record.family.is_empty() {
+            "?"
+        } else {
+            record.family.as_str()
+        };
+        if !families_selected.iter().any(|item| item == family) {
+            families_selected.push(family.to_string());
+        }
+        let entry = family_map.entry(family.to_string()).or_default();
+        entry.total += 1;
+        if verdict != "NOT_RUN" {
+            entry.executed += 1;
+        }
+        *entry.verdicts.entry(verdict.to_string()).or_insert(0) += 1;
+    }
+    let executed = report
+        .probes
+        .iter()
+        .filter(|record| record.verdict != "NOT_RUN")
+        .count();
+    let (doctor_total, doctor_resolved) = match &report.doctor_interfaces {
+        Some(doctor) => (Some(doctor.entry_count), Some(doctor.resolved_count)),
+        None => (None, None),
+    };
+    report.summary = AuditSummary {
+        total_probes: report.probes.len(),
+        executed,
+        not_run: report.probes.len() - executed,
+        verdict_counts,
+        family_counts: family_map,
+        families_selected,
+        mutating_not_executed: mutating_catalog().len(),
+        doctor_total,
+        doctor_resolved,
+        xid_events: report.xid_events.len(),
+    };
+    if let Some((baseline_data, baseline_path)) = baseline {
+        let path_display = render::clean_path_display(baseline_path);
+        let comparison = render::compare_with_baseline(baseline_data, &path_display, report);
+        report.compare = Some(comparison);
+    }
+    let tag_slug = tag.as_deref().map(sanitize_tag).unwrap_or_default();
+    let mut base = format!("nvapi-compat-{}", report.gpu_slug);
+    if !tag_slug.is_empty() {
+        base.push('-');
+        base.push_str(&tag_slug);
+    }
+    base.push('-');
+    base.push_str(timestamp);
+    let json_path = out_dir.join(format!("{base}.json"));
+    let md_path = out_dir.join(format!("{base}.md"));
+    report.json_path = render::clean_path_display(&json_path);
+    report.md_path = render::clean_path_display(&md_path);
+    let markdown = render::render_markdown(report);
+    let mut json_text = serde_json::to_string_pretty(report)
+        .map_err(|err| AuditError::Usage(format!("cannot serialize report JSON: {err}")))?;
+    json_text.push('\n');
+    std::fs::write(&json_path, json_text).map_err(|err| {
+        AuditError::Usage(format!(
+            "cannot write report JSON {}: {err}",
+            json_path.display()
+        ))
+    })?;
+    std::fs::write(&md_path, markdown).map_err(|err| {
+        AuditError::Usage(format!(
+            "cannot write report Markdown {}: {err}",
+            md_path.display()
+        ))
+    })?;
+    Ok(AuditOutcome {
+        exit_code: report.exit_code,
+        run_status: report.run_status.clone(),
+        abort_reason: report.abort_reason.clone(),
+        json_path,
+        md_path,
+        report: report.clone(),
+    })
+}
+
+pub(crate) fn run_with_deps(
+    options: &AuditOptions,
+    deps: &AuditDeps<'_>,
+) -> Result<AuditOutcome, AuditError> {
+    if !options.timeout_s.is_finite() || options.timeout_s <= 0.0 {
+        return Err(AuditError::Usage("--timeout must be positive".to_string()));
+    }
+    let families: Option<Vec<String>> = if options.only_family.is_empty() {
+        None
+    } else {
+        let mut dedup: Vec<String> = Vec::new();
+        for family in &options.only_family {
+            if !FAMILIES.contains(&family.as_str()) {
+                return Err(AuditError::Usage(format!(
+                    "invalid family '{}': choices: {}",
+                    family,
+                    FAMILIES.join(", ")
+                )));
+            }
+            if !dedup.contains(family) {
+                dedup.push(family.clone());
+            }
+        }
+        Some(dedup)
+    };
+    let cli_path = clean_path(&options.cli);
+    if !process::is_executable_file(&cli_path) {
+        return Err(AuditError::Usage(format!(
+            "CLI binary not found or not executable: {}",
+            cli_path.display()
+        )));
+    }
+    let out_dir = clean_path(&options.out_dir);
+    let compare_path = options.compare.as_deref().map(clean_path);
+    let baseline_data: Option<Value> = match &compare_path {
+        Some(path) => match render::load_baseline(path) {
+            Ok(data) => Some(data),
+            Err(message) => return Err(AuditError::Baseline(message)),
+        },
+        None => None,
+    };
+    let selected_probes: Vec<&'static ProbeCatalogEntry> = catalog()
+        .iter()
+        .filter(|probe| {
+            families
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&probe.family))
+        })
+        .collect();
+    if selected_probes.is_empty() {
+        return Err(AuditError::Usage(format!(
+            "no probes selected for families {:?}",
+            families
+        )));
+    }
+    std::fs::create_dir_all(&out_dir).map_err(|err| {
+        AuditError::Usage(format!(
+            "cannot create output directory {}: {err}",
+            out_dir.display()
+        ))
+    })?;
+
+    let timestamp = render::local_timestamp();
+    let started_local = render::local_now_iso();
+    let started_utc = render::utc_now_iso();
+    let (child_env, stripped_env) = make_child_env();
+    let gpu_token: String = options
+        .gpu
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    let fallback_slug = format!(
+        "gpu-{}",
+        if gpu_token.is_empty() {
+            "gpu".to_string()
+        } else {
+            gpu_token
+        }
+    );
+    let stats = catalog_stats();
+    let mut report = AuditReport {
+        schema: SCHEMA_VERSION.to_string(),
+        generated_at: started_local.clone(),
+        generated_at_utc: started_utc.clone(),
+        tag: options.tag.clone(),
+        run_status: "IN_PROGRESS".to_string(),
+        abort_reason: None,
+        exit_code: EXIT_OK,
+        gpu_slug: fallback_slug.clone(),
+        runner: RunnerInfo {
+            script: concat!(env!("CARGO_MANIFEST_DIR"), "/src/nvapi_audit.rs").to_string(),
+            cli: render::clean_path_display(&cli_path),
+            gpu_selector: options.gpu.clone(),
+            timeout_s: options.timeout_s,
+            out_dir: render::clean_path_display(&out_dir),
+            only_family: families.clone(),
+            xid_check_enabled: !options.no_xid_check,
+            xid_guard_backend: if options.no_xid_check {
+                "disabled".to_string()
+            } else {
+                "uninitialised".to_string()
+            },
+            xid_guard_summary: if options.no_xid_check {
+                "disabled (--no-xid-check)".to_string()
+            } else {
+                "pending".to_string()
+            },
+            env_vars_stripped: stripped_env,
+            never_pass_flags: FORBIDDEN_FLAGS
+                .iter()
+                .map(|flag| (*flag).to_string())
+                .collect(),
+            skip_identity: options.skip_identity,
+            read_only_whitelist_commands: stats.probe_command_count,
+            mutating_commands_catalogued: stats.mutating_command_count,
+            catalog_notes_basis: CATALOG_NOTES_BASIS.to_string(),
+        },
+        environment: EnvironmentInfo {
+            date: started_local,
+            date_utc: started_utc,
+            hostname: render::hostname(),
+            uname: render::uname_string(),
+            platform: render::platform_string(),
+            kernel: render::kernel_release(),
+            driver_version: None,
+            gpu: EnvironmentGpu::initial(&options.gpu, &fallback_slug),
+            nvidia_smi: None,
+            get_info: None,
+            doctor: None,
+            identity_skipped: options.skip_identity,
+            captured_at: None,
+            captured_at_utc: None,
+            nvrm_version_file: None,
+            post_run_health: None,
+        },
+        doctor_interfaces: None,
+        summary: AuditSummary::default(),
+        probes: Vec::new(),
+        mutating_not_executed: mutating_catalog().to_vec(),
+        xid_events: Vec::new(),
+        compare: None,
+        json_path: String::new(),
+        md_path: String::new(),
+    };
+
+    let scan_env: ChildEnv = std::env::vars_os().collect();
+    let mut guard = XidGuard::with_binaries(
+        !options.no_xid_check,
+        deps.journalctl.clone(),
+        deps.dmesg.clone(),
+        scan_env,
+    );
+
+    let emit = |report: &mut AuditReport,
+                guard_backend: &str,
+                status: &str,
+                reason: Option<String>,
+                code: i32|
+     -> Result<AuditOutcome, AuditError> {
+        report.run_status = status.to_string();
+        report.abort_reason = reason;
+        report.exit_code = code;
+        report.runner.xid_guard_backend = guard_backend.to_string();
+        finalize_and_write_report(
+            report,
+            &options.tag,
+            &timestamp,
+            &out_dir,
+            &selected_probes,
+            baseline_data.as_ref().map(|data| {
+                (
+                    data,
+                    compare_path.as_deref().unwrap_or_else(|| Path::new("")),
+                )
+            }),
+        )
+    };
+
+    if guard.enabled {
+        match guard.initialize(deps.executor) {
+            Ok(()) => {
+                report.runner.xid_guard_backend = guard.backend.clone();
+                if !guard.baseline_hits.is_empty() {
+                    for line in &guard.baseline_hits {
+                        report.xid_events.push(XidEvent {
+                            phase: "baseline".to_string(),
+                            probe_id: None,
+                            source: guard.backend.clone(),
+                            line: line.clone(),
+                        });
+                    }
+                    report.runner.xid_guard_summary = format!(
+                        "{}: baseline Xid hit ({} lines)",
+                        guard.backend,
+                        guard.baseline_hits.len()
+                    );
+                    let backend = guard.backend.clone();
+                    return emit(
+                        &mut report,
+                        &backend,
+                        "ABORTED_XID",
+                        Some(
+                            "baseline kernel log contains Xid / PMU has halted / \
+                             RESET_REQUIRED; refusing to probe until investigated"
+                                .to_string(),
+                        ),
+                        EXIT_ABORTED_XID,
+                    );
+                }
+                report.runner.xid_guard_summary = format!("{}: baseline clean", guard.backend);
+            }
+            Err(err) => {
+                guard.backend = "unavailable".to_string();
+                report.runner.xid_guard_backend = guard.backend.clone();
+                report.runner.xid_guard_summary = format!("unavailable: {err}");
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "XID_GUARD_UNAVAILABLE",
+                    Some(err),
+                    EXIT_PREFLIGHT,
+                );
+            }
+        }
+    } else {
+        report.runner.xid_guard_summary =
+            "disabled (--no-xid-check; CLI output still scanned)".to_string();
+    }
+
+    let preflight_start = render::epoch_seconds_now();
+    let health = check_gpu_health(deps.executor, &child_env);
+    report.environment.nvidia_smi = Some(NvidiaSmiReport {
+        health: health.clone(),
+        devices: health.devices.clone(),
+    });
+    let first_device = health.devices.first();
+    let first_driver = first_device
+        .and_then(|device| device.get("driver_version"))
+        .cloned();
+    report.environment.driver_version = first_driver.clone();
+    report.environment.gpu = EnvironmentGpu {
+        selector: options.gpu.clone(),
+        slug: fallback_slug.clone(),
+        gpu_id: None,
+        name: first_device.and_then(|device| device.get("name")).cloned(),
+        codename: None,
+        arch: None,
+        bios_version: None,
+        gpu_type: None,
+        system_type: None,
+        driver_version: first_device
+            .and_then(|device| device.get("driver_version"))
+            .cloned(),
+        pci_bus_id: first_device
+            .and_then(|device| device.get("pci_bus_id"))
+            .cloned(),
+        uuid: first_device.and_then(|device| device.get("uuid")).cloned(),
+    };
+    if !health.ok {
+        let backend = guard.backend.clone();
+        return emit(
+            &mut report,
+            &backend,
+            "GPU_UNHEALTHY",
+            Some(health.reason.clone()),
+            EXIT_GPU_UNHEALTHY,
+        );
+    }
+
+    let identity = render::capture_identity(
+        deps.executor,
+        &cli_path,
+        &options.gpu,
+        &child_env,
+        &health,
+        options.skip_identity,
+    );
+    let info_output = identity
+        .get_info
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("output"));
+    let slug = if options.skip_identity {
+        fallback_slug.clone()
+    } else {
+        render::slugify_gpu(info_output, &options.gpu)
+    };
+    report.gpu_slug = slug.clone();
+    let gpu_summary = render::build_gpu_summary(&identity, &health, &options.gpu, &slug);
+    report.environment.captured_at = Some(identity.captured_at.clone());
+    report.environment.captured_at_utc = Some(identity.captured_at_utc.clone());
+    report.environment.hostname = identity.hostname.clone();
+    report.environment.uname = identity.uname.clone();
+    report.environment.platform = identity.platform.clone();
+    report.environment.kernel = identity.kernel.clone();
+    report.environment.driver_version = identity.driver_version.clone().or(first_driver);
+    report.environment.nvrm_version_file = identity.nvrm_version_file.clone();
+    report.environment.gpu = gpu_summary;
+    report.environment.get_info = identity.get_info.clone();
+    report.environment.doctor = identity.doctor.clone();
+    report.environment.identity_skipped = options.skip_identity;
+    report.doctor_interfaces = identity.doctor_interfaces.clone();
+    let doctor_interfaces = identity.doctor_interfaces;
+
+    if guard.enabled {
+        match guard.scan_since(Some(preflight_start - 1.0), deps.executor) {
+            Err(err) => {
+                report.xid_events.push(XidEvent {
+                    phase: "preflight".to_string(),
+                    probe_id: None,
+                    source: guard.backend.clone(),
+                    line: err.clone(),
+                });
+                report.runner.xid_guard_summary =
+                    format!("{}: preflight scan failed: {}", guard.backend, err);
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "XID_GUARD_FAILED",
+                    Some(err),
+                    EXIT_PREFLIGHT,
+                );
+            }
+            Ok(hits) if !hits.is_empty() => {
+                for line in &hits {
+                    report.xid_events.push(XidEvent {
+                        phase: "preflight".to_string(),
+                        probe_id: None,
+                        source: guard.backend.clone(),
+                        line: line.clone(),
+                    });
+                }
+                report.runner.xid_guard_summary = format!(
+                    "{}: preflight Xid hit ({} lines)",
+                    guard.backend,
+                    hits.len()
+                );
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "ABORTED_XID",
+                    Some(
+                        "Xid / PMU has halted / RESET_REQUIRED detected during \
+                         identity/preflight"
+                            .to_string(),
+                    ),
+                    EXIT_ABORTED_XID,
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let need_fixtures = selected_probes
+        .iter()
+        .any(|probe| probe.args.iter().any(|arg| arg.starts_with("{fixture_")));
+    let mut fixtures: HashMap<String, String> = HashMap::new();
+    let _fixture_guard: Option<TempDirGuard> = if need_fixtures {
+        let dir = render::new_temp_dir().map_err(AuditError::Usage)?;
+        match render::make_diff_fixtures(&dir) {
+            Ok(map) => {
+                fixtures = map;
+                Some(TempDirGuard(dir))
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(AuditError::Usage(err));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut results: Vec<ProbeRecord> = Vec::new();
+    let mut aborted = false;
+    let mut abort_status: Option<String> = None;
+    let mut abort_reason: Option<String> = None;
+    let mut abort_code = EXIT_OK;
+    let timeout = Duration::from_secs_f64(options.timeout_s);
+    for probe in &selected_probes {
+        if aborted {
+            results.push(make_not_run_record(
+                probe,
+                abort_reason
+                    .as_deref()
+                    .unwrap_or("not executed after abort"),
+            ));
+            continue;
+        }
+        let resolved_args = render::resolve_probe_args(probe, &fixtures);
+        if let Err(err) = assert_probe_allowed(probe, &resolved_args) {
+            let backend = guard.backend.clone();
+            return emit(
+                &mut report,
+                &backend,
+                "SAFETY_REFUSAL",
+                Some(err.0),
+                EXIT_USAGE,
+            );
+        }
+        let cli_text = cli_path.to_string_lossy().into_owned();
+        let argv = match build_argv(&cli_text, &options.gpu, probe, &resolved_args) {
+            Ok(argv) => argv,
+            Err(err) => {
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "SAFETY_REFUSAL",
+                    Some(err.0),
+                    EXIT_USAGE,
+                );
+            }
+        };
+        let probe_start = render::epoch_seconds_now();
+        let rr = deps.executor.run(&argv, timeout, &child_env);
+        let mut record = evaluate_probe(
+            probe,
+            &rr,
+            &argv,
+            &resolved_args,
+            options.timeout_s,
+            doctor_interfaces.as_ref(),
+        );
+        let out_hits = extract_cli_xid_lines(&rr.stdout, &rr.stderr);
+        let mut journal_hits: Vec<String> = Vec::new();
+        let mut guard_error: Option<String> = None;
+        if guard.enabled {
+            match guard.scan_since(Some(probe_start - 1.0), deps.executor) {
+                Ok(hits) => journal_hits = hits,
+                Err(err) => guard_error = Some(err),
+            }
+        }
+        let mut combined_hits: Vec<String> = journal_hits.clone();
+        for line in out_hits.iter().take(process::XID_LINE_LIMIT) {
+            combined_hits.push(format!("cli_output: {line}"));
+        }
+        record.xid_check = XidCheck {
+            checked: guard.enabled,
+            backend: Some(if guard.enabled {
+                guard.backend.clone()
+            } else {
+                "disabled".to_string()
+            }),
+            hits: combined_hits.clone(),
+            error: None,
+        };
+        if let Some(err) = &guard_error {
+            record.xid_check.error = Some(err.clone());
+            aborted = true;
+            abort_status = Some("XID_GUARD_FAILED".to_string());
+            abort_reason = Some(format!(
+                "kernel log scan failed after probe {}: {}",
+                probe.id, err
+            ));
+            abort_code = EXIT_PREFLIGHT;
+            report.runner.xid_guard_summary = format!(
+                "{}: probe scan failed after {}: {}",
+                guard.backend, probe.id, err
+            );
+        }
+        if !combined_hits.is_empty() {
+            for line in &journal_hits {
+                report.xid_events.push(XidEvent {
+                    phase: "probe".to_string(),
+                    probe_id: Some(probe.id.clone()),
+                    source: guard.backend.clone(),
+                    line: line.clone(),
+                });
+            }
+            for line in out_hits.iter().take(process::XID_LINE_LIMIT) {
+                report.xid_events.push(XidEvent {
+                    phase: "probe".to_string(),
+                    probe_id: Some(probe.id.clone()),
+                    source: "cli_output".to_string(),
+                    line: line.clone(),
+                });
+            }
+            let mut hit_sources: Vec<String> = Vec::new();
+            if !journal_hits.is_empty() {
+                hit_sources.push(format!("{} {}", guard.backend, journal_hits.len()));
+            }
+            if !out_hits.is_empty() {
+                hit_sources.push(format!(
+                    "cli_output {}",
+                    out_hits.len().min(process::XID_LINE_LIMIT)
+                ));
+            }
+            let source_text = if hit_sources.is_empty() {
+                guard.backend.clone()
+            } else {
+                hit_sources.join(", ")
+            };
+            report.runner.xid_guard_summary = format!(
+                "{}: Xid hit after probe {} ({} lines)",
+                source_text,
+                probe.id,
+                combined_hits.len()
+            );
+            record.verdict = "ABORTED_XID".to_string();
+            record.verdict_reason = format!(
+                "Xid / PMU has halted / RESET_REQUIRED detected after probe: {}",
+                truncate_text(&combined_hits[0], 140)
+            );
+            aborted = true;
+            abort_status = Some("ABORTED_XID".to_string());
+            abort_reason = Some(format!(
+                "Xid / PMU has halted / RESET_REQUIRED detected after probe {}",
+                probe.id
+            ));
+            abort_code = EXIT_ABORTED_XID;
+        }
+        results.push(record);
+    }
+    report.probes = results;
+    if let Some(status) = abort_status {
+        let backend = guard.backend.clone();
+        return emit(&mut report, &backend, &status, abort_reason, abort_code);
+    }
+
+    if guard.enabled {
+        match guard.scan_since(None, deps.executor) {
+            Err(err) => {
+                report.runner.xid_guard_summary =
+                    format!("{}: final scan failed: {}", guard.backend, err);
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "XID_GUARD_FAILED",
+                    Some(format!("final kernel log scan failed: {err}")),
+                    EXIT_PREFLIGHT,
+                );
+            }
+            Ok(hits) if !hits.is_empty() => {
+                for line in &hits {
+                    report.xid_events.push(XidEvent {
+                        phase: "final".to_string(),
+                        probe_id: None,
+                        source: guard.backend.clone(),
+                        line: line.clone(),
+                    });
+                }
+                report.runner.xid_guard_summary =
+                    format!("{}: final Xid hit ({} lines)", guard.backend, hits.len());
+                let backend = guard.backend.clone();
+                return emit(
+                    &mut report,
+                    &backend,
+                    "ABORTED_XID",
+                    Some(
+                        "Xid / PMU has halted / RESET_REQUIRED detected in final \
+                         kernel log scan"
+                            .to_string(),
+                    ),
+                    EXIT_ABORTED_XID,
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let post_health = check_gpu_health(deps.executor, &child_env);
+    let post_reason = post_health.reason.clone();
+    report.environment.post_run_health = Some(post_health.clone());
+    if !post_health.ok {
+        let backend = guard.backend.clone();
+        return emit(
+            &mut report,
+            &backend,
+            "GPU_UNHEALTHY_AFTER",
+            Some(post_reason),
+            EXIT_GPU_UNHEALTHY,
+        );
+    }
+    let backend = guard.backend.clone();
+    emit(&mut report, &backend, "COMPLETED", None, EXIT_OK)
+}

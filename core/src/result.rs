@@ -185,19 +185,23 @@ pub enum OperationKind {
     /// required µV offset from the live control/status snapshot. Shares the
     /// melonVolt write path with [`OperationKind::SetNvapiVoltRailOffset`].
     SetNvapiVoltRailTarget,
-    /// Write one melonVolt payload slot (0..6) of a volt-rail control entry.
+    /// Write one melonVolt payload slot (0..3) of a volt-rail control entry.
     /// Slot 0 = the µV offset [`OperationKind::SetNvapiVoltRailOffset`]
     /// covers; slot 2 = VRM max wall offset, slot 3 = VMIN/min-hold offset
-    /// (both P100/582.41-pinned); slots 1/4/5 are retained-but-quiet
-    /// firmware-opaque dwords.
+    /// (both P100/582.41-pinned); slot 1 is retained-but-quiet
+    /// firmware-opaque. Slots 4/5 are crash-documented and refused.
     SetNvapiVoltRailSlot,
     /// Zero melonVolt payload slots back to stock (default: mapped slots
-    /// 0..3; `slot` narrows to one, 0..5 honored as-is per user choice).
+    /// 0..3; `slot` narrows to one writable slot 0..3 — slots 4/5 are
+    /// crash-documented and refused by the library).
     ResetNvapiVoltRailLimit,
     /// Query the controllable clock-domain block (private ClockClient
     /// GetControl, RM 0x2080901b) — mask + per-domain type/range/offset.
     /// The Blackwell XBar family (reverse/melonvolt/xbar.txt).
     QueryNvapiClkDomains,
+    /// Resolve one ClkDomains record's runtime type and xOCD semantic
+    /// frequency/voltage VALUES[] slots. Read-only.
+    QueryNvapiClkDomainFieldSlots,
     /// Measure one domain's physical clock (private ClockClient
     /// MEASURE_FREQ, RM 0x20809006) via two-sample Δcounter/Δtimestamp.
     QueryNvapiClkDomainFreq,
@@ -328,7 +332,13 @@ pub enum OperationKind {
     /// MSIOCScanner drives on drivers >= 455.00 (Start 0xBC4AEE25 /
     /// Stop 0xC28B73DE / Revert 0xCC727B22). The scan runs inside the
     /// driver; the resulting V/F offsets are applied by the driver itself.
+    /// Write actions (Start/Stop/Revert) pre-wake GC6; the read-only Status
+    /// action uses [`OperationKind::QueryOemOcScannerStatus`] instead.
     OemOcScanner,
+    /// Query the driver-side OEM OC Scanner status (read-only — no GC6
+    /// pre-wake). Split from [`OperationKind::OemOcScanner`], whose
+    /// Start/Stop/Revert actions are writes.
+    QueryOemOcScannerStatus,
     /// Force a P-State via the private SetForcePstate (0x025BFB10).
     SetForcePstate,
     /// Release a force-locked pstate via EnableDynamicPstates(enable=0).
@@ -430,12 +440,9 @@ impl OperationKind {
                 | SetFanSpeed
                 | ResetFanSpeed
                 | SetPstateBaseVoltage
-                | SetNvapiOvervolt
                 | ResetLegacyGpcRailOvervoltLimit
                 | SetPstateClockOffset
                 | SetCoolerLevels
-                | ResetCoolerLevels
-                | SetFanPercent
                 | SetVfpFrequencyLock
                 | ResetVfpFrequencyLock
                 | SetVfpLockEntries
@@ -445,6 +452,9 @@ impl OperationKind {
                 | SetPublicVftablePointOffset
                 | SetPublicVftableRangeOffset
                 | SetDomainVfpDeltas
+                | SetPowerMode
+                | SetNvapiPerfLevelLock
+                | SetNvapiOvervolt
                 | SetVoltageBoost
                 | SetNvapiVfeVarEntry
                 | SetNvapiPowerLimits
@@ -452,29 +462,55 @@ impl OperationKind {
                 | SetNvapiDynamicBoost
                 | SetNvapiTgpWatt
                 | ResetNvapiTgpWatt
+                | SetPowerControlRow
                 | SetNvapiTargetTemp
                 | SetNvapiDNotifier
-                | SetNvapiPStateNative
+                | SetNvapiFramerateLimit
+                | SetNvapiI2cWrite
+                | SetNvapiThermalInput
+                | ResetNvapiThermalInputs
+                | SetNvapiThermalPolicyCurve
+                | ResetNvapiThermalPolicyCurve
+                | SetNvapiThermalPolicyRemoveTdp
+                | SetNvapiPowerChannelValue
+                | SetNvapiPowerCommand
+                | SetNvapiTopRelsRatio
+                | ResetTopRelsRatioToDefault
+                | SetTopRelsRatioSlotRaw
+                | SetSubdomainFreqRatio
+                | ResetSubdomainFreqRatio
                 | SetNvapiVoltRailOffset
                 | SetNvapiVoltRailTarget
+                | SetNvapiVoltRailSlot
+                | ResetNvapiVoltRailLimit
                 | SetNvapiClkDomainOffset
                 | SetNvapiEccConfiguration
-                | SetFanCurve
-                | ResetFanCurve
-                | ResetNvapiFanControl
-                | SetFanStop
-                | SetFanRpm
+                | SetVbiosOverride
+                | SetVbiosDirectPatch
+                | ClearVbiosOverride
+                | SetNvapiVfpPointPrivate
+                | SetNvapiVfpRangePrivate
+                | ResetNvapiVfpPrivate
+                | SetNvapiCoreVoltageControl
+                | SetNvapiPmgrVoltageArbiter
+                | SetNvapiBackgroundOcScanner
+                | OemOcScanner
+                | SetNvapiThermalSim
+                | DisableNvapiThermalSim
+                | SetNvapiPStateNative
                 | ResetNvapiPowerLimits
                 | ResetNvapiSensorLimits
+                | ResetCoolerLevels
                 | ResetPstateGlobalFreqOffset
+                | ProbeVoltageLimits
                 | SetLegacyClocks
                 | SetNvapiPstateLock
+                | SetNvmlPstateLock
                 | SetAutoboostStatus
                 | ResetAutoboostStatus
                 | SetAutoboostSupport
                 | SetEdid
                 | ClearEdid
-                | OemOcScanner
                 | SetForcePstate
                 | ResetForcePstate
                 | RestartDisplayDriver
@@ -484,17 +520,12 @@ impl OperationKind {
                 | SetNvapiPerfFreqCap
                 | SetNvapiOverclockedPstates
                 | SetNvapiPstates20PrivateDelta
-                | SetNvapiPowerChannelValue
-                | SetNvapiPowerCommand
-                | SetPowerControlRow
-                | SetNvapiTopRelsRatio
-                | SetNvapiVoltRailSlot
-                | ResetNvapiVoltRailLimit
-                | SetNvapiFramerateLimit
-                | SetNvapiI2cWrite
-                | SetTopRelsRatioSlotRaw
-                | SetSubdomainFreqRatio
-                | ResetSubdomainFreqRatio
+                | SetFanCurve
+                | ResetFanCurve
+                | ResetNvapiFanControl
+                | SetFanStop
+                | SetFanRpm
+                | SetFanPercent
         )
     }
 }
@@ -688,8 +719,18 @@ pub struct DNotifierInfo {
 /// All values are in **watts**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerCeilingInfo {
-    /// The power-policy entry index all three reads used.
+    /// The power-policy entry index all three reads used. When
+    /// `policy_index_known` is false this is nvapi-rs's unknown-index sentinel
+    /// (`usize::MAX`) — callers must not present/use it as a write target.
     pub policy_index: usize,
+    /// Whether `policy_index` names an actual policy-table entry.
+    pub policy_index_known: bool,
+    /// Provenance of `policy_index`: `"driver_active"`, `"scanned_policy_row"`,
+    /// `"unindexed_pattern_scan"`, or `"unavailable"`.
+    pub policy_index_source: &'static str,
+    /// Raw GetInfo buffer byte offset of the decoded triplet for the
+    /// small-stamp pattern-scan fallback.
+    pub raw_row_offset: Option<usize>,
     /// VBIOS rated/default TGP (nvidia-smi's "Default Power Limit"), if known.
     pub default_watt: Option<f64>,
     /// The requested TGP — what the TGP slider last wrote (nvidia-smi's
@@ -701,6 +742,12 @@ pub struct PowerCeilingInfo {
     /// The effective wall = `min` of the available caps above (only `None`
     /// when neither the requested TGP nor the D-Notifier cap was readable).
     pub ceiling_watt: Option<f64>,
+    /// True when the driver-reported TGP row's filtered max is absent by
+    /// design (sentinel 5001000/1001000/0 or no ceiling): `max_watt` is None
+    /// and callers must render unbounded/unsupported rather than a fabricated
+    /// ceiling. `default_watt` may still be a real value (GB10: 140 W,
+    /// `min_mw` and `max_mw` both filtered to None).
+    pub unbounded: bool,
 }
 
 /// One P-State entry from the native PerfPstatesGetInfo table (`0x7B30AE0D`):
@@ -787,6 +834,11 @@ pub struct NvapiFanPolicyInfo {
     pub raw: Vec<u8>,
     /// V1 only: decoded per-policy entries.
     pub entries: Vec<NvapiFanPolicyEntry>,
+    /// False when the driver answered with an all-zero V2 block / zero-count
+    /// V1 block (fanless SoC GPU) — callers must render unsupported + reason.
+    pub supported: bool,
+    /// Human-readable reason when `supported` is false.
+    pub reason: Option<&'static str>,
 }
 
 /// One legacy-V1 fan-policy entry.
@@ -850,6 +902,11 @@ pub struct VfeTablesState {
     pub var_control: Option<::nvapi::VfeVarControl>,
     pub equ_info: Option<::nvapi::VfeEquInfo>,
     pub equ_control: Option<::nvapi::VfeEquControl>,
+    /// Per-table error string when that table failed/absent (partial result).
+    pub var_info_error: Option<String>,
+    pub var_control_error: Option<String>,
+    pub equ_info_error: Option<String>,
+    pub equ_control_error: Option<String>,
 }
 
 /// One typed PerfVfeVar write outcome.
@@ -953,6 +1010,16 @@ pub struct TdpTempLimits {
     pub default_temp: Option<::nvapi::hi::Celsius>,
     pub max_temp: Option<::nvapi::hi::Celsius>,
     pub throttle_curve: Option<::nvapi::hi::PffCurve>,
+    /// Whether any temperature-limit range was produced (documented
+    /// ClientThermalPoliciesGetInfo entries, or the private target-temp
+    /// fallback on GB10/RTX 50 where the documented INFO table is empty).
+    pub temp_limit_supported: bool,
+    /// Provenance of the temperature range: `client-thermal-policies-getinfo`
+    /// (documented table), `private-target-temp-policy` (fallback), or None.
+    pub temp_limit_source: Option<&'static str>,
+    /// Explicit reason when `temp_limit_supported` is false (never four
+    /// silent nulls).
+    pub temp_limit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1087,6 +1154,8 @@ pub struct VbiosDirectPatchApply {
     pub replaced_existing: usize,
     /// 每片段：镜像内偏移 + 数据 hex + 旧 peak（自动 power patch 时）。
     pub patches: Vec<VbiosDirectPatchEntry>,
+    /// True when this was a --dry-run plan (registry untouched).
+    pub dry_run: bool,
     pub restart_hint: String,
 }
 
@@ -1112,4 +1181,518 @@ pub struct VbiosOverrideClear {
     /// 是否真的删除了值（false = 本来就不存在，幂等）。
     pub cleared: bool,
     pub restart_hint: String,
+}
+
+#[cfg(test)]
+mod operation_kind_write_tests {
+    use super::OperationKind;
+    use super::OperationKind::*;
+
+    const ALL: &[OperationKind] = &[
+        QueryGpuInfo,
+        QueryGpuSettings,
+        QueryGpuStatus,
+        QueryPowerLimits,
+        SetPowerLimit,
+        QueryTemperatureThresholds,
+        SetTemperatureLimit,
+        SetNvmlAcousticTemp,
+        QueryPstates,
+        QuerySupportedApplicationsClocks,
+        QueryClockOffset,
+        QueryPstateBaseVoltage,
+        SetClockOffset,
+        SetApplicationsClocks,
+        ResetLegacyApplicationFreqLock,
+        SetLockedClocks,
+        ResetFreqLock,
+        QueryFanInfo,
+        SetFanSpeed,
+        ResetFanSpeed,
+        SetPstateBaseVoltage,
+        ResetLegacyGpcRailOvervoltLimit,
+        SetPstateClockOffset,
+        SetCoolerLevels,
+        QueryVfpPointVoltage,
+        SetVfpFrequencyLock,
+        ResetVfpFrequencyLock,
+        SetVfpLockEntries,
+        SetGpcVoltLock,
+        ResetPublicVftableOffset,
+        ResetPublicVftableGpcLock,
+        SetPublicVftablePointOffset,
+        SetPublicVftableRangeOffset,
+        SetDomainVfpDeltas,
+        QueryDomainVfpPoints,
+        QueryDomainVfpIndices,
+        QueryLegacyCoreOvervoltRanges,
+        QueryLegacyP0CoreMaxVoltageDelta,
+        QueryNvapiThermalSettings,
+        GetPowerMode,
+        SetPowerMode,
+        SetNvapiPerfLevelLock,
+        SetNvapiOvervolt,
+        QueryVoltageBoost,
+        SetVoltageBoost,
+        QueryNvapiVfeTables,
+        SetNvapiVfeVarEntry,
+        SetNvapiPowerLimits,
+        SetNvapiSensorLimits,
+        SetNvapiDynamicBoost,
+        SetNvapiTgpWatt,
+        ResetNvapiTgpWatt,
+        QueryNvapiTgpWattRange,
+        QueryPowerControl,
+        SetPowerControlRow,
+        QueryNvapiTargetTempPolicies,
+        QueryNvapiTargetTempPolicyIndex,
+        SetNvapiTargetTemp,
+        QueryNvapiDNotifier,
+        SetNvapiDNotifier,
+        QueryNvapiPowerCeiling,
+        QueryNvapiVoltRails,
+        QueryNvapiFramerateLimit,
+        SetNvapiFramerateLimit,
+        QueryNvapiI2cRead,
+        SetNvapiI2cWrite,
+        QueryNvapiVoltDevices,
+        QueryNvapiBarInfo,
+        QueryNvapiComputeCaps,
+        QueryNvapiPowerChannels,
+        QueryNvapiPowerCommand,
+        QueryNvapiBoostLocks,
+        QueryNvapiThermalChannels,
+        QueryNvapiThermalInputs,
+        SetNvapiThermalInput,
+        ResetNvapiThermalInputs,
+        SetNvapiThermalPolicyCurve,
+        ResetNvapiThermalPolicyCurve,
+        QueryNvapiThermalPoliciesStatus,
+        SetNvapiThermalPolicyRemoveTdp,
+        QueryNvapiTargetRemoveTdpFlags,
+        QueryNvapiCompactThermalPolicies,
+        QueryNvapiRegisterThermals,
+        SetNvapiPowerChannelValue,
+        SetNvapiPowerCommand,
+        QueryNvapiTopRelsRatio,
+        SetNvapiTopRelsRatio,
+        ResetTopRelsRatioToDefault,
+        SetTopRelsRatioSlotRaw,
+        SetSubdomainFreqRatio,
+        ResetSubdomainFreqRatio,
+        QuerySubdomainFreqRatioSlot,
+        QueryTopRelsRelations,
+        SetNvapiVoltRailOffset,
+        SetNvapiVoltRailTarget,
+        SetNvapiVoltRailSlot,
+        ResetNvapiVoltRailLimit,
+        QueryNvapiClkDomains,
+        QueryNvapiClkDomainFieldSlots,
+        QueryNvapiClkDomainFreq,
+        SetNvapiClkDomainOffset,
+        SetNvapiEccConfiguration,
+        QueryNvapiClkVfPoints,
+        QueryNvapiClkVfControl,
+        QueryVbiosImage,
+        QueryVbiosSecurityInfo,
+        QueryVbiosStatusString,
+        QueryVbiosVersion,
+        QueryVbiosOverrideStatus,
+        SetVbiosOverride,
+        SetVbiosDirectPatch,
+        ClearVbiosOverride,
+        SetNvapiVfpPointPrivate,
+        SetNvapiVfpRangePrivate,
+        ResetNvapiVfpPrivate,
+        QueryNvapiCoreVoltageControl,
+        SetNvapiCoreVoltageControl,
+        QueryNvapiPmgrVoltageArbiter,
+        SetNvapiPmgrVoltageArbiter,
+        QueryNvapiRatedTdp,
+        SetNvapiBackgroundOcScanner,
+        QueryNvapiOcScannerIncomplete,
+        QueryNvapiThermalSim,
+        SetNvapiThermalSim,
+        DisableNvapiThermalSim,
+        QueryNvapiClkDomainFreqDetail,
+        QueryNvapiClkDomainFreqsBatch,
+        QueryNvapiClkDomainFreqDirect,
+        QueryNvapiClkDomainFreqsEnum,
+        QueryNvapiPStateLevels,
+        QueryNvapiPStateLockStatus,
+        SetNvapiPStateNative,
+        ResetNvapiPowerLimits,
+        ResetNvapiSensorLimits,
+        ResetCoolerLevels,
+        ResetPstateGlobalFreqOffset,
+        QueryTdpTempLimits,
+        ProbeVoltageLimits,
+        CheckVoltageFrequency,
+        SetLegacyClocks,
+        SetNvapiPstateLock,
+        SetNvmlPstateLock,
+        SetAutoboostStatus,
+        ResetAutoboostStatus,
+        QueryAutoBoost,
+        SetAutoboostSupport,
+        QueryApiRestriction,
+        QueryDisplays,
+        QueryEdid,
+        SetEdid,
+        ClearEdid,
+        QueryThrottleReasons,
+        QueryViolationStatus,
+        OemOcScanner,
+        QueryOemOcScannerStatus,
+        SetForcePstate,
+        ResetForcePstate,
+        RestartDisplayDriver,
+        SetBb2Active,
+        SetWm2Active,
+        SetWm2Mode,
+        SetNvapiPerfFreqCap,
+        SetNvapiOverclockedPstates,
+        QueryNvapiPstates20Private,
+        SetNvapiPstates20PrivateDelta,
+        GetFanCurves,
+        SetFanCurve,
+        ResetFanCurve,
+        ResetNvapiFanControl,
+        SetFanStop,
+        QueryNvapiCoolerInfo,
+        QueryNvapiFanPolicyInfo,
+        SetFanRpm,
+        SetFanPercent,
+        QueryNvapiAdcDevices,
+    ];
+
+    const WRITES: &[OperationKind] = &[
+        SetPowerLimit,
+        SetTemperatureLimit,
+        SetNvmlAcousticTemp,
+        SetClockOffset,
+        SetApplicationsClocks,
+        ResetLegacyApplicationFreqLock,
+        SetLockedClocks,
+        ResetFreqLock,
+        SetFanSpeed,
+        ResetFanSpeed,
+        SetPstateBaseVoltage,
+        ResetLegacyGpcRailOvervoltLimit,
+        SetPstateClockOffset,
+        SetCoolerLevels,
+        SetVfpFrequencyLock,
+        ResetVfpFrequencyLock,
+        SetVfpLockEntries,
+        SetGpcVoltLock,
+        ResetPublicVftableOffset,
+        ResetPublicVftableGpcLock,
+        SetPublicVftablePointOffset,
+        SetPublicVftableRangeOffset,
+        SetDomainVfpDeltas,
+        SetPowerMode,
+        SetNvapiPerfLevelLock,
+        SetNvapiOvervolt,
+        SetVoltageBoost,
+        SetNvapiVfeVarEntry,
+        SetNvapiPowerLimits,
+        SetNvapiSensorLimits,
+        SetNvapiDynamicBoost,
+        SetNvapiTgpWatt,
+        ResetNvapiTgpWatt,
+        SetPowerControlRow,
+        SetNvapiTargetTemp,
+        SetNvapiDNotifier,
+        SetNvapiFramerateLimit,
+        SetNvapiI2cWrite,
+        SetNvapiThermalInput,
+        ResetNvapiThermalInputs,
+        SetNvapiThermalPolicyCurve,
+        ResetNvapiThermalPolicyCurve,
+        SetNvapiThermalPolicyRemoveTdp,
+        SetNvapiPowerChannelValue,
+        SetNvapiPowerCommand,
+        SetNvapiTopRelsRatio,
+        ResetTopRelsRatioToDefault,
+        SetTopRelsRatioSlotRaw,
+        SetSubdomainFreqRatio,
+        ResetSubdomainFreqRatio,
+        SetNvapiVoltRailOffset,
+        SetNvapiVoltRailTarget,
+        SetNvapiVoltRailSlot,
+        ResetNvapiVoltRailLimit,
+        SetNvapiClkDomainOffset,
+        SetNvapiEccConfiguration,
+        SetVbiosOverride,
+        SetVbiosDirectPatch,
+        ClearVbiosOverride,
+        SetNvapiVfpPointPrivate,
+        SetNvapiVfpRangePrivate,
+        ResetNvapiVfpPrivate,
+        SetNvapiCoreVoltageControl,
+        SetNvapiPmgrVoltageArbiter,
+        SetNvapiBackgroundOcScanner,
+        OemOcScanner,
+        SetNvapiThermalSim,
+        DisableNvapiThermalSim,
+        SetNvapiPStateNative,
+        ResetNvapiPowerLimits,
+        ResetNvapiSensorLimits,
+        ResetCoolerLevels,
+        ResetPstateGlobalFreqOffset,
+        ProbeVoltageLimits,
+        SetLegacyClocks,
+        SetNvapiPstateLock,
+        SetNvmlPstateLock,
+        SetAutoboostStatus,
+        ResetAutoboostStatus,
+        SetAutoboostSupport,
+        SetEdid,
+        ClearEdid,
+        SetForcePstate,
+        ResetForcePstate,
+        RestartDisplayDriver,
+        SetBb2Active,
+        SetWm2Active,
+        SetWm2Mode,
+        SetNvapiPerfFreqCap,
+        SetNvapiOverclockedPstates,
+        SetNvapiPstates20PrivateDelta,
+        SetFanCurve,
+        ResetFanCurve,
+        ResetNvapiFanControl,
+        SetFanStop,
+        SetFanRpm,
+        SetFanPercent,
+    ];
+
+    /// Exhaustive match: adding an OperationKind variant without updating the
+    /// write classification/test fails to compile.
+    fn variant_name(k: OperationKind) -> &'static str {
+        match k {
+            QueryGpuInfo => "QueryGpuInfo",
+            QueryGpuSettings => "QueryGpuSettings",
+            QueryGpuStatus => "QueryGpuStatus",
+            QueryPowerLimits => "QueryPowerLimits",
+            SetPowerLimit => "SetPowerLimit",
+            QueryTemperatureThresholds => "QueryTemperatureThresholds",
+            SetTemperatureLimit => "SetTemperatureLimit",
+            SetNvmlAcousticTemp => "SetNvmlAcousticTemp",
+            QueryPstates => "QueryPstates",
+            QuerySupportedApplicationsClocks => "QuerySupportedApplicationsClocks",
+            QueryClockOffset => "QueryClockOffset",
+            QueryPstateBaseVoltage => "QueryPstateBaseVoltage",
+            SetClockOffset => "SetClockOffset",
+            SetApplicationsClocks => "SetApplicationsClocks",
+            ResetLegacyApplicationFreqLock => "ResetLegacyApplicationFreqLock",
+            SetLockedClocks => "SetLockedClocks",
+            ResetFreqLock => "ResetFreqLock",
+            QueryFanInfo => "QueryFanInfo",
+            SetFanSpeed => "SetFanSpeed",
+            ResetFanSpeed => "ResetFanSpeed",
+            SetPstateBaseVoltage => "SetPstateBaseVoltage",
+            ResetLegacyGpcRailOvervoltLimit => "ResetLegacyGpcRailOvervoltLimit",
+            SetPstateClockOffset => "SetPstateClockOffset",
+            SetCoolerLevels => "SetCoolerLevels",
+            QueryVfpPointVoltage => "QueryVfpPointVoltage",
+            SetVfpFrequencyLock => "SetVfpFrequencyLock",
+            ResetVfpFrequencyLock => "ResetVfpFrequencyLock",
+            SetVfpLockEntries => "SetVfpLockEntries",
+            SetGpcVoltLock => "SetGpcVoltLock",
+            ResetPublicVftableOffset => "ResetPublicVftableOffset",
+            ResetPublicVftableGpcLock => "ResetPublicVftableGpcLock",
+            SetPublicVftablePointOffset => "SetPublicVftablePointOffset",
+            SetPublicVftableRangeOffset => "SetPublicVftableRangeOffset",
+            SetDomainVfpDeltas => "SetDomainVfpDeltas",
+            QueryDomainVfpPoints => "QueryDomainVfpPoints",
+            QueryDomainVfpIndices => "QueryDomainVfpIndices",
+            QueryLegacyCoreOvervoltRanges => "QueryLegacyCoreOvervoltRanges",
+            QueryLegacyP0CoreMaxVoltageDelta => "QueryLegacyP0CoreMaxVoltageDelta",
+            QueryNvapiThermalSettings => "QueryNvapiThermalSettings",
+            GetPowerMode => "GetPowerMode",
+            SetPowerMode => "SetPowerMode",
+            SetNvapiPerfLevelLock => "SetNvapiPerfLevelLock",
+            SetNvapiOvervolt => "SetNvapiOvervolt",
+            QueryVoltageBoost => "QueryVoltageBoost",
+            SetVoltageBoost => "SetVoltageBoost",
+            QueryNvapiVfeTables => "QueryNvapiVfeTables",
+            SetNvapiVfeVarEntry => "SetNvapiVfeVarEntry",
+            SetNvapiPowerLimits => "SetNvapiPowerLimits",
+            SetNvapiSensorLimits => "SetNvapiSensorLimits",
+            SetNvapiDynamicBoost => "SetNvapiDynamicBoost",
+            SetNvapiTgpWatt => "SetNvapiTgpWatt",
+            ResetNvapiTgpWatt => "ResetNvapiTgpWatt",
+            QueryNvapiTgpWattRange => "QueryNvapiTgpWattRange",
+            QueryPowerControl => "QueryPowerControl",
+            SetPowerControlRow => "SetPowerControlRow",
+            QueryNvapiTargetTempPolicies => "QueryNvapiTargetTempPolicies",
+            QueryNvapiTargetTempPolicyIndex => "QueryNvapiTargetTempPolicyIndex",
+            SetNvapiTargetTemp => "SetNvapiTargetTemp",
+            QueryNvapiDNotifier => "QueryNvapiDNotifier",
+            SetNvapiDNotifier => "SetNvapiDNotifier",
+            QueryNvapiPowerCeiling => "QueryNvapiPowerCeiling",
+            QueryNvapiVoltRails => "QueryNvapiVoltRails",
+            QueryNvapiFramerateLimit => "QueryNvapiFramerateLimit",
+            SetNvapiFramerateLimit => "SetNvapiFramerateLimit",
+            QueryNvapiI2cRead => "QueryNvapiI2cRead",
+            SetNvapiI2cWrite => "SetNvapiI2cWrite",
+            QueryNvapiVoltDevices => "QueryNvapiVoltDevices",
+            QueryNvapiBarInfo => "QueryNvapiBarInfo",
+            QueryNvapiComputeCaps => "QueryNvapiComputeCaps",
+            QueryNvapiPowerChannels => "QueryNvapiPowerChannels",
+            QueryNvapiPowerCommand => "QueryNvapiPowerCommand",
+            QueryNvapiBoostLocks => "QueryNvapiBoostLocks",
+            QueryNvapiThermalChannels => "QueryNvapiThermalChannels",
+            QueryNvapiThermalInputs => "QueryNvapiThermalInputs",
+            SetNvapiThermalInput => "SetNvapiThermalInput",
+            ResetNvapiThermalInputs => "ResetNvapiThermalInputs",
+            SetNvapiThermalPolicyCurve => "SetNvapiThermalPolicyCurve",
+            ResetNvapiThermalPolicyCurve => "ResetNvapiThermalPolicyCurve",
+            QueryNvapiThermalPoliciesStatus => "QueryNvapiThermalPoliciesStatus",
+            SetNvapiThermalPolicyRemoveTdp => "SetNvapiThermalPolicyRemoveTdp",
+            QueryNvapiTargetRemoveTdpFlags => "QueryNvapiTargetRemoveTdpFlags",
+            QueryNvapiCompactThermalPolicies => "QueryNvapiCompactThermalPolicies",
+            QueryNvapiRegisterThermals => "QueryNvapiRegisterThermals",
+            SetNvapiPowerChannelValue => "SetNvapiPowerChannelValue",
+            SetNvapiPowerCommand => "SetNvapiPowerCommand",
+            QueryNvapiTopRelsRatio => "QueryNvapiTopRelsRatio",
+            SetNvapiTopRelsRatio => "SetNvapiTopRelsRatio",
+            ResetTopRelsRatioToDefault => "ResetTopRelsRatioToDefault",
+            SetTopRelsRatioSlotRaw => "SetTopRelsRatioSlotRaw",
+            SetSubdomainFreqRatio => "SetSubdomainFreqRatio",
+            ResetSubdomainFreqRatio => "ResetSubdomainFreqRatio",
+            QuerySubdomainFreqRatioSlot => "QuerySubdomainFreqRatioSlot",
+            QueryTopRelsRelations => "QueryTopRelsRelations",
+            SetNvapiVoltRailOffset => "SetNvapiVoltRailOffset",
+            SetNvapiVoltRailTarget => "SetNvapiVoltRailTarget",
+            SetNvapiVoltRailSlot => "SetNvapiVoltRailSlot",
+            ResetNvapiVoltRailLimit => "ResetNvapiVoltRailLimit",
+            QueryNvapiClkDomains => "QueryNvapiClkDomains",
+            QueryNvapiClkDomainFieldSlots => "QueryNvapiClkDomainFieldSlots",
+            QueryNvapiClkDomainFreq => "QueryNvapiClkDomainFreq",
+            SetNvapiClkDomainOffset => "SetNvapiClkDomainOffset",
+            SetNvapiEccConfiguration => "SetNvapiEccConfiguration",
+            QueryNvapiClkVfPoints => "QueryNvapiClkVfPoints",
+            QueryNvapiClkVfControl => "QueryNvapiClkVfControl",
+            QueryVbiosImage => "QueryVbiosImage",
+            QueryVbiosSecurityInfo => "QueryVbiosSecurityInfo",
+            QueryVbiosStatusString => "QueryVbiosStatusString",
+            QueryVbiosVersion => "QueryVbiosVersion",
+            QueryVbiosOverrideStatus => "QueryVbiosOverrideStatus",
+            SetVbiosOverride => "SetVbiosOverride",
+            SetVbiosDirectPatch => "SetVbiosDirectPatch",
+            ClearVbiosOverride => "ClearVbiosOverride",
+            SetNvapiVfpPointPrivate => "SetNvapiVfpPointPrivate",
+            SetNvapiVfpRangePrivate => "SetNvapiVfpRangePrivate",
+            ResetNvapiVfpPrivate => "ResetNvapiVfpPrivate",
+            QueryNvapiCoreVoltageControl => "QueryNvapiCoreVoltageControl",
+            SetNvapiCoreVoltageControl => "SetNvapiCoreVoltageControl",
+            QueryNvapiPmgrVoltageArbiter => "QueryNvapiPmgrVoltageArbiter",
+            SetNvapiPmgrVoltageArbiter => "SetNvapiPmgrVoltageArbiter",
+            QueryNvapiRatedTdp => "QueryNvapiRatedTdp",
+            SetNvapiBackgroundOcScanner => "SetNvapiBackgroundOcScanner",
+            QueryNvapiOcScannerIncomplete => "QueryNvapiOcScannerIncomplete",
+            QueryNvapiThermalSim => "QueryNvapiThermalSim",
+            SetNvapiThermalSim => "SetNvapiThermalSim",
+            DisableNvapiThermalSim => "DisableNvapiThermalSim",
+            QueryNvapiClkDomainFreqDetail => "QueryNvapiClkDomainFreqDetail",
+            QueryNvapiClkDomainFreqsBatch => "QueryNvapiClkDomainFreqsBatch",
+            QueryNvapiClkDomainFreqDirect => "QueryNvapiClkDomainFreqDirect",
+            QueryNvapiClkDomainFreqsEnum => "QueryNvapiClkDomainFreqsEnum",
+            QueryNvapiPStateLevels => "QueryNvapiPStateLevels",
+            QueryNvapiPStateLockStatus => "QueryNvapiPStateLockStatus",
+            SetNvapiPStateNative => "SetNvapiPStateNative",
+            ResetNvapiPowerLimits => "ResetNvapiPowerLimits",
+            ResetNvapiSensorLimits => "ResetNvapiSensorLimits",
+            ResetCoolerLevels => "ResetCoolerLevels",
+            ResetPstateGlobalFreqOffset => "ResetPstateGlobalFreqOffset",
+            QueryTdpTempLimits => "QueryTdpTempLimits",
+            ProbeVoltageLimits => "ProbeVoltageLimits",
+            CheckVoltageFrequency => "CheckVoltageFrequency",
+            SetLegacyClocks => "SetLegacyClocks",
+            SetNvapiPstateLock => "SetNvapiPstateLock",
+            SetNvmlPstateLock => "SetNvmlPstateLock",
+            SetAutoboostStatus => "SetAutoboostStatus",
+            ResetAutoboostStatus => "ResetAutoboostStatus",
+            QueryAutoBoost => "QueryAutoBoost",
+            SetAutoboostSupport => "SetAutoboostSupport",
+            QueryApiRestriction => "QueryApiRestriction",
+            QueryDisplays => "QueryDisplays",
+            QueryEdid => "QueryEdid",
+            SetEdid => "SetEdid",
+            ClearEdid => "ClearEdid",
+            QueryThrottleReasons => "QueryThrottleReasons",
+            QueryViolationStatus => "QueryViolationStatus",
+            OemOcScanner => "OemOcScanner",
+            QueryOemOcScannerStatus => "QueryOemOcScannerStatus",
+            SetForcePstate => "SetForcePstate",
+            ResetForcePstate => "ResetForcePstate",
+            RestartDisplayDriver => "RestartDisplayDriver",
+            SetBb2Active => "SetBb2Active",
+            SetWm2Active => "SetWm2Active",
+            SetWm2Mode => "SetWm2Mode",
+            SetNvapiPerfFreqCap => "SetNvapiPerfFreqCap",
+            SetNvapiOverclockedPstates => "SetNvapiOverclockedPstates",
+            QueryNvapiPstates20Private => "QueryNvapiPstates20Private",
+            SetNvapiPstates20PrivateDelta => "SetNvapiPstates20PrivateDelta",
+            GetFanCurves => "GetFanCurves",
+            SetFanCurve => "SetFanCurve",
+            ResetFanCurve => "ResetFanCurve",
+            ResetNvapiFanControl => "ResetNvapiFanControl",
+            SetFanStop => "SetFanStop",
+            QueryNvapiCoolerInfo => "QueryNvapiCoolerInfo",
+            QueryNvapiFanPolicyInfo => "QueryNvapiFanPolicyInfo",
+            SetFanRpm => "SetFanRpm",
+            SetFanPercent => "SetFanPercent",
+            QueryNvapiAdcDevices => "QueryNvapiAdcDevices",
+        }
+    }
+
+    #[test]
+    fn is_nvapi_write_is_exhaustive_and_complete() {
+        assert_eq!(ALL.len(), 175, "update ALL when OperationKind grows");
+        assert_eq!(WRITES.len(), 97);
+        for &k in ALL {
+            assert_eq!(
+                k.is_nvapi_write(),
+                WRITES.contains(&k),
+                "unexpected is_nvapi_write for {}",
+                variant_name(k)
+            );
+        }
+        // Spot-check the user-requested G41 additions and the OemOcScanner fix.
+        for k in [
+            SetPowerMode,
+            SetNvapiPerfLevelLock,
+            SetNvapiThermalInput,
+            ResetNvapiThermalInputs,
+            SetNvapiThermalPolicyCurve,
+            ResetNvapiThermalPolicyCurve,
+            SetNvapiThermalPolicyRemoveTdp,
+            ResetTopRelsRatioToDefault,
+            SetVbiosOverride,
+            SetVbiosDirectPatch,
+            ClearVbiosOverride,
+            SetNvapiVfpPointPrivate,
+            SetNvapiVfpRangePrivate,
+            ResetNvapiVfpPrivate,
+            SetNvapiCoreVoltageControl,
+            SetNvapiPmgrVoltageArbiter,
+            SetNvapiBackgroundOcScanner,
+            SetNvapiThermalSim,
+            DisableNvapiThermalSim,
+            ProbeVoltageLimits,
+            SetNvmlPstateLock,
+        ] {
+            assert!(
+                k.is_nvapi_write(),
+                "{} must be classified as a write",
+                variant_name(k)
+            );
+        }
+        // G41: OemOcScanner control actions pre-wake; its read-only Status
+        // action is split into QueryOemOcScannerStatus and must not wake.
+        assert!(OemOcScanner.is_nvapi_write());
+        assert!(!QueryOemOcScannerStatus.is_nvapi_write());
+    }
 }

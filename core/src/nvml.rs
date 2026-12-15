@@ -51,6 +51,14 @@ pub fn query_nvml_uuid(nvml: &Nvml, gpu_id: u32) -> Option<String> {
     device.uuid().ok()
 }
 
+/// Query the NVML product name string (e.g. `"NVIDIA GB10"`). Used as the
+/// fail-safe SoC identity signal when only the NVML backend is available to
+/// the GB10 write-qualification gate.
+pub fn query_nvml_name(nvml: &Nvml, gpu_id: u32) -> Option<String> {
+    let device = find_nvml_device(nvml, gpu_id)?;
+    device.name().ok()
+}
+
 /// Query the VBIOS version string via NVML (e.g. `9A.0B.34.00.00`).
 ///
 /// This is the only VBIOS surface NVML exposes — it is what `nvidia-smi`
@@ -593,6 +601,18 @@ pub fn set_fan_speed(
             level
         )));
     }
+    if let Some(count) = get_nvml_num_fans(nvml, gpu_id)
+        && fan_idx >= count
+    {
+        return Err(Error::Custom(if count == 0 {
+            format!("fanless GPU {gpu_id} (NVML reports 0 fans) — cannot set fan index {fan_idx}")
+        } else {
+            format!(
+                "fan index {fan_idx} out of range: GPU {gpu_id} reports {count} fan(s) (valid 0..{})",
+                count - 1
+            )
+        }));
+    }
     let mut device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .set_fan_control_policy(fan_idx, policy)
@@ -603,6 +623,18 @@ pub fn set_fan_speed(
 }
 
 pub fn set_default_fan_speed(nvml: &Nvml, gpu_id: u32, fan_idx: u32) -> Result<(), Error> {
+    if let Some(count) = get_nvml_num_fans(nvml, gpu_id)
+        && fan_idx >= count
+    {
+        return Err(Error::Custom(if count == 0 {
+            format!("fanless GPU {gpu_id} (NVML reports 0 fans) — cannot reset fan index {fan_idx}")
+        } else {
+            format!(
+                "fan index {fan_idx} out of range: GPU {gpu_id} reports {count} fan(s) (valid 0..{})",
+                count - 1
+            )
+        }));
+    }
     let mut device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .set_default_fan_speed(fan_idx)
@@ -756,6 +788,20 @@ pub fn set_nvml_pstate_lock(
 
     let min_target_mem_clock_mhz = low_perf_entry.3;
     let max_target_mem_clock_mhz = high_perf_entry.4;
+    if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
+        return Err(Error::Custom(format!(
+            "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
+             (unified-memory / GB10 SoC or NVML memory reporting N/A) — refusing to derive a \
+             spurious 0-{margin} MHz memory lock; use an explicit locked-memory-clock window instead",
+            margin = NVML_PSTATE_LOCK_MARGIN_MHZ
+        )));
+    }
+    if max_target_mem_clock_mhz == 0 || max_target_mem_clock_mhz < min_target_mem_clock_mhz {
+        return Err(Error::Custom(format!(
+            "memory P-State clock range for {range_label} on GPU {gpu_id} is invalid \
+             (min={min_target_mem_clock_mhz} MHz, max={max_target_mem_clock_mhz} MHz) — refusing to derive a memory lock"
+        )));
+    }
     let min_lock_mhz = min_target_mem_clock_mhz.saturating_sub(NVML_PSTATE_LOCK_MARGIN_MHZ);
     let max_lock_mhz = max_target_mem_clock_mhz.saturating_add(NVML_PSTATE_LOCK_MARGIN_MHZ);
 

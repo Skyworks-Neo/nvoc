@@ -29,6 +29,8 @@ pub struct RmGpuInfo {
     pub rop_operations_count: Option<u32>,
     /// GR_GET_GLOBAL_SM_ORDER `numSm`.
     pub sm_count: Option<u32>,
+    /// GR_GET_GLOBAL_SM_ORDER `numTpc`.
+    pub num_tpc: Option<u32>,
 }
 
 /// Whether the RM lane can run on this platform (Linux with the NVIDIA
@@ -202,7 +204,12 @@ mod imp {
         ugpu_id: u16,
         physical_cpc_id: u16,
         virtual_tpc_id: u16,
+        /// 20-byte record stride (10 u16): the RM layout pads each SM
+        /// record to 20 B so 512 records span 0x2800 exactly, placing
+        /// numSm@0x2800 / numTpc@0x2802.
+        reserved: u16,
     }
+    const _: () = assert!(std::mem::size_of::<GrGlobalSmId>() == 20);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -220,7 +227,7 @@ mod imp {
         _align: [u8; 4],
         gr_route_info: Nv0080GrRouteInfo,
     }
-    const _: () = assert!(std::mem::size_of::<Nv2080GrGlobalSmOrderParams>() == 9240);
+    const _: () = assert!(std::mem::size_of::<Nv2080GrGlobalSmOrderParams>() == 10264);
 
     // --- handle stack ---------------------------------------------------------
 
@@ -264,13 +271,16 @@ mod imp {
                     Error::Custom(format!("could not open /dev/nvidia{minor_number}: {e}"))
                 })?;
 
-            // Bind the device fd to the client (NV_ESC_REGISTER_FD, fd by value).
-            let mut device_fd = device.as_raw_fd();
+            // Bind the device fd to the client. Correct ABI (LACT / RM
+            // nv-ioctl): ioctl(device_fd, _IOWR('F', 0xC9, u32), &ctl_fd)
+            // where the argument is the nvidiactl fd — the old reversed form
+            // (ioctl on nvidiactl with device_fd by value) always failed.
+            let mut ctl_fd = nvidiactl.as_raw_fd();
             raw_ioctl(
-                nvidiactl.as_raw_fd(),
+                device.as_raw_fd(),
                 NV_ESC_REGISTER_FD,
                 std::mem::size_of::<c_int>(),
-                ptr::from_mut(&mut device_fd).cast(),
+                ptr::from_mut(&mut ctl_fd).cast(),
             )?;
 
             let mut device_params = Nv0080AllocParameters {
@@ -330,14 +340,14 @@ mod imp {
         }
 
         fn fb_info(&self, indices: &[u32]) -> Result<Vec<Nv2080FbInfo>, Error> {
+            if indices.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut infos: Vec<Nv2080FbInfo> = indices
                 .iter()
                 .map(|&index| Nv2080FbInfo { index, data: 0 })
                 .collect();
-            let mut params = Nv2080FbGetInfoParams {
-                fb_info_list_size: infos.len() as u32,
-                fb_info_list: ptr::from_mut(&mut infos).addr() as u64,
-            };
+            let mut params = fb_get_info_params(&mut infos);
             self.rm_control(NV2080_CTRL_CMD_FB_GET_INFO, &mut params)?;
             Ok(infos)
         }
@@ -352,11 +362,7 @@ mod imp {
                 FB_INFO_INDEX_L2CACHE_SIZE,
                 FB_INFO_INDEX_MEMORYINFO_VENDOR_ID,
             ])?;
-            info.ram_size_kb = fb.first().map(|i| i.data).filter(|&d| d != 0);
-            info.bus_width = fb.get(1).map(|i| i.data).filter(|&d| d != 0);
-            info.ram_type = fb.get(2).and_then(|i| decode_ram_type(i.data));
-            info.l2_cache_size = fb.get(3).map(|i| i.data).filter(|&d| d != 0);
-            info.ram_vendor = fb.get(4).and_then(|i| decode_ram_vendor(i.data));
+            apply_fb_info(&mut info, &fb);
 
             let mut rop = Nv2080GrRopInfoParams::default();
             if self
@@ -368,7 +374,7 @@ mod imp {
                 info.rop_operations_count = Some(rop.rop_operations_count).filter(|&v| v != 0);
             }
 
-            // ~9 KB params blob — keep it heap-side.
+            // ~10 KB params blob — keep it heap-side (exact 10264 B layout).
             let mut sm_order = Box::new(Nv2080GrGlobalSmOrderParams {
                 global_sm_id: [GrGlobalSmId::default(); 512],
                 num_sm: 0,
@@ -380,7 +386,7 @@ mod imp {
                 .rm_control(NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER, &mut *sm_order)
                 .is_ok()
             {
-                info.sm_count = Some(u32::from(sm_order.num_sm)).filter(|&v| v != 0);
+                apply_sm_order(&mut info, sm_order.num_sm, sm_order.num_tpc);
             }
 
             Ok(info)
@@ -419,6 +425,35 @@ mod imp {
             )));
         }
         Ok(request.h_object_new)
+    }
+
+    /// Build the RM FB_GET_INFO request parameters. `fb_info_list` must point
+    /// at the Vec's element buffer (`fb_info_list_size` × 8 B, in/out), NOT at
+    /// the Vec header on the stack: the kernel writes the returned `data`
+    /// dwords through this pointer, and passing `&mut infos` overwrites the
+    /// Vec's (ptr, cap, len) metadata and crashes on the next access (F1/G31).
+    fn fb_get_info_params(infos: &mut [Nv2080FbInfo]) -> Nv2080FbGetInfoParams {
+        Nv2080FbGetInfoParams {
+            fb_info_list_size: infos.len() as u32,
+            fb_info_list: infos.as_mut_ptr() as u64,
+        }
+    }
+
+    /// Apply the known-5 FB_INFO batch (RAM size/bus width/type/L2/vendor) to
+    /// the summary, keeping each field None for a zero/unknown value.
+    fn apply_fb_info(info: &mut RmGpuInfo, fb: &[Nv2080FbInfo]) {
+        info.ram_size_kb = fb.first().map(|i| i.data).filter(|&d| d != 0);
+        info.bus_width = fb.get(1).map(|i| i.data).filter(|&d| d != 0);
+        info.ram_type = fb.get(2).and_then(|i| decode_ram_type(i.data));
+        info.l2_cache_size = fb.get(3).map(|i| i.data).filter(|&d| d != 0);
+        info.ram_vendor = fb.get(4).and_then(|i| decode_ram_vendor(i.data));
+    }
+
+    /// Apply the GR_GET_GLOBAL_SM_ORDER counts to the summary, keeping each
+    /// field None for a zero count.
+    fn apply_sm_order(info: &mut RmGpuInfo, num_sm: u16, num_tpc: u16) {
+        info.sm_count = Some(u32::from(num_sm)).filter(|&v| v != 0);
+        info.num_tpc = Some(u32::from(num_tpc)).filter(|&v| v != 0);
     }
 
     fn decode_ram_type(value: u32) -> Option<String> {
@@ -467,6 +502,95 @@ mod imp {
 
     pub fn collect(minor_number: u32) -> Result<RmGpuInfo, Error> {
         RmHandle::open(minor_number)?.collect_info()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Regression F1/G31: the FB_GET_INFO request must pass the element
+        /// buffer address, not the Vec header address. The old code passed
+        /// `ptr::from_mut(&mut infos)`, so the kernel's in-place answer
+        /// overwrote the Vec's ptr/len/cap and the caller SIGSEGV'd.
+        #[test]
+        fn fb_batch_request_points_at_vec_elements_not_header() {
+            let mut infos: Vec<Nv2080FbInfo> = (0..5u32)
+                .map(|index| Nv2080FbInfo { index, data: 0 })
+                .collect();
+            let header_addr = ptr::from_mut(&mut infos).addr() as u64;
+            let element_addr = infos.as_ptr() as u64;
+            let params = fb_get_info_params(&mut infos);
+            assert_eq!(params.fb_info_list_size, 5);
+            assert_eq!(params.fb_info_list, element_addr);
+            assert_ne!(params.fb_info_list, header_addr);
+            assert_eq!(
+                params.fb_info_list as usize % std::mem::align_of::<Nv2080FbInfo>(),
+                0
+            );
+            // Empty batches never issue a request.
+            let mut empty: Vec<Nv2080FbInfo> = Vec::new();
+            assert_eq!(fb_get_info_params(&mut empty).fb_info_list_size, 0);
+        }
+
+        /// GR_GET_GLOBAL_SM_ORDER exposes both SM and TPC counts (GB10 G32
+        /// audit: 48 SM / 24 TPC); zero counts stay None.
+        #[test]
+        fn sm_order_apply_sets_sm_and_tpc_counts() {
+            let mut info = RmGpuInfo::default();
+            apply_sm_order(&mut info, 48, 24);
+            assert_eq!(info.sm_count, Some(48));
+            assert_eq!(info.num_tpc, Some(24));
+
+            let mut empty = RmGpuInfo::default();
+            apply_sm_order(&mut empty, 0, 0);
+            assert_eq!(empty.sm_count, None);
+            assert_eq!(empty.num_tpc, None);
+        }
+
+        /// Regression F1/G31 known-5 batch decode: the five canonical
+        /// FB_INFO indices map to the public summary fields in order.
+        #[test]
+        fn fb_known_five_batch_decodes_summary_fields() {
+            let fb = [
+                Nv2080FbInfo {
+                    index: FB_INFO_INDEX_RAM_SIZE,
+                    data: 0x00C0_0000, // 12 GiB in KiB
+                },
+                Nv2080FbInfo {
+                    index: FB_INFO_INDEX_BUS_WIDTH,
+                    data: 384,
+                },
+                Nv2080FbInfo {
+                    index: FB_INFO_INDEX_RAM_TYPE,
+                    data: 0x11, // GDDR6
+                },
+                Nv2080FbInfo {
+                    index: FB_INFO_INDEX_L2CACHE_SIZE,
+                    data: 0x0060_0000,
+                },
+                Nv2080FbInfo {
+                    index: FB_INFO_INDEX_MEMORYINFO_VENDOR_ID,
+                    data: 0x0F, // Micron
+                },
+            ];
+            let mut info = RmGpuInfo::default();
+            apply_fb_info(&mut info, &fb);
+            assert_eq!(info.ram_size_kb, Some(0x00C0_0000));
+            assert_eq!(info.bus_width, Some(384));
+            assert_eq!(info.ram_type.as_deref(), Some("GDDR6"));
+            assert_eq!(info.l2_cache_size, Some(0x0060_0000));
+            assert_eq!(info.ram_vendor.as_deref(), Some("Micron"));
+
+            // Short batch / zero / unknown values stay None instead of
+            // mis-indexing or inventing a decode.
+            let mut partial = RmGpuInfo::default();
+            apply_fb_info(&mut partial, &[Nv2080FbInfo { index: 7, data: 0 }]);
+            assert_eq!(partial.ram_size_kb, None);
+            assert_eq!(partial.bus_width, None);
+            assert_eq!(partial.ram_type, None);
+            assert_eq!(partial.l2_cache_size, None);
+            assert_eq!(partial.ram_vendor, None);
+        }
     }
 }
 

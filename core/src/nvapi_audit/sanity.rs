@@ -1,0 +1,555 @@
+//! Deterministic anomaly heuristics for read-only probe outputs.
+//!
+//! Port of `run_sanity_checks` / `_doctor_reports_missing_interface` from
+//! `tools/nvapi_compat_audit.py`; each check returns zero or more reasons.
+
+use super::ProbeCatalogEntry;
+use super::heuristics::DoctorInterfaces;
+use super::process::truncate_text;
+use super::util::{
+    format_python_g, number_is_sentinel, parse_int_value, python_display_value, python_truthy,
+    truncate_chars, value_equals_zero, value_is_empty, value_is_sentinel_string, value_number,
+};
+use serde_json::Value;
+
+fn add_reason(checks: &mut Vec<String>, reason: String) {
+    if !checks.contains(&reason) {
+        checks.push(reason);
+    }
+}
+
+fn walk_values<'a>(value: &'a Value, path: &str, out: &mut Vec<(String, String, &'a Value)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                out.push((child_path.clone(), key.clone(), child));
+                walk_values(child, &child_path, out);
+            }
+        }
+        Value::Array(items) => {
+            for (idx, child) in items.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                out.push((child_path.clone(), format!("[{idx}]"), child));
+                walk_values(child, &child_path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_vf_point_dicts<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("freq_default_mhz") && map.contains_key("freq_current_mhz") {
+                found.push(value);
+                return;
+            }
+            for child in map.values() {
+                find_vf_point_dicts(child, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                find_vf_point_dicts(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_msd_domain(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if matches!(map.get("domain"), Some(Value::String(s)) if s == "msd") {
+                return true;
+            }
+            map.values().any(has_msd_domain)
+        }
+        Value::Array(items) => items.iter().any(has_msd_domain),
+        _ => false,
+    }
+}
+
+fn doctor_entry_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if python_truthy(v) => python_display_value(v),
+        _ => String::new(),
+    }
+}
+
+/// True when doctor data shows the named interface unresolved (QI NULL).
+pub(crate) fn doctor_reports_missing_interface(
+    doctor_interfaces: Option<&DoctorInterfaces>,
+    name_substr: &str,
+    id_hex: &str,
+) -> bool {
+    let Some(doctor) = doctor_interfaces else {
+        return false;
+    };
+    let needle_name = name_substr.to_lowercase();
+    let needle_id = id_hex.to_lowercase();
+    for entry in &doctor.entries {
+        if entry.resolved {
+            continue;
+        }
+        let id_text = doctor_entry_text(entry.id.as_ref()).to_lowercase();
+        let name_text = doctor_entry_text(entry.name.as_ref()).to_lowercase();
+        if name_text.contains(&needle_name) || id_text == needle_id {
+            return true;
+        }
+    }
+    for item in &doctor.missing {
+        let text = item.to_lowercase();
+        if text.contains(&needle_name) || text.contains(&needle_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Run every deterministic anomaly heuristic against a successful output.
+pub fn run_sanity_checks(
+    probe: &ProbeCatalogEntry,
+    output: &Value,
+    doctor_interfaces: Option<&DoctorInterfaces>,
+) -> Vec<String> {
+    let mut checks: Vec<String> = Vec::new();
+    let command = probe.command.as_str();
+
+    if probe.id == "vfp.freq-domain-status-domain0" {
+        if let Value::Object(map) = output {
+            if map.get("supported") == Some(&Value::Bool(false)) {
+                let has_explanation = ["last_error", "reason"]
+                    .iter()
+                    .any(|field| map.get(*field).map(python_truthy).unwrap_or(false));
+                if !has_explanation {
+                    add_reason(
+                        &mut checks,
+                        "positional domain reported supported:false without error/reason \
+                         (guard may hide refusal; no-arg path works)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    let probe_power_context =
+        probe.family == "power" || probe.command.to_ascii_lowercase().contains("power");
+    let mut walked: Vec<(String, String, &Value)> = Vec::new();
+    walk_values(output, "", &mut walked);
+    let mut nested_errors: Vec<String> = Vec::new();
+    let mut sentinel_paths: Vec<String> = Vec::new();
+    let mut u32max_paths: Vec<String> = Vec::new();
+    let mut tiny_mhz: Vec<String> = Vec::new();
+    for (path, key, value) in walked {
+        match value {
+            Value::String(text) if !text.trim().is_empty() => {
+                if key == "last_error" {
+                    nested_errors.push(format!("{path}={}", truncate_text(text, 80)));
+                } else if value_is_sentinel_string(value) {
+                    sentinel_paths.push(path);
+                }
+            }
+            Value::Number(_) => {
+                if number_is_sentinel(value, &path, &key, probe_power_context) {
+                    sentinel_paths.push(path.clone());
+                }
+                if value_number(value) == Some(4294967295.0) {
+                    u32max_paths.push(path.clone());
+                }
+                if key.ends_with("_mhz") {
+                    if let Some(number) = value_number(value) {
+                        if number > 0.0 && number < 1.0 {
+                            tiny_mhz.push(format!("{path}={}", python_display_value(value)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !nested_errors.is_empty() {
+        add_reason(
+            &mut checks,
+            format!(
+                "nested last_error in successful response: {}",
+                nested_errors
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        );
+    }
+    if !sentinel_paths.is_empty() {
+        add_reason(
+            &mut checks,
+            format!(
+                "unbounded sentinel value (5001000 / 5001 W) in output at {}",
+                sentinel_paths
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    if !u32max_paths.is_empty() {
+        add_reason(
+            &mut checks,
+            format!(
+                "u32::MAX sentinel (4294967295) in output at {}",
+                u32max_paths
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    if !tiny_mhz.is_empty() {
+        add_reason(
+            &mut checks,
+            format!(
+                "implausibly small MHz value (<1 MHz) at {}",
+                tiny_mhz
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+
+    if command == "get-info" {
+        if let Value::Object(map) = output {
+            let arch_text = py_json_arch(map.get("arch"));
+            if arch_text.contains("Unknown") {
+                add_reason(
+                    &mut checks,
+                    format!(
+                        "architecture decoded as Unknown ({})",
+                        truncate_chars(&arch_text, 100)
+                    ),
+                );
+            }
+        }
+    }
+
+    if command == "get-private-vftable" {
+        let mut points: Vec<&Value> = Vec::new();
+        find_vf_point_dicts(output, &mut points);
+        if points.len() >= 2 {
+            let defaults_ok = points.iter().all(|point| {
+                let value = point
+                    .as_object()
+                    .and_then(|map| map.get("freq_default_mhz"));
+                match value {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+                    Some(Value::Bool(false)) => true,
+                    _ => false,
+                }
+            });
+            let currents_positive = points.iter().any(|point| {
+                point
+                    .as_object()
+                    .and_then(|map| map.get("freq_current_mhz"))
+                    .and_then(value_number)
+                    .is_some_and(|value| value > 0.0)
+            });
+            if defaults_ok && currents_positive {
+                add_reason(
+                    &mut checks,
+                    format!(
+                        "all {} V/F points report freq_default_mhz=0 while current \
+                         frequencies are populated",
+                        points.len()
+                    ),
+                );
+            }
+        }
+        if let Some(pos) = probe.args.iter().position(|arg| arg == "--domain") {
+            let requested = probe.args.get(pos + 1).map(String::as_str).unwrap_or("");
+            if requested == "sys" && has_msd_domain(output) {
+                add_reason(
+                    &mut checks,
+                    "requested --domain sys resolved to domain 'msd' (wrong-domain mapping)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if command == "get-legacy-fan-policy" {
+        if let Value::Object(map) = output {
+            let raw_all_zero = matches!(
+                map.get("raw"),
+                Some(Value::String(raw)) if !raw.is_empty() && raw.chars().all(|c| c == '0')
+            );
+            let entries_empty =
+                matches!(map.get("entries"), Some(Value::Array(items)) if items.is_empty());
+            if raw_all_zero && entries_empty {
+                add_reason(
+                    &mut checks,
+                    "supported=true with all-zero raw block and empty entries".to_string(),
+                );
+            }
+        }
+    }
+
+    if command == "get-status" {
+        if let Value::Object(map) = output {
+            let draw = map.get("power_draw_w").and_then(value_number);
+            if let (Some(Value::Object(rails)), Some(draw)) = (map.get("power_rails_w"), draw) {
+                if !rails.is_empty() && draw > 0.0 {
+                    let numeric: Vec<f64> = rails.values().filter_map(value_number).collect();
+                    if !numeric.is_empty() {
+                        let sum: f64 = numeric.iter().sum();
+                        // At idle P8 (~5 W on GB10) the two measured rails
+                        // (InputMisc0 + OutputFbvdd) can exceed NVML draw by
+                        // >1.5x; the rail telemetry is not a board-power sum
+                        // at low idle draw. Compare only at >=10 W, matching
+                        // the CLI's mismatch-flag threshold.
+                        if draw >= 10.0 && sum > 1.5 * draw {
+                            add_reason(
+                                &mut checks,
+                                format!(
+                                    "power_rails_w sum {sum:.2} W vs power_draw_w {draw:.2} W \
+                                     ({} rails; possible duplicate/ambiguous rails)",
+                                    numeric.len()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if command == "get-vbios-payload-status" {
+        if let Value::Object(map) = output {
+            let null_summary = matches!(map.get("power_summary"), None | Some(Value::Null));
+            if null_summary {
+                add_reason(
+                    &mut checks,
+                    "power_summary is null (known invalid nvidia-smi fields \
+                     power.min/power.max)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if command == "get-i2c"
+        && probe
+            .args
+            .iter()
+            .any(|arg| arg == "--scan" || arg == "--scan-ports")
+    {
+        if let Value::Object(map) = output {
+            if map.get("count").is_some_and(value_equals_zero) {
+                add_reason(
+                    &mut checks,
+                    "scan returned count=0 with ok=true (possible fake-OK when I2C API is absent)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if command == "get-pstate-freq-range" {
+        if let Value::Array(items) = output {
+            for item in items {
+                let Some(map) = item.as_object() else {
+                    continue;
+                };
+                let max_core = map
+                    .get("max_core_mhz")
+                    .and_then(value_number)
+                    .unwrap_or(0.0);
+                let min_mem_zero = map.get("min_memory_mhz").is_some_and(value_equals_zero);
+                let max_mem_zero = map.get("max_memory_mhz").is_some_and(value_equals_zero);
+                if max_core > 0.0 && min_mem_zero && max_mem_zero {
+                    add_reason(
+                        &mut checks,
+                        "memory clock range decoded as 0/0 (N/A hidden as zero)".to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    if command == "get-public-temp-limit" {
+        if let Value::Object(map) = output {
+            if map.values().all(value_is_empty) {
+                add_reason(
+                    &mut checks,
+                    "all temperature-limit fields null/empty (INFO returned no entries?)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if command == "get-dnotifier" {
+        if let Value::Object(map) = output {
+            if let Some(Value::Array(levels)) = map.get("levels") {
+                for level in levels {
+                    let Some(level_map) = level.as_object() else {
+                        continue;
+                    };
+                    let active = matches!(level_map.get("active"), Some(Value::Bool(true)));
+                    let watts_null = matches!(level_map.get("watts"), None | Some(Value::Null));
+                    if active && watts_null {
+                        let level_name = match level_map.get("level") {
+                            Some(v) if python_truthy(v) => python_display_value(v),
+                            _ => "?".to_string(),
+                        };
+                        add_reason(
+                            &mut checks,
+                            format!(
+                                "active D-Notifier level {level_name} reports null watts \
+                                 (unpopulated D-Notifier cap table)"
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if command == "get-thermal-channels" {
+        if let Value::Object(map) = output {
+            if let Some(Value::Object(views)) = map.get("register_views") {
+                if let Some(hotspot) = views
+                    .get("blackwell_hotspot_register_c")
+                    .and_then(value_number)
+                {
+                    let mut gpu_avg: Option<f64> = None;
+                    if let Some(Value::Array(primary)) = map.get("primary") {
+                        for item in primary {
+                            let Some(primary_map) = item.as_object() else {
+                                continue;
+                            };
+                            if matches!(primary_map.get("type"), Some(Value::String(t)) if t == "GPU_AVG")
+                            {
+                                gpu_avg = primary_map.get("temp_c").and_then(value_number);
+                                break;
+                            }
+                        }
+                    }
+                    if (hotspot - 17.0).abs() < 1e-9 {
+                        add_reason(
+                            &mut checks,
+                            "blackwell_hotspot_register_c=17 C matches poison decode of \
+                             0xBADF1100 (0x1100 / 256)"
+                                .to_string(),
+                        );
+                    } else if let Some(avg) = gpu_avg {
+                        if hotspot < avg {
+                            let hotspot_text = views
+                                .get("blackwell_hotspot_register_c")
+                                .map(python_display_value)
+                                .unwrap_or_else(|| hotspot.to_string());
+                            add_reason(
+                                &mut checks,
+                                format!(
+                                    "blackwell_hotspot_register_c={hotspot_text} C below GPU_AVG \
+                                     {} C (possible poison/wrong decode)",
+                                    format_python_g(avg)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if command == "get-volt-rail-info" {
+        if let Value::Object(map) = output {
+            let mask = map.get("rail_mask").and_then(|v| parse_int_value(Some(v)));
+            if let (Some(mask), Some(Value::Array(devices))) = (mask, map.get("vrm_devices")) {
+                let mut outside: Vec<i64> = Vec::new();
+                for device in devices {
+                    let Some(device_map) = device.as_object() else {
+                        continue;
+                    };
+                    let Some(rail_index) = device_map
+                        .get("rail_index")
+                        .and_then(|v| parse_int_value(Some(v)))
+                    else {
+                        continue;
+                    };
+                    let bit_set = (0..63).contains(&rail_index) && ((mask >> rail_index) & 1) != 0;
+                    if !bit_set {
+                        outside.push(rail_index);
+                    }
+                }
+                if !outside.is_empty() {
+                    let mask_display = match map.get("rail_mask") {
+                        None | Some(Value::Null) => "None".to_string(),
+                        Some(v) => python_display_value(v),
+                    };
+                    add_reason(
+                        &mut checks,
+                        format!(
+                            "vrm_devices rail_index {outside:?} outside rail_mask {mask_display} \
+                             (device/rail association mismatch)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if command == "get-perf-policies" {
+        if let Value::Object(map) = output {
+            let decrease = map.get("decrease_reasons");
+            let bits_zero = match decrease {
+                Some(Value::Object(decrease_map)) => {
+                    decrease_map.get("bits").is_some_and(value_equals_zero)
+                }
+                Some(other) => parse_int_value(Some(other)) == Some(0),
+                None => false,
+            };
+            if bits_zero
+                && doctor_reports_missing_interface(
+                    doctor_interfaces,
+                    "GetPerfDecreaseInfo",
+                    "0x7F7F4600",
+                )
+            {
+                add_reason(
+                    &mut checks,
+                    "decrease_reasons bits=0 fabricated while doctor reports \
+                     NvAPI_GPU_GetPerfDecreaseInfo (0x7F7F4600) QI NULL"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    checks
+}
+
+fn py_json_arch(value: Option<&Value>) -> String {
+    use super::util::py_json_dumps_default;
+    value
+        .map(py_json_dumps_default)
+        .unwrap_or_else(|| "null".to_string())
+}

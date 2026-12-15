@@ -18,7 +18,7 @@
 //! 纯逻辑（重载计划/conf 解析）独立成可测函数。平台门 =
 //! [`platform_supported`]（CLI 层报 Linux-only）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -641,8 +641,25 @@ fn wait_device_up(root: &Path, bdf: &str, polls: u32) -> bool {
     dev.exists()
 }
 
+/// Remove a file for a rollback/reset path: `NotFound` means the desired
+/// absent state already holds; every other error is propagated so a rollback
+/// can never report success while the file it meant to remove remains.
+fn remove_file_for_rollback(path: &Path, context: &str) -> Result<bool, Error> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::from(format!(
+            "{context}: cannot remove {} ({e})",
+            path.display()
+        ))),
+    }
+}
+
 /// 还原**本次指令**的更改：payload 恢复旧字节（或删新文件）+ conf 恢复旧
 /// 文本（或删文件）——Windows --auto-apply 的"只回退本次"语义。
+/// Every restore/removal is verified and any failure (including readback
+/// mismatch) is propagated — a failed rollback must not be reported as
+/// `rolled_back: true`.
 fn revert_payload_changes(
     root: &Path,
     prev_payload: &Option<(PathBuf, Vec<u8>)>,
@@ -656,8 +673,24 @@ fn revert_payload_changes(
             std::fs::write(old_path, old_bytes).map_err(|e| {
                 Error::from(format!("auto-apply revert: restore old payload ({e})"))
             })?;
+            let now = std::fs::read(old_path).map_err(|e| {
+                Error::from(format!(
+                    "auto-apply revert: read back restored payload ({e})"
+                ))
+            })?;
+            if &now != old_bytes {
+                return Err(Error::from(format!(
+                    "auto-apply revert: restored payload {} readback differs from snapshot ({} bytes vs expected {})",
+                    old_path.display(),
+                    now.len(),
+                    old_bytes.len()
+                )));
+            }
             if new_payload_path != old_path.as_path() {
-                let _ = std::fs::remove_file(new_payload_path);
+                remove_file_for_rollback(
+                    new_payload_path,
+                    "auto-apply revert: remove new payload",
+                )?;
             }
             notes.push(format!(
                 "auto-apply: restored previous payload {}",
@@ -665,7 +698,7 @@ fn revert_payload_changes(
             ));
         }
         None => {
-            let _ = std::fs::remove_file(new_payload_path);
+            remove_file_for_rollback(new_payload_path, "auto-apply revert: remove new payload")?;
             notes.push("auto-apply: removed this run's payload".to_string());
         }
     }
@@ -673,10 +706,19 @@ fn revert_payload_changes(
         Some(text) => {
             std::fs::write(conf_path, text)
                 .map_err(|e| Error::from(format!("auto-apply revert: restore conf ({e})")))?;
+            let now = std::fs::read_to_string(conf_path).map_err(|e| {
+                Error::from(format!("auto-apply revert: read back restored conf ({e})"))
+            })?;
+            if &now != text {
+                return Err(Error::from(format!(
+                    "auto-apply revert: restored conf {} readback differs from snapshot",
+                    conf_path.display()
+                )));
+            }
             notes.push("auto-apply: restored previous conf".to_string());
         }
         None => {
-            let _ = std::fs::remove_file(conf_path);
+            remove_file_for_rollback(conf_path, "auto-apply revert: remove new conf")?;
             notes.push("auto-apply: removed this run's conf".to_string());
         }
     }
@@ -1176,7 +1218,7 @@ pub fn reset_vbios_payload(
 
     // conf：单卡 → 重写去掉该卡；全部 → 删文件。
     if targets.len() == devices.len() {
-        let _ = std::fs::remove_file(&conf_path);
+        remove_file_for_rollback(&conf_path, "linux vbios: cannot remove conf")?;
         removed.push(conf_path.display().to_string());
     } else {
         let keep: Vec<ConfDevice> = devices
@@ -1194,19 +1236,30 @@ pub fn reset_vbios_payload(
     }
     // payload 文件：按 conf 里登记的 rel 清（整个 nvoc 目录只在全清时删）。
     if targets.len() == devices.len() {
-        if let Ok(dir) = std::fs::read_dir(&payload_dir) {
-            for f in dir.flatten() {
-                let name = f.file_name().to_string_lossy().to_string();
-                if name.ends_with(".bin") {
-                    let _ = std::fs::remove_file(f.path());
-                    removed.push(name);
+        match std::fs::read_dir(&payload_dir) {
+            Ok(dir) => {
+                for f in dir.flatten() {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if name.ends_with(".bin") {
+                        remove_file_for_rollback(&f.path(), "linux vbios: cannot remove payload")?;
+                        removed.push(name);
+                    }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::from(format!(
+                    "linux vbios: cannot list payloads ({e})"
+                )));
             }
         }
     } else {
         for t in &targets {
             let name = t.image_rel.rsplit('/').next().unwrap_or(&t.image_rel);
-            let _ = std::fs::remove_file(payload_dir.join(name));
+            remove_file_for_rollback(
+                &payload_dir.join(name),
+                "linux vbios: cannot remove payload",
+            )?;
             removed.push(name.to_string());
         }
     }
@@ -1250,6 +1303,44 @@ pub struct PayloadSnapshot {
     pub name: String,
     pub size: usize,
     pub sha256: String,
+    /// SHA-256 prefix/full token encoded in the payload filename
+    /// (`<bdf>-<sha>.bin`), when parseable.
+    pub expected_sha: Option<String>,
+    /// Whether the content SHA matches the filename token (`None` when the
+    /// filename carries no parseable SHA token).
+    pub sha_matches_name: Option<bool>,
+    /// Referenced by a conf device entry.
+    pub referenced: bool,
+    /// Present in the payload dir but not referenced by conf.
+    pub stale: bool,
+}
+
+/// Extract the expected SHA-256 token from a staged payload filename
+/// (`<bdf>-<prefix-or-full-sha>.bin`). Returns `None` when the final
+/// `-`-delimited stem token is not a parseable 8..=64-char even-length hex
+/// SHA prefix/full digest.
+fn expected_sha_from_payload_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".bin")?;
+    let (_, token) = stem.rsplit_once('-')?;
+    if token.len() < 8
+        || token.len() > 64
+        || !token.len().is_multiple_of(2)
+        || !token.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
+/// Compare a computed lowercase SHA-256 hex digest against a filename token
+/// (hex prefix or the full 64-char digest; case-insensitive).
+fn sha_matches_token(actual_sha256: &str, token: &str) -> bool {
+    let token = token.to_ascii_lowercase();
+    token.len() <= actual_sha256.len()
+        && actual_sha256
+            .as_bytes()
+            .get(..token.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(token.as_bytes()))
 }
 
 /// `get-vbios-payload-status` 报告。
@@ -1264,6 +1355,10 @@ pub struct StatusReport {
     pub conf_path: String,
     pub conf_devices: Vec<ConfDevice>,
     pub payloads: Vec<PayloadSnapshot>,
+    /// Payload filenames whose content SHA does not match their filename token.
+    pub sha_mismatches: Vec<String>,
+    /// Payload filenames not referenced by conf (stale leftovers).
+    pub stale_payloads: Vec<String>,
     pub override_log: Vec<String>,
     pub power_summary: Option<String>,
     pub notes: Vec<String>,
@@ -1313,27 +1408,86 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
             if !name.ends_with(".bin") {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(f.path()) {
-                payloads.push(PayloadSnapshot {
-                    size: bytes.len(),
-                    sha256: sha256_hex(&bytes),
-                    name,
-                });
+            match std::fs::read(f.path()) {
+                Ok(bytes) => {
+                    let sha256 = sha256_hex(&bytes);
+                    let expected_sha = expected_sha_from_payload_name(&name);
+                    let sha_matches_name = expected_sha
+                        .as_deref()
+                        .map(|token| sha_matches_token(&sha256, token));
+                    payloads.push(PayloadSnapshot {
+                        size: bytes.len(),
+                        sha256,
+                        name,
+                        expected_sha,
+                        sha_matches_name,
+                        referenced: false,
+                        stale: false,
+                    });
+                }
+                Err(e) => notes.push(format!("cannot read payload {name}: {e}")),
             }
         }
     }
     payloads.sort_by(|a, b| a.name.cmp(&b.name));
-    // 对账：conf 引用的 payload 必须在盘且 size 一致。
+    let referenced_names: BTreeSet<String> = conf_devices
+        .iter()
+        .map(|d| d.image_rel.rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    let mut sha_mismatches = Vec::new();
+    let mut stale_payloads = Vec::new();
+    for p in &mut payloads {
+        p.referenced = referenced_names.contains(&p.name);
+        p.stale = !p.referenced;
+        match (&p.expected_sha, p.sha_matches_name) {
+            (Some(expected), Some(false)) => {
+                notes.push(format!(
+                    "payload {} SHA256 prefix {expected} != content sha256 {} — payload \
+                     altered or stale; re-run set-vbios-payload",
+                    p.name, p.sha256
+                ));
+                sha_mismatches.push(p.name.clone());
+            }
+            (Some(_), Some(true)) => {}
+            _ => notes.push(format!(
+                "payload {} filename carries no parseable SHA256 prefix — cannot \
+                 reconcile its content hash against the filename/conf",
+                p.name
+            )),
+        }
+        if p.stale {
+            notes.push(format!(
+                "unreferenced stale payload {} ({} bytes, sha256 {}) is not referenced \
+                 by conf — remove it or re-run set-vbios-payload",
+                p.name, p.size, p.sha256
+            ));
+            stale_payloads.push(p.name.clone());
+        }
+    }
+    // 对账：conf 引用的 payload 必须在盘，size 与 SHA（文件名 token）一致。
     for d in &conf_devices {
         let name = d.image_rel.rsplit('/').next().unwrap_or("");
         match payloads.iter().find(|p| p.name == name) {
             None => notes.push(format!("conf references missing payload {name}")),
-            Some(p) if p.size != d.size => notes.push(format!(
-                "conf size {} != payload {} bytes for {name} — reload required after a \
-                 same-name replace, or re-run set-vbios-payload",
-                d.size, p.size
-            )),
-            _ => {}
+            Some(p) => {
+                if p.size != d.size {
+                    notes.push(format!(
+                        "conf size {} != payload {} bytes for {name} — reload required after a \
+                         same-name replace, or re-run set-vbios-payload",
+                        d.size, p.size
+                    ));
+                }
+                if let (Some(expected), Some(false)) = (&p.expected_sha, p.sha_matches_name)
+                    && !sha_mismatches.contains(&p.name)
+                {
+                    notes.push(format!(
+                        "conf payload {name} SHA256 prefix {expected} != content sha256 {} — \
+                         payload altered or stale",
+                        p.sha256
+                    ));
+                    sha_mismatches.push(p.name.clone());
+                }
+            }
         }
     }
 
@@ -1357,6 +1511,8 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
         conf_path: conf_path.display().to_string(),
         conf_devices,
         payloads,
+        sha_mismatches,
+        stale_payloads,
         override_log: override_log_lines(root, 10),
         power_summary,
         notes,
@@ -1401,18 +1557,21 @@ pub fn build_module(
             source.display()
         )));
     }
-    let patch_report = module_patch::apply_patch(source)?;
-    if patch_report.already_patched {
-        notes
-            .push("source tree already carries the override patch (idempotent re-run)".to_string());
-    }
     let kernel = run_args("uname", &["-r"], "uname -r")
         .ok()
         .map(|s| s.trim().to_string());
 
     if dry_run {
+        // G4: dry-run MUST NOT touch the source tree (no apply_patch, no
+        // backups, no writes). Report the planned idempotency state only.
+        let patch_report = module_patch::PatchReport {
+            driver_version: version.clone(),
+            already_patched: module_patch::is_patched(source),
+            edits: Vec::new(),
+            backups: Vec::new(),
+        };
         notes.push(format!(
-            "dry-run: would run make -j{jobs} modules in {}",
+            "dry-run: source tree untouched; would patch and run make -j{jobs} modules in {}",
             source.display()
         ));
         return Ok(ModuleBuildOutcome {
@@ -1426,6 +1585,12 @@ pub fn build_module(
             dry_run: true,
             notes,
         });
+    }
+
+    let patch_report = module_patch::apply_patch(source)?;
+    if patch_report.already_patched {
+        notes
+            .push("source tree already carries the override patch (idempotent re-run)".to_string());
     }
 
     let make_out = run_cmd(
@@ -1885,24 +2050,33 @@ mod tests {
         // 有 conf + payload → dry-run 预演，不动文件。
         std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
         std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        let payload_bytes = vec![0u8; 328192];
+        let payload_name = format!("0000-03-00-0-{}.bin", &sha256_hex(&payload_bytes)[..16]);
         std::fs::write(
             root.join(CONF_REL),
             serialize_conf(&[ConfDevice {
                 bdf: "0000-03-00-0".to_string(),
-                size: 328192,
-                image_rel: "nvoc/0000-03-00-0-abc123def4567890.bin".to_string(),
+                size: payload_bytes.len(),
+                image_rel: format!("nvoc/{payload_name}"),
             }]),
         )
         .unwrap();
         std::fs::write(
-            root.join(PAYLOAD_DIR_REL)
-                .join("0000-03-00-0-abc123def4567890.bin"),
-            vec![0u8; 328192],
+            root.join(PAYLOAD_DIR_REL).join(&payload_name),
+            &payload_bytes,
         )
         .unwrap();
         let st = status(&root).unwrap();
         assert_eq!(st.conf_devices.len(), 1);
         assert_eq!(st.payloads.len(), 1);
+        assert!(st.sha_mismatches.is_empty(), "{:?}", st.notes);
+        assert!(st.stale_payloads.is_empty(), "{:?}", st.notes);
+        assert_eq!(
+            st.payloads[0].expected_sha.as_deref().map(str::len),
+            Some(16)
+        );
+        assert_eq!(st.payloads[0].sha_matches_name, Some(true));
+        assert!(st.payloads[0].referenced && !st.payloads[0].stale);
         // Windows 测试机没有 modinfo：要么"补丁判据缺失"要么"modinfo 失败"。
         assert!(
             st.notes.iter().any(
@@ -1919,6 +2093,125 @@ mod tests {
         assert!(out.removed.iter().any(|r| r.contains("nvoc-vbios.conf")));
         assert!(!root.join(CONF_REL).exists());
         assert!(!out.applied);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn payload_name_sha_helpers_support_prefix_and_full_digest() {
+        let full = sha256_hex(b"fixture-payload");
+        assert_eq!(full.len(), 64);
+        assert!(sha_matches_token(&full, &full));
+        assert!(sha_matches_token(&full, &full[..16]));
+        assert!(sha_matches_token(&full, &full[..16].to_ascii_uppercase()));
+        let mut wrong_full = full.clone().into_bytes();
+        wrong_full[0] = if wrong_full[0] == b'0' { b'1' } else { b'0' };
+        let wrong_full = String::from_utf8(wrong_full).unwrap();
+        assert!(!sha_matches_token(&full, &wrong_full));
+        assert!(!sha_matches_token(&full, "abc"));
+        assert_eq!(
+            expected_sha_from_payload_name(&format!("0000-03-00-0-{}.bin", &full[..16])),
+            Some(full[..16].to_string())
+        );
+        assert_eq!(
+            expected_sha_from_payload_name(&format!("0000-03-00-0-{full}.bin")),
+            Some(full)
+        );
+        assert_eq!(expected_sha_from_payload_name("0000-03-00-0-xyz.bin"), None);
+        assert_eq!(
+            expected_sha_from_payload_name("0000-03-00-0-short.bin"),
+            None
+        );
+    }
+
+    /// Fixture regression G46/F46: same-size tampered payload and unreferenced
+    /// stale payload must be reported, not silently accepted.
+    #[test]
+    fn payload_status_reconciles_sha_and_reports_stale_files() {
+        let root = temp_root("payload-sha");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+
+        let payload = b"payload-bytes-v1";
+        let sha = sha256_hex(payload);
+        let name = format!("0000-03-00-0-{}.bin", &sha[..16]);
+        let payload_path = root.join(PAYLOAD_DIR_REL).join(&name);
+        std::fs::write(&payload_path, payload).unwrap();
+        std::fs::write(
+            root.join(CONF_REL),
+            serialize_conf(&[ConfDevice {
+                bdf: "0000-03-00-0".to_string(),
+                size: payload.len(),
+                image_rel: format!("nvoc/{name}"),
+            }]),
+        )
+        .unwrap();
+
+        let st = status(&root).unwrap();
+        assert!(st.sha_mismatches.is_empty(), "{:?}", st.notes);
+        assert!(st.stale_payloads.is_empty(), "{:?}", st.notes);
+        let snap = st.payloads.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(snap.sha_matches_name, Some(true));
+        assert!(snap.referenced && !snap.stale);
+        assert!(
+            !st.notes.iter().any(|n| n.contains("SHA256")),
+            "{:?}",
+            st.notes
+        );
+
+        // Same-size malformed content under the same filename: size still
+        // matches conf, but the filename SHA prefix must catch it.
+        std::fs::write(&payload_path, b"payload-bytes-v2").unwrap();
+        assert_eq!(b"payload-bytes-v2".len(), payload.len());
+        let st = status(&root).unwrap();
+        assert_eq!(st.sha_mismatches, vec![name.clone()]);
+        let snap = st.payloads.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(snap.sha_matches_name, Some(false));
+        assert_ne!(snap.sha256, sha);
+        assert!(
+            st.notes
+                .iter()
+                .any(|n| n.contains("SHA256 prefix") && n.contains("altered or stale")),
+            "{:?}",
+            st.notes
+        );
+        assert!(
+            !st.notes.iter().any(|n| n.contains("conf size")),
+            "same-size write must not be caught only by size: {:?}",
+            st.notes
+        );
+
+        // Restore clean match and add an unreferenced stale payload (its own
+        // filename hash matches its bytes so only the stale rule fires).
+        std::fs::write(&payload_path, payload).unwrap();
+        let stale_bytes = b"stale-old-payload";
+        let stale_sha = sha256_hex(stale_bytes);
+        let stale_name = format!("0000-03-00-0-{}.bin", &stale_sha[..16]);
+        std::fs::write(root.join(PAYLOAD_DIR_REL).join(&stale_name), stale_bytes).unwrap();
+        let st = status(&root).unwrap();
+        assert!(st.sha_mismatches.is_empty(), "{:?}", st.notes);
+        assert_eq!(st.stale_payloads, vec![stale_name.clone()]);
+        let stale = st.payloads.iter().find(|p| p.name == stale_name).unwrap();
+        assert!(stale.stale && !stale.referenced);
+        assert_eq!(stale.sha_matches_name, Some(true));
+        assert!(
+            st.notes
+                .iter()
+                .any(|n| n.contains("unreferenced stale payload") && n.contains(&stale_name)),
+            "{:?}",
+            st.notes
+        );
+
+        // Missing conf target remains reported too.
+        std::fs::remove_file(&payload_path).unwrap();
+        let st = status(&root).unwrap();
+        assert!(
+            st.notes
+                .iter()
+                .any(|n| n.contains("conf references missing payload") && n.contains(&name)),
+            "{:?}",
+            st.notes
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

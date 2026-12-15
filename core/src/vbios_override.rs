@@ -385,9 +385,15 @@ mod windows_impl {
                 std::ptr::null_mut(),
                 &mut len,
             );
-            if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
+            if r == ERROR_FILE_NOT_FOUND {
                 RegCloseKey(sub);
                 return Ok(None);
+            }
+            if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
+                RegCloseKey(sub);
+                return Err(Error::from(format!(
+                    "RegQueryValueExW(Session\\vbios) size query failed: {r}"
+                )));
             }
             let mut buf = vec![0u8; len as usize];
             let r2 = RegQueryValueExW(
@@ -402,8 +408,16 @@ mod windows_impl {
             if r2 == 0 && ty == REG_BINARY {
                 buf.truncate(len as usize);
                 Ok(Some(buf))
-            } else {
+            } else if r2 == 0 {
+                Err(Error::from(format!(
+                    "RegQueryValueExW(Session\\vbios) unexpected registry type {ty}"
+                )))
+            } else if r2 == ERROR_FILE_NOT_FOUND {
                 Ok(None)
+            } else {
+                Err(Error::from(format!(
+                    "RegQueryValueExW(Session\\vbios) read failed: {r2}"
+                )))
             }
         }
     }
@@ -447,66 +461,124 @@ mod windows_impl {
     }
 
     /// 读全部 romOverride00..FF 片段（顺序到首个缺失值）。只读。
+    ///
+    /// Fail-closed：只有 `ERROR_FILE_NOT_FOUND` 在链尾才是合法的"到此为止"。
+    /// 权限/IO 错误或畸形片段一律上抛——旧实现把任意错误 break 成"前缀链"，
+    /// append 合并随后清空并重写整条链，静默丢掉后续片段（G44/F7）。
     pub fn read_romoverride_fragments(
         instance_id: &str,
     ) -> Result<Vec<RomOverrideFragment>, Error> {
         unsafe {
             let hkey = open_driver_key(instance_id, KEY_READ)?;
-            let mut out = Vec::new();
-            for i in 0u8..=0xFF {
-                let name = romoverride_name(i);
-                let mut len: u32 = 0;
-                let r = RegQueryValueExW(
-                    hkey,
-                    name.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut len,
-                );
-                if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
-                    break; // 断链
+            let result = (|| -> Result<Vec<RomOverrideFragment>, Error> {
+                let mut out = Vec::new();
+                for i in 0u8..=0xFF {
+                    let name = romoverride_name(i);
+                    let mut len: u32 = 0;
+                    let r = RegQueryValueExW(
+                        hkey,
+                        name.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut len,
+                    );
+                    if r == ERROR_FILE_NOT_FOUND {
+                        // Expected chain end — but only if no later fragment
+                        // exists. A gap with a live higher index is corruption
+                        // (a prefix returned here would be rewritten as the
+                        // whole chain and silently drop the tail).
+                        for j in (u16::from(i) + 1)..=0xFF {
+                            let gap_name = romoverride_name(j as u8);
+                            let mut gap_len: u32 = 0;
+                            let gr = RegQueryValueExW(
+                                hkey,
+                                gap_name.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                &mut gap_len,
+                            );
+                            if gr == ERROR_FILE_NOT_FOUND {
+                                continue;
+                            }
+                            if gr == 0 || gr == ERROR_INSUFFICIENT_BUFFER || gr == ERROR_MORE_DATA {
+                                return Err(Error::from(format!(
+                                    "romOverride chain gap: romOverride{i:02X} missing but romOverride{j:02X} present"
+                                )));
+                            }
+                            return Err(Error::from(format!(
+                                "RegQueryValueExW(romOverride{j:02X}) failed: {gr}"
+                            )));
+                        }
+                        break;
+                    }
+                    if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
+                        return Err(Error::from(format!(
+                            "RegQueryValueExW(romOverride{i:02X}) failed: {r}"
+                        )));
+                    }
+                    let mut buf = vec![0u8; len as usize];
+                    let r2 = RegQueryValueExW(
+                        hkey,
+                        name.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        buf.as_mut_ptr(),
+                        &mut len,
+                    );
+                    if r2 != 0 {
+                        return Err(Error::from(format!(
+                            "RegQueryValueExW(romOverride{i:02X}) read failed: {r2}"
+                        )));
+                    }
+                    if buf.len() < 10 {
+                        return Err(Error::from(format!(
+                            "romOverride{i:02X} too short: {} bytes",
+                            buf.len()
+                        )));
+                    }
+                    let ga = (u32::from(buf[0]) << 24)
+                        | (u32::from(buf[1]) << 16)
+                        | (u32::from(buf[2]) << 8)
+                        | u32::from(buf[3]);
+                    let gb = buf[4];
+                    let off = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
+                    let dlen = buf[9] as usize;
+                    let total = 10usize.checked_add(dlen).ok_or_else(|| {
+                        Error::from(format!("romOverride{i:02X} length overflow"))
+                    })?;
+                    if total > buf.len() {
+                        return Err(Error::from(format!(
+                            "romOverride{i:02X} declares {dlen} data bytes but value holds {} bytes",
+                            buf.len()
+                        )));
+                    }
+                    let data_hex: String =
+                        buf[10..total].iter().map(|b| format!("{b:02x}")).collect();
+                    out.push(RomOverrideFragment {
+                        name: format!("romOverride{i:02X}"),
+                        version_gate_a: ga,
+                        version_gate_b: gb,
+                        offset: off,
+                        len: buf[9],
+                        data_hex,
+                        raw: buf[..total].to_vec(),
+                    });
                 }
-                let mut buf = vec![0u8; len as usize];
-                let r2 = RegQueryValueExW(
-                    hkey,
-                    name.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr(),
-                    &mut len,
-                );
-                if r2 != 0 || buf.len() < 10 {
-                    break;
-                }
-                let ga = (u32::from(buf[0]) << 24)
-                    | (u32::from(buf[1]) << 16)
-                    | (u32::from(buf[2]) << 8)
-                    | u32::from(buf[3]);
-                let gb = buf[4];
-                let off = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
-                let dlen = buf[9] as usize;
-                let data_hex: String = buf[10..(10 + dlen).min(buf.len())]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                out.push(RomOverrideFragment {
-                    name: format!("romOverride{i:02X}"),
-                    version_gate_a: ga,
-                    version_gate_b: gb,
-                    offset: off,
-                    len: buf[9],
-                    data_hex,
-                    raw: buf[..(10 + dlen).min(buf.len())].to_vec(),
-                });
-            }
+                Ok(out)
+            })();
             RegCloseKey(hkey);
-            Ok(out)
+            result
         }
     }
 
     /// 写片段链：先清 romOverride00..FF（防旧链残留/断链），再按序写
     /// romOverride00..{n-1}。**需要管理员**。
+    ///
+    /// 清理阶段逐个检查 `RegDeleteValueW`：只有 `ERROR_FILE_NOT_FOUND`
+    /// （本来就不存在）可以忽略，其它错误（权限/IO）在写入任何新片段前
+    /// 上抛——旧实现静默忽略删除失败，可能留下与新链叠加的旧片段。
     pub fn write_romoverride_fragments(
         instance_id: &str,
         fragments: &[Vec<u8>],
@@ -523,7 +595,13 @@ mod windows_impl {
             let hkey = open_driver_key(instance_id, KEY_READ | KEY_WRITE)?;
             for i in 0u8..=0xFF {
                 let name = romoverride_name(i);
-                RegDeleteValueW(hkey, name.as_ptr());
+                let r = RegDeleteValueW(hkey, name.as_ptr());
+                if r != 0 && r != ERROR_FILE_NOT_FOUND {
+                    RegCloseKey(hkey);
+                    return Err(Error::from(format!(
+                        "RegDeleteValueW(romOverride{i:02X}) failed while clearing the old chain: {r} (admin required?) — aborting before writing new fragments",
+                    )));
+                }
             }
             let mut written = 0usize;
             for (i, frag) in fragments.iter().enumerate() {
@@ -636,9 +714,15 @@ mod windows_impl {
                 std::ptr::null_mut(),
                 &mut len,
             );
+            if r == ERROR_FILE_NOT_FOUND {
+                RegCloseKey(hkey);
+                return Ok(None); // the value is genuinely absent
+            }
             if r != 0 && r != ERROR_INSUFFICIENT_BUFFER && r != ERROR_MORE_DATA {
                 RegCloseKey(hkey);
-                return Ok(None); // 值不存在（ERROR_FILE_NOT_FOUND 等）
+                return Err(Error::from(format!(
+                    "RegQueryValueExW(vbios) size query failed: {r}"
+                )));
             }
             let mut buf = vec![0u8; len as usize];
             let r2 = RegQueryValueExW(
@@ -807,13 +891,23 @@ mod windows_impl {
     }
 
     /// 仅删除 `vbios` 值（不动 romOverride 链）——file 车道回退用。
+    /// 只有 ERROR_FILE_NOT_FOUND 视为成功幂等；其它删除/flush 失败上抛，
+    /// 回滚路径不能把未删除当成已还原（G44）。
     pub fn delete_vbios_value(instance_id: &str) -> Result<bool, Error> {
         unsafe {
             let hkey = open_driver_key(instance_id, KEY_READ | KEY_WRITE)?;
             let name = wide_name(VBIOS_VALUE_NAME);
             let r = RegDeleteValueW(hkey, name.as_ptr());
-            RegFlushKey(hkey);
+            let flushed = RegFlushKey(hkey);
             RegCloseKey(hkey);
+            if r != 0 && r != ERROR_FILE_NOT_FOUND {
+                return Err(Error::from(format!(
+                    "RegDeleteValueW(vbios) failed: {r} (admin required?)",
+                )));
+            }
+            if flushed != 0 {
+                return Err(Error::from(format!("RegFlushKey failed: {flushed}")));
+            }
             Ok(r == 0)
         }
     }
@@ -921,20 +1015,25 @@ mod windows_impl {
     }
 
     /// 设备问题码：`Some(CM_PROB)` = DN_HAS_PROBLEM（code 43 = 0x31）；
-    /// `None` = 健康（或设备不在位）。
+    /// `None` = 成功查询且设备健康；查询本身失败返回 `Err`（不再伪装成
+    /// 健康——auto-apply 安全网必须把 lookup error 当成回退条件）。
     pub fn device_problem(instance_id: &str) -> Result<Option<u32>, Error> {
         let wide = wide_name(instance_id);
         let mut devinst = 0u32;
         let loc: CONFIGRET =
             unsafe { CM_Locate_DevNodeW(&mut devinst, wide.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
         if loc != CR_SUCCESS {
-            return Ok(None);
+            return Err(Error::from(format!(
+                "CM_Locate_DevNodeW({instance_id}) failed: CONFIGRET {loc:#x}"
+            )));
         }
         let mut status = 0u32;
         let mut problem = 0u32;
         let r: CONFIGRET = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) };
         if r != CR_SUCCESS {
-            return Ok(None);
+            return Err(Error::from(format!(
+                "CM_Get_DevNode_Status({instance_id}) failed: CONFIGRET {r:#x}"
+            )));
         }
         if status & DN_HAS_PROBLEM != 0 {
             Ok(Some(problem))

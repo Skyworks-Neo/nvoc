@@ -1,0 +1,2133 @@
+{
+  "probes": [
+    {
+      "id": "meta.doctor",
+      "family": "meta",
+      "command": "doctor",
+      "args": [],
+      "backend": "none",
+      "needs_gpu": false,
+      "mode": "read-only",
+      "nvapi_api": "nvapi_QueryInterface (53 probes)",
+      "nvapi_id": null,
+      "sanity": "QI null-check only; no GPU needed. Linux 620: 52/53 resolved, missing NvAPI_GPU_GetPerfDecreaseInfo (0x7F7F4600); interface_version null from absent 0x01053FA5; ignores backend/GPU flags.",
+      "notes": "Audit SUSPICIOUS; rc=1 when all_resolved=false; bypasses standard envelope.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "all_resolved",
+        "interface_version",
+        "load_error"
+      ]
+    },
+    {
+      "id": "meta.list",
+      "family": "meta",
+      "command": "list",
+      "args": [],
+      "backend": "none",
+      "needs_gpu": false,
+      "mode": "read-only",
+      "nvapi_api": "CLI inventory (145 commands / 10 groups)",
+      "nvapi_id": null,
+      "sanity": "Raw JSON groups[]; expect 10 groups / 145 commands; `list info` filters one group. Ignores backend/GPU flags.",
+      "notes": "Audit OK; meta command absent from 145-command inventory; no execution envelope.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "meta.diff-vbios",
+      "family": "meta",
+      "command": "diff-vbios",
+      "args": [
+        "{fixture_a}",
+        "{fixture_b}"
+      ],
+      "backend": "none",
+      "needs_gpu": false,
+      "mode": "read-only",
+      "nvapi_api": "offline VBIOS diff",
+      "nvapi_id": null,
+      "sanity": "Runner writes two 64-B temp fixtures differing at offsets 20 and 40; expect runs_total=2, common_prefix_len=20, common_suffix_len=23.",
+      "notes": "Offline file parser (no GPU/NVAPI); audit OK.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "left_len",
+        "right_len",
+        "common_prefix_len",
+        "common_suffix_len",
+        "runs_total"
+      ]
+    },
+    {
+      "id": "info.get-info",
+      "family": "info",
+      "command": "get-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetArchInfo; GetGpuCoreCount; GetECCStatusInfo; multi",
+      "nvapi_id": "0xD8265D24; 0xC7026A87; 0xCA1DDAF3",
+      "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted.",
+      "notes": "Audit SUSPICIOUS.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "id",
+        "name",
+        "codename",
+        "arch",
+        "bios_version",
+        "gpu_type",
+        "system_type",
+        "foundry",
+        "memory",
+        "physical_frame_buffer",
+        "ram_bus_width",
+        "max_pcie_link_gen",
+        "base_clocks",
+        "boost_clocks",
+        "ecc",
+        "core_count"
+      ]
+    },
+    {
+      "id": "info.get-gpu-list",
+      "family": "info",
+      "command": "get-gpu-list",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": false,
+      "mode": "read-only",
+      "nvapi_api": "EnumPhysicalGPUs / GetUUID",
+      "nvapi_id": "0xDC95673D",
+      "sanity": "Omit -g (enumeration). Expect gpu_id/gpu_id_hex matching --gpu, name, uuid (bare without GPU- prefix), backend_nvapi/backend_nvml.",
+      "notes": "Audit OK (forced-backend semantics); UUID format noted.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "gpu_id",
+        "gpu_id_hex",
+        "index",
+        "name",
+        "uuid",
+        "pci_bus",
+        "backend_nvapi",
+        "backend_nvml"
+      ]
+    },
+    {
+      "id": "info.get-uuid",
+      "family": "info",
+      "command": "get-uuid",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetUUID",
+      "nvapi_id": "0xDC95673D",
+      "sanity": "Output is a bare UUID string; NVML/nvidia-smi//proc prefix GPU-. --nvml rejected rc=2.",
+      "notes": "Audit SUSPICIOUS (UUID format differs from NVML).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "info.get-vbios",
+      "family": "info",
+      "command": "get-vbios",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "sysfs ROM / NVML VBIOS version",
+      "nvapi_id": null,
+      "sanity": "Linux reads /sys/bus/pci/.../rom; integrated SoC exposes no option-ROM attribute -> clean error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11 (absent on Linux shim).",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); avoid --out (file writes).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "version",
+        "bios_version",
+        "source",
+        "warnings"
+      ]
+    },
+    {
+      "id": "info.get-vbios-override",
+      "family": "info",
+      "command": "get-vbios-override",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Windows vix-loader registry lane",
+      "nvapi_id": null,
+      "sanity": "Windows-only read-only registry/vix lane; Linux returns explicit Windows-only error. Avoid --dump-dir in survey (writes files).",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "error",
+        "adapters"
+      ]
+    },
+    {
+      "id": "info.get-vbios-payload-status",
+      "family": "info",
+      "command": "get-vbios-payload-status",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "nvidia-smi --query-gpu + modinfo/proc + B' status",
+      "nvapi_id": null,
+      "sanity": "Raw flat JSON (no envelope). GB10: power_summary null because query fields power.min/power.max are invalid; module marker/conf/payloads synced with /proc, sysfs, modinfo.",
+      "notes": "Audit SUSPICIOUS (power_summary always null).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "kernel",
+        "driver_version",
+        "patched_module",
+        "module_path",
+        "conf_path",
+        "conf_devices",
+        "payloads",
+        "power_summary"
+      ]
+    },
+    {
+      "id": "info.get-display-list",
+      "family": "info",
+      "command": "get-display-list",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetConnectedDisplayIds / GetAllDisplayIds",
+      "nvapi_id": "0x0078DBA2 / 0x785210A2",
+      "sanity": "Both IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); Windows path expects display list.",
+      "notes": "Audit MISSING-ON-LINUX.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "displays",
+        "display_ids"
+      ]
+    },
+    {
+      "id": "info.get-edid",
+      "family": "info",
+      "command": "get-edid",
+      "args": [
+        "0x00010001"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetEDID",
+      "nvapi_id": "0x37D32E69",
+      "sanity": "Display ID normally from get-display-list; audit used 0x00010001. Linux 620 QI NULL -> -3.",
+      "notes": "Audit MISSING-ON-LINUX.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "display_id",
+        "edid",
+        "bytes"
+      ]
+    },
+    {
+      "id": "info.get-i2c",
+      "family": "info",
+      "command": "get-i2c",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "I2CRead / I2CReadEx",
+      "nvapi_id": "0x2FDE12C5 / 0x4D7B0709",
+      "sanity": "Default read port 0 addr 0x2F len 1; Linux 620 all 4 I2C IDs QI NULL -> -3; native i2c-dev root-only. Read-only only.",
+      "notes": "Audit SUSPICIOUS (read unavailable; scan false-OK).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "bytes",
+        "data",
+        "count",
+        "responding",
+        "addresses"
+      ]
+    },
+    {
+      "id": "info.get-i2c-scan",
+      "family": "info",
+      "command": "get-i2c",
+      "args": [
+        "--scan",
+        "0x50",
+        "0x50"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "I2CRead / I2CReadEx",
+      "nvapi_id": "0x2FDE12C5 / 0x4D7B0709",
+      "sanity": "Variant: scan 0x50..0x50. Linux 620 returns ok=true count=0 even though all I2C IDs are QI NULL (false-OK).",
+      "notes": "Variant of get-i2c: audit found --scan/--scan-ports fake-OK.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "count",
+        "responding",
+        "addresses"
+      ]
+    },
+    {
+      "id": "info.get-rm-info",
+      "family": "info",
+      "command": "get-rm-info",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NV_ESC_REGISTER_FD; FB_GET_INFO; GR_GET_ROP_INFO; GR_GET_GLOBAL_SM_ORDER",
+      "nvapi_id": "RM ioctl 0xc9; RM 0x20801301/0x20801213/0x2080121B",
+      "sanity": "NVML-only (rejects --nvapi rc=2); Linux /dev/nvidiactl + NVOS54 RM control. Live GB10 after WT fixes: rc0; FB_INFO RAM size/bus width/type/vendor are null on unified-memory SoC (fb_ram_note); L2=25165824 B, ROP 8/8/64, SM 48, TPC 24. --nvapi rejected (NVML-only).",
+      "notes": "Fixed (WT): REGISTER_FD ABI, FB element pointer and 10,264 B SM_ORDER; get-rm-info surfaces ram_size_kb/l2_cache_size/sm_count/num_tpc. GB10 FB RAM fields stay null by design (unified memory).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "ram_type",
+        "ram_vendor",
+        "ram_size_kb",
+        "bus_width",
+        "l2_cache_size",
+        "sm_count",
+        "num_tpc",
+        "rop"
+      ]
+    },
+    {
+      "id": "info.get-settings",
+      "family": "info",
+      "command": "get-settings",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "QueryGpuSettings",
+      "nvapi_id": null,
+      "sanity": "Pstates/deltas/power/coolers/vfp_locks. GB10: P0/P8, deltas P0/Graphics 0, power [] coolers {}, 7 vfp_locks mode None all labeled Graphics; full settings() RM path (~39 RM controls).",
+      "notes": "Audit OK (minor vfp_locks.clock labeling).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "pstates",
+        "pstate_deltas",
+        "power_limits",
+        "coolers",
+        "overvolt",
+        "sensor_limits",
+        "vfp_locks",
+        "voltage_boost"
+      ]
+    },
+    {
+      "id": "info.get-status",
+      "family": "info",
+      "command": "get-status",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetStatus/PowerMonitor/GetAllClocks/PerfPolicies/ECC",
+      "nvapi_id": null,
+      "sanity": "Cross-check clocks/temp/power vs nvidia-smi. WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits.",
+      "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "clocks",
+        "effective_clocks",
+        "all_clocks",
+        "power_draw_w",
+        "sensors",
+        "utilization",
+        "pstate",
+        "ecc",
+        "performance_decrease",
+        "perf",
+        "pcie_lanes",
+        "power_rails_w",
+        "p0_voltage",
+        "d_notifier"
+      ]
+    },
+    {
+      "id": "info.get-throttle-reasons",
+      "family": "info",
+      "command": "get-throttle-reasons",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML nvmlDeviceGetCurrentClocksEventReasons / PerformancePolicy",
+      "nvapi_id": null,
+      "sanity": "NVML-only (rejects --nvapi). Maps 9 legacy reasons; check active mask vs nvidia-smi (GB10 active 0x400 Reliability & Board Limit not represented).",
+      "notes": "Audit SUSPICIOUS (reason-set gap).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "reasons",
+        "violation"
+      ]
+    },
+    {
+      "id": "power.get-dnotifier",
+      "family": "power",
+      "command": "get-dnotifier",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientPowerPoliciesGetInfoPrivate v15 D-Notifier tail",
+      "nvapi_id": "0x67F31384",
+      "sanity": "Mobile D-Notifier level + D1..D5 cap table. WT GB10: supported=false, active=null, reason emitted; levels D1-D5 watts=null and per-level active=null (unpopulated private tail; raw D1 code is not a usable table).",
+      "notes": "Fixed (WT): clean refusal; no fabricated D1 active state or zero-watt caps.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "active",
+        "levels"
+      ]
+    },
+    {
+      "id": "power.get-power-ceiling",
+      "family": "power",
+      "command": "get-power-ceiling",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "TGP watt range / power ceiling",
+      "nvapi_id": "0x67F31384 / 0x8B3E7343",
+      "sanity": "Effective power wall: requested TGP + D-Notifier cap. WT GB10: policy_index 11 row (19,8) default 140 W, row_max sentinel/unbounded=true, requested_watt read live from ClientTgpWattGetStatus (140 W), dnotify_watt null, ceiling_watt=min(requested,dnotify)=140 W; ceiling_note reconciles unbounded row max with numeric ceiling; no 5001 W rendered.",
+      "notes": "Fixed (WT): sentinel row 2 no longer selected; row 11 140 W hypothesis retained; unbounded now means policy row max sentinel, documented in ceiling_note.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "policy_index",
+        "default_watt",
+        "requested_watt",
+        "dnotify_watt",
+        "ceiling_watt",
+        "unbounded",
+        "ceiling_note"
+      ]
+    },
+    {
+      "id": "power.get-power-command",
+      "family": "power",
+      "command": "get-power-command",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientPwrPoliciesGetControl",
+      "nvapi_id": "0x33AB0353",
+      "sanity": "ExtendedLimits lease cell; --channel 0..31, --command observed|request. Known GB10 limitation: all 96 channel x selector GETs return NVAPI_ERROR (-1) with RM 0x2080A632 rmStatus 0x1f; CLI accepts only observed/request.",
+      "notes": "Known GB10 RM 0x2080A632 rmStatus 0x1F limitation (surfaced as generic NVAPI_ERROR -1); not expected to succeed on GB10.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "channel",
+        "command",
+        "value",
+        "status"
+      ]
+    },
+    {
+      "id": "power.get-power-control",
+      "family": "power",
+      "command": "get-power-control",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientTgpWattGetStatus class1 (0x2786E0)",
+      "nvapi_id": "0x8B3E7343",
+      "sanity": "Control big-packet rows; class1/class2 geometry. GB10 class1 rows ch2..13 + phantom ch255 identity 0xFFFFFFFF request 0; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false.",
+      "notes": "Audit WRONG-VALUE (phantom row / identity semantics).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "class",
+        "rows"
+      ]
+    },
+    {
+      "id": "power.get-power-mode",
+      "family": "power",
+      "command": "get-power-mode",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientPowerModesGetInfo/GetControl",
+      "nvapi_id": null,
+      "sanity": "NVIDIA App power mode (Balanced/Max). 0xFFFF mode_mask/max_mode_idx means unsupported (clean supported:false).",
+      "notes": "Audit OK (clean capability refusal on GB10).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "active",
+        "mode_mask",
+        "max_mode_idx"
+      ]
+    },
+    {
+      "id": "power.get-public-power-limit",
+      "family": "power",
+      "command": "get-public-power-limit",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientPowerPoliciesGetInfo/GetStatus + TGP range",
+      "nvapi_id": "0x34206D86 / 0x70916171 / 0x67F31384",
+      "sanity": "--nvapi: public TDP percent range + private TGP watt range. GB10: all TDP percent fields null; tgp_range policy_index 2 min 0 / default 5001 / max 5001 W sentinel; nvidia-smi power limits N/A.",
+      "notes": "Audit WRONG-VALUE (sentinel range, null percents).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "min_tdp_percent",
+        "default_tdp_percent",
+        "max_tdp_percent",
+        "tgp_range"
+      ]
+    },
+    {
+      "id": "power.get-pwr-cur-info",
+      "family": "power",
+      "command": "get-pwr-cur-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientPowerPoliciesGetInfoPrivate v4 (0x40A70)",
+      "nvapi_id": "0x67F31384",
+      "sanity": "PowerChannels info table. GB10 compact_geometry true, 12 rows idx2..13; sentinel rows render 5001 W; row11 (19,8) 140 W default; current rails (25,10)/(25,12) unclassified; index-keyed set fix verified.",
+      "notes": "Audit WRONG-VALUE (sentinels/roles); latest index-key write fix validated.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "control.compact_geometry",
+        "policies",
+        "nvvdd_ocp",
+        "msvdd_ocp"
+      ]
+    },
+    {
+      "id": "power.get-rated-tdp",
+      "family": "power",
+      "command": "get-rated-tdp",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Rated-TDP control 0xED2BEA09 / info 0x87BD35EF / status 0xFCBDF642",
+      "nvapi_id": "0xC9E9BB33 / 0xED2BEA09 / 0x87BD35EF / 0xFCBDF642",
+      "sanity": "Rated-TDP info/status/control. GB10: control_mode 0, info_capabilities 1, status_raw [2,0,1,0,...]; field order differs from struct comment, semantics TBD.",
+      "notes": "Audit SUSPICIOUS (semantics/field order).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "control_mode",
+        "info_capabilities",
+        "status_raw"
+      ]
+    },
+    {
+      "id": "clock.get-private-legacy-pstates20-freq-domain-info",
+      "family": "clock",
+      "command": "get-private-legacy-pstates20-freq-domain-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetPstates20Private",
+      "nvapi_id": "0xC5DDF56E",
+      "sanity": "GetPstates20Private stamp 81044. GB10: caps_editable 1 flags_raw 1, 2 pstates, 4 clocks, 4 domains; 146840 also accepted by handler but not probed; echo unchecked.",
+      "notes": "Audit OK (stamp ladder note).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "caps_editable",
+        "flags_raw",
+        "num_pstates",
+        "num_clocks",
+        "num_voltages",
+        "raw_len"
+      ]
+    },
+    {
+      "id": "clock.get-pstate-freq-range",
+      "family": "clock",
+      "command": "get-pstate-freq-range",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML nvmlDeviceGetMinMaxClockOfPState",
+      "nvapi_id": null,
+      "sanity": "NVML-only (--nvapi rejected rc=2). GB10: P0 core 208-3003 MHz, P8 core 208-884 MHz; memory 0/0 hides N/A; unsupported errors -> zeros.",
+      "notes": "Audit SUSPICIOUS (memory 0/0, error mapping).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "clock.get-pstate-global-freq-offset",
+      "family": "clock",
+      "command": "get-pstate-global-freq-offset",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetPstates20 via QueryGpuSettings pstate_deltas",
+      "nvapi_id": "0x6FF81213",
+      "sanity": "Options --domain core|memory|video|processor --pstate Pn. GB10: silently returns offset 0 for absent/non-editable P-State/domains (P8/core, P1, P3, P0/memory|video|processor) while NVML path errors.",
+      "notes": "Audit SUSPICIOUS (silent zero).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "domain",
+        "pstate",
+        "offset_khz",
+        "offset_mhz"
+      ]
+    },
+    {
+      "id": "clock.get-pstate-lock",
+      "family": "clock",
+      "command": "get-pstate-lock",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_PerfPstatesGetInfoPrivate V4",
+      "nvapi_id": "0x7B30AE0D",
+      "sanity": "PerfPstatesGetInfoPrivate V4. GB10 misdecodes V4 layout: P8 min_host 0.015 / max_host 208 MHz (implausible <1 MHz), P0 dropped, _reports supported:true; every --domain N returns empty.",
+      "notes": "Audit WRONG-VALUE/BROKEN (V4 layout decode).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "locked_pstates",
+        "pstates"
+      ]
+    },
+    {
+      "id": "clock.get-subdomain-freq-ratio",
+      "family": "clock",
+      "command": "get-subdomain-freq-ratio",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "TopRels GetInfo 0xE826E4F0 / GetControl 0xCBFF71D0",
+      "nvapi_id": "0xE826E4F0 / 0xCBFF71D0",
+      "sanity": "TopRels GetInfo/GetControl. GB10: 7 relations matching mask 0x7f; GetControl -1 swallowed into supported:false (seed 0xFF not subset of 0x7f); control ratio row ~0.8999, non-carrier rows tiny.",
+      "notes": "Audit SUSPICIOUS (error/unsupported conflation, seed mask).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "relations",
+        "control"
+      ]
+    },
+    {
+      "id": "clock.get-supported-legacy-application-freq",
+      "family": "clock",
+      "command": "get-supported-legacy-application-freq",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML supportedMemoryClocks / ApplicationsClocks",
+      "nvapi_id": null,
+      "sanity": "NVML-only; errors swallowed into empty []. GB10: [] while nvidia-smi says Applications Clocks deprecated.",
+      "notes": "Audit SUSPICIOUS (empty list hides errors).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "vfp.get-public-vftable",
+      "family": "vfp",
+      "command": "get-public-vftable",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Public VFP GetInfo 0x507B4B59 / GetStatus 0x21537AD4",
+      "nvapi_id": "0x507B4B59 / 0x21537AD4",
+      "sanity": "GB10: 127 graphics points all fixed, default==freq, delta 0, memory segment count 0; matches private GPC +0x24 curve point-for-point; --indexed always true. Live range is clock/P-state dynamic: reference 140426 read 208-2619 MHz / 450-1240 mV; verify run read 208-2652 MHz / 450-1240 mV.",
+      "notes": "Audit OK; live range drifts with clock state (structure verified).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "domain",
+        "segments",
+        "points",
+        "missing_domains",
+        "indexed"
+      ]
+    },
+    {
+      "id": "vfp.get-private-vftable",
+      "family": "vfp",
+      "command": "get-private-vftable",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Private VFP GetInfo 0x8895B510 / GetStatus 0x7FEE9032",
+      "nvapi_id": "0x8895B510 / 0x7FEE9032",
+      "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340).",
+      "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "bank",
+        "domain",
+        "segments",
+        "points"
+      ]
+    },
+    {
+      "id": "vfp.private-vftable-sys",
+      "family": "vfp",
+      "command": "get-private-vftable",
+      "args": [
+        "--domain",
+        "sys"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Private VFP GetInfo 0x8895B510 / GetStatus 0x7FEE9032",
+      "nvapi_id": "0x8895B510 / 0x7FEE9032",
+      "sanity": "Variant: requested --domain sys must select the Sys segment. WT GB10 resolves domain=sys, segment 381..507 (104..2119 MHz verify run), GPC/public unaffected; --domain host is rejected rather than aliased to msd.",
+      "notes": "Fixed (WT): wrong-domain mapping corrected; variant stays as regression probe.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "domain",
+        "bank",
+        "segments",
+        "points"
+      ]
+    },
+    {
+      "id": "vfp.get-private-freq-domain-info",
+      "family": "vfp",
+      "command": "get-private-freq-domain-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClkDomainsGetControl",
+      "nvapi_id": "0xF58938F5",
+      "sanity": "GB10: controllable_mask 0x1F, bits 0-4 types 15/15/12/15/15 (Gpc/Xbar/Mem/Sys/Hub), slot values 0, value_modifiable false bit2; mask discovered per-bit (64 RM 0x2080901b probes).",
+      "notes": "Audit OK (slot label semantics misleading for type 0x0F).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "controllable_mask",
+        "entries"
+      ]
+    },
+    {
+      "id": "vfp.get-private-freq-domain-status",
+      "family": "vfp",
+      "command": "get-private-freq-domain-status",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Direct MeasureFreq 0x527FC458 (RM 0x20809006); Counter 0xFB8F61EC (RM 0x20809018)",
+      "nvapi_id": "0x527FC458 / 0xFB8F61EC",
+      "sanity": "No-arg measures controllable domains via safe direct RM 0x20809006. GB10: Gpc ~2565 MHz, Xbar ~2265 MHz; skipped M/Sys/Hub cleanly (RM 0x56). Positional <domain> returns supported:false with zero RM calls. Never issue counter 0xFB8F61EC / RM 0x20809018 on GB10/SoC.",
+      "notes": "Audit SUSPICIOUS (positional domain guard hides refusal).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "freqs",
+        "freq_ranges",
+        "skipped_unreadable"
+      ]
+    },
+    {
+      "id": "vfp.freq-domain-status-domain0",
+      "family": "vfp",
+      "command": "get-private-freq-domain-status",
+      "args": [
+        "0"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Direct MeasureFreq 0x527FC458 (RM 0x20809006); Counter 0xFB8F61EC (RM 0x20809018)",
+      "nvapi_id": "0x527FC458 / 0xFB8F61EC",
+      "sanity": "Variant: positional domain 0 (GPC). WT GB10 returns ok:true supported:false with reason: counter-based MEASURE_FREQ detail (RM 0x20809018) is blocked on GB10/GB20B because it halts the PMU; no-arg path uses safe direct RM 0x20809006.",
+      "notes": "Fixed (WT): explicit reason added for the GB10 counter-measure guard (clean UNSUPPORTED refusal instead of silent SUSPICIOUS).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "domain_bit",
+        "supported",
+        "reason"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-legacy-temp-sensor",
+      "family": "thermal-fan",
+      "command": "get-legacy-temp-sensor",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetThermalSettings",
+      "nvapi_id": "0xE3640A56",
+      "sanity": "GB10: 1 sensor Gpu 45 C range -40..150 matching nvidia-smi; help says 3-sensor but SoC exposes 1. V2 struct.",
+      "notes": "Audit OK.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "thermal-fan.get-public-temp-limit",
+      "family": "thermal-fan",
+      "command": "get-public-temp-limit",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientThermalPoliciesGetInfo",
+      "nvapi_id": "0x0D258BB5",
+      "sanity": "GB10: INFO returns 0 entries; all four fields null (latent zip(sensors, sensor_limits) bug); no supported:false/reason; compare NVML GpuMax 99 / private slot0 99.",
+      "notes": "Audit SUSPICIOUS (all-null response).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "min_temp_c",
+        "max_temp_c",
+        "default_temp_c",
+        "curve"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-temp-limit",
+      "family": "thermal-fan",
+      "command": "get-temp-limit",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "Private TARGET 0xC4554575; ClientThermalPoliciesGetStatus 0xE9C425A1; NVML thresholds",
+      "nvapi_id": "0xC4554575 / 0xE9C425A1 / 0x2F69F8E5",
+      "sanity": "Runner forces --nvapi (flat NVAPI arrays). WT GB10: slot0 0 (TargetTemp) 99 C; min_c 0/default 99/max 99 with range_note explaining min_c=0 is the raw private policy range floor (unconstrained/unknown), not a measured limit; auto path merges NVML thresholds + NVAPI views.",
+      "notes": "Fixed (WT): TargetTemp tag restored; raw min_c=0 documented via range_note.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": []
+    },
+    {
+      "id": "thermal-fan.get-temp-sim",
+      "family": "thermal-fan",
+      "command": "get-temp-sim",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetThermalSimulationMode",
+      "nvapi_id": "0xAF97FE75",
+      "sanity": "GB10: rc0 supported:false last_error NVAPI_NOT_SUPPORTED (-104), clean capability refusal; ID present in QI table.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (clean).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "last_error"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-thermal-channels",
+      "family": "thermal-fan",
+      "command": "get-thermal-channels",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ThermChannel Info 0x0BC8163D / Status 0x65FE3AAD / Control 0xA933CE98; RegisterOp 0x2EB3C140",
+      "nvapi_id": "0x0BC8163D / 0x65FE3AAD / 0xA933CE98 / 0x2EB3C140",
+      "sanity": "GB10: GPU_AVG ch2 ~45 C populated, channel_mask 0xFFFF; inputs mask 0x3F; non-root register_views.blackwell_hotspot_register_c null, root reads poison 0xBADF1100 decoded as 17 C (wrong vs GPU_AVG).",
+      "notes": "Audit WRONG-VALUE (hotspot poison/different decode).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "channels",
+        "primary",
+        "inputs",
+        "channel_mask",
+        "register_views"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-fan-curve",
+      "family": "thermal-fan",
+      "command": "get-fan-curve",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientFanPoliciesGetControl",
+      "nvapi_id": "0xE543C540 / 0xC181947A",
+      "sanity": "GB10 fanless: rc1 NVAPI_NOT_SUPPORTED (-104) after small-table fallback instead of clean supported:false.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (error rather than supported:false).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "curve",
+        "policies",
+        "raw"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-fan-info",
+      "family": "thermal-fan",
+      "command": "get-fan-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "FanCoolerGetInfo 0x65CE5BFC / GetControl 0xCF86B990 / Status 0x3CC2D181; NVML num_fans",
+      "nvapi_id": "0x65CE5BFC / 0xCF86B990 / 0x3CC2D181",
+      "sanity": "--nvapi: GB10 fanless rc1 NVAPI_NOT_SUPPORTED (-104). --nvml: rc0 count 0. Auto falls back NVML with warning and drops -104.",
+      "notes": "Audit SUSPICIOUS (inconsistent surfaces; fanless SoC).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "count",
+        "current_percent",
+        "max_percent",
+        "min_percent",
+        "coolers"
+      ]
+    },
+    {
+      "id": "thermal-fan.fan-info-nvml",
+      "family": "thermal-fan",
+      "command": "get-fan-info",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML nvmlDeviceGetNumFans",
+      "nvapi_id": null,
+      "sanity": "Variant: NVML backend. GB10 fanless count 0 rc0 vs NVAPI -104; compare both surfaces.",
+      "notes": "Variant of get-fan-info: NVML backend comparison.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "count",
+        "current_percent",
+        "max_percent",
+        "min_percent"
+      ]
+    },
+    {
+      "id": "thermal-fan.get-legacy-fan-policy",
+      "family": "thermal-fan",
+      "command": "get-legacy-fan-policy",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientFanPoliciesGetInfo",
+      "nvapi_id": "0x52B76D12",
+      "sanity": "GB10: supported:true layout v2 with 72-byte all-zero raw and empty entries (no validity/zero check) while GetControl is -104.",
+      "notes": "Audit SUSPICIOUS (zero raw block reported supported).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "layout",
+        "raw",
+        "entries"
+      ]
+    },
+    {
+      "id": "voltage.get-core-voltage-control",
+      "family": "voltage",
+      "command": "get-core-voltage-control",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetCoreVoltageControl",
+      "nvapi_id": "0xA91F88EB",
+      "sanity": "GB10: value_raw 1 is a state/capability word, not voltage (get-status p0_voltage ~1020000 uV); RM 0x2080A030 status 0.",
+      "notes": "Audit OK (raw semantics untagged).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "value_raw"
+      ]
+    },
+    {
+      "id": "voltage.get-legacy-gpc-rail-overvolt-limit",
+      "family": "voltage",
+      "command": "get-legacy-gpc-rail-overvolt-limit",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetPstates20 baseVoltages (Core)",
+      "nvapi_id": "0x6FF81213",
+      "sanity": "GB10: rc1 accurate refusal — P0/P8 Core baseVoltage entries absent; --pstate P2 reports pstate not found.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "pstate",
+        "overvolt_uv",
+        "entries"
+      ]
+    },
+    {
+      "id": "voltage.get-legacy-gpc-rail-volt-range",
+      "family": "voltage",
+      "command": "get-legacy-gpc-rail-volt-range",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "GetPstates20 baseVoltages (Core)",
+      "nvapi_id": "0x6FF81213",
+      "sanity": "WT GB10: Pstates20 baseVoltage exposes no Core/GPC entries, so rc0 returns {ranges:[], supported:false, reason:...} instead of a silent [] success; field order pinned by unit test (min/current/max).",
+      "notes": "Fixed (WT): empty result now carries explicit supported:false + reason (UNSUPPORTED clean refusal); no live entries on GB10 to observe min/current order.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "ranges",
+        "supported",
+        "reason"
+      ]
+    },
+    {
+      "id": "voltage.get-lock-status",
+      "family": "voltage",
+      "command": "get-lock-status",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "PerfClientLimitsGetStatus via full settings()",
+      "nvapi_id": "0xE440B867",
+      "sanity": "GB10: active 0, 7 entries unlocked; display entry ids are 1..7 while get-boost-locks uses raw 0..6 (documented in code); domain labels derived from PerfLimitId; full 39-RM settings() path.",
+      "notes": "Documented nuance (display ids 1..7 vs boost-locks raw 0..6; see code comment); no live semantic mismatch.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "active",
+        "entries"
+      ]
+    },
+    {
+      "id": "voltage.get-public-gpc-rail-volt-boost",
+      "family": "voltage",
+      "command": "get-public-gpc-rail-volt-boost",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "ClientVoltRailsGetControl",
+      "nvapi_id": "0x9DF23CA1",
+      "sanity": "GB10: voltage_boost_percent 0 consistent with target wall 1025000 uV; executes full 39-RM settings() path for one field.",
+      "notes": "Audit OK.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "voltage_boost_percent"
+      ]
+    },
+    {
+      "id": "voltage.get-vfe-tables",
+      "family": "voltage",
+      "command": "get-vfe-tables",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "PerfVfe EquInfo 0x8D49471C / EquControl 0x4C75C9FE / VarInfo 0xB9DA41D6 / VarControl 0x5D387298",
+      "nvapi_id": "0x8D49471C / 0x4C75C9FE / 0xB9DA41D6 / 0x5D387298",
+      "sanity": "WT GB10: all four tables succeed (EquInfo 83996, EquControl 1410116, VarInfo 3118440, VarControl 171976), partial=false, failed_tables=[]; per-table errors null. Numeric sentinel heuristics are power-context scoped so legitimate index/mask_bits 1001 are not flagged.",
+      "notes": "Fixed (WT): tier pairing/exact masks restored, all tables returned; sentinel 1001 index false positive eliminated.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "meta",
+        "partial",
+        "failed_tables",
+        "equ_info",
+        "equ_control",
+        "var_info",
+        "var_control"
+      ]
+    },
+    {
+      "id": "voltage.get-volt-rail-info",
+      "family": "voltage",
+      "command": "get-volt-rail-info",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "VoltRails GetInfo 0x2C73AFDC / GetControl 0xA3070DB0 / GetStatus 0x5D0634EE; VoltDevices 0xA38ACF9D",
+      "nvapi_id": "0x2C73AFDC / 0xA3070DB0 / 0x5D0634EE / 0xA38ACF9D",
+      "sanity": "GB10: rail_mask 3, target/effective 1025000 uV, VRM max 1200000, vbios_wall 0, offset_ceiling 175000; current_uV is P-state dynamic (reruns observed 645000/665000 through 955000/975000; reference 140426 915000/925000; earlier golden 1020000/1025000); vrm_devices rail_index 4/18/5/19 outside mask; status type is rail class not control type.",
+      "notes": "Fixed (WT) V2 status/offset decode; current_uV drifts with P-state. vrm_devices out-of-mask remains SUSPICIOUS by design (device/rail association unresolved).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "rail_mask",
+        "p0_rails",
+        "vrm_devices",
+        "rail_descriptors",
+        "control",
+        "status"
+      ]
+    },
+    {
+      "id": "perf.get-autoboost-status",
+      "family": "perf",
+      "command": "get-autoboost-status",
+      "args": [],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML nvmlDeviceGetAutoBoostedClocksEnabled",
+      "nvapi_id": null,
+      "sanity": "NVML-only (--nvapi rejected rc=2). GB10: rc1 NotSupported (direct NVML error 3); symbols exported.",
+      "notes": "Audit UNAVAILABLE-ON-GB10.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "enabled",
+        "supported",
+        "status"
+      ]
+    },
+    {
+      "id": "perf.get-autoboost-support",
+      "family": "perf",
+      "command": "get-autoboost-support",
+      "args": [
+        "app-clocks"
+      ],
+      "backend": "nvml",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NVML nvmlDeviceGetAPIRestriction",
+      "nvapi_id": null,
+      "sanity": "NVML-only; positional <API> required: app-clocks | auto-boost. GB10: rc1 NotSupported for both (direct error 3); --nvapi rejected rc=2.",
+      "notes": "Audit UNAVAILABLE-ON-GB10.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported",
+        "restricted",
+        "api"
+      ]
+    },
+    {
+      "id": "perf.get-boost-locks",
+      "family": "perf",
+      "command": "get-boost-locks",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "PerfClientLimitsGetStatus V2 0x2030C",
+      "nvapi_id": "0xE440B867",
+      "sanity": "GB10: 7 entries id 0..6, mode 0, value 0, unlocked; supported field absent; core collapses -9/-1 into supported:false without status.",
+      "notes": "Audit OK (error path suspicious).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "entries",
+        "supported"
+      ]
+    },
+    {
+      "id": "perf.get-framerate-limit",
+      "family": "perf",
+      "command": "get-framerate-limit",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_DRS_CreateSession + DRS family",
+      "nvapi_id": "0x0694D52E",
+      "sanity": "All 8 DRS IDs QI NULL on Linux 620 -> NVAPI_NO_IMPLEMENTATION (-3); help has no Windows-only gate.",
+      "notes": "Audit MISSING-ON-LINUX.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "fps",
+        "supported"
+      ]
+    },
+    {
+      "id": "perf.get-perf-policies",
+      "family": "perf",
+      "command": "get-perf-policies",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C; GetPerfDecreaseInfo 0x7F7F4600",
+      "nvapi_id": "0x409D9841 / 0x3D358A0C / 0x7F7F4600",
+      "sanity": "GB10: decrease_reasons bits 0 fabricated because GetPerfDecreaseInfo is QI NULL (doctor missing); active_raw 1 rendered power-limit while nvidia-smi shows active 0x400 Reliability; limits 4; timers[1]/[2] frozen.",
+      "notes": "Audit SUSPICIOUS (fabricated decrease bits / flag mapping).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "supported_raw",
+        "supported",
+        "active",
+        "active_raw",
+        "limit_flags",
+        "decrease_reasons",
+        "timer_ns",
+        "policy_timers_ns"
+      ]
+    },
+    {
+      "id": "perf.get-pmgr-arbiter",
+      "family": "perf",
+      "command": "get-pmgr-arbiter",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "NvAPI_GPU_GetPMGRVoltageRequestArbiterValues",
+      "nvapi_id": "0x717648FD",
+      "sanity": "GB10: rc0 supported:false status_code -104 NotSupported (v1 0x10024 and v2 0x20030 both -104; bad version -9).",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate refusal).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "status_code",
+        "status_name",
+        "supported"
+      ]
+    },
+    {
+      "id": "perf.profile-list",
+      "family": "perf",
+      "command": "profile-list",
+      "args": [],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "profile store list",
+      "nvapi_id": null,
+      "sanity": "Read-only profile store listing; requires live identity. On clean host expect empty slots and standard envelope.",
+      "notes": "Audit OK (needs synthetic fixture for non-empty store).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "uuid",
+        "store",
+        "slots",
+        "active",
+        "stock_present",
+        "backup_last_present"
+      ]
+    },
+    {
+      "id": "perf.profile-show",
+      "family": "perf",
+      "command": "profile-show",
+      "args": [
+        "daily"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "profile store show",
+      "nvapi_id": null,
+      "sanity": "Read-only show for slot 'daily'. On clean host returns clear missing-slot error (runner maps to EMPTY); audit verified canonical JSON with synthetic fixture.",
+      "notes": "Audit OK (with fixture); requires live identity.",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "profile",
+        "slot",
+        "domains"
+      ]
+    },
+    {
+      "id": "perf.profile-diff",
+      "family": "perf",
+      "command": "profile-diff",
+      "args": [
+        "daily"
+      ],
+      "backend": "nvapi",
+      "needs_gpu": true,
+      "mode": "read-only",
+      "nvapi_api": "profile diff vs live settings",
+      "nvapi_id": null,
+      "sanity": "Read-only diff vs live settings for slot 'daily'. Audit: power/fan/volt_rails/locked_clocks/vfp_locks comparisons are vacuous/in-sync when recorded; only some domains compare live.",
+      "notes": "Audit SUSPICIOUS (partial live comparison).",
+      "notes_basis": "prior manual GB10 audit annotation (reference run); not automatically derived from live output",
+      "fields": [
+        "slot",
+        "in_sync",
+        "diff",
+        "domains"
+      ]
+    }
+  ],
+  "mutating": [
+    {
+      "command": "clear-edid",
+      "family": "info",
+      "nvapi_api": "NvAPI_GPU_SetEDID",
+      "nvapi_id": "0xE83D6456",
+      "risk": "Sends all-zero V3 NV_EDID via SetEDID and reports applied:true; zero-EDID clear semantics unverified; Linux QI NULL -> -3.",
+      "risk_note": "Sends all-zero V3 NV_EDID via SetEDID and reports applied:true; zero-EDID clear semantics unverified; Linux QI NULL -> -3.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "restart-display-driver",
+      "family": "info",
+      "nvapi_api": "NvAPI_RestartDisplayDriver",
+      "nvapi_id": "0xB4B26B65",
+      "risk": "Global no-handle API executed once per GPU via PerGpu default; no confirmation/display-active guard; Linux QI NULL -> clean -3.",
+      "risk_note": "Global no-handle API executed once per GPU via PerGpu default; no confirmation/display-active guard; Linux QI NULL -> clean -3.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-ecc-configuration",
+      "family": "info",
+      "nvapi_api": "NvAPI_GPU_SetECCConfiguration",
+      "nvapi_id": "0x1CF639D9",
+      "risk": "applied:true with readback:null unexplained; no Immediate capability precheck; non-volatile write no confirmation; Linux QI NULL.",
+      "risk_note": "applied:true with readback:null unexplained; no Immediate capability precheck; non-volatile write no confirmation; Linux QI NULL.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-edid",
+      "family": "info",
+      "nvapi_api": "NvAPI_GPU_SetEDID",
+      "nvapi_id": "0xE83D6456",
+      "risk": "Silent >256 B truncation while CLI reports pre-truncation length; no EDID size/header/checksum/display-ID validation; V3 only, no -9 fallback; Linux QI NULL.",
+      "risk_note": "Silent >256 B truncation while CLI reports pre-truncation length; no EDID size/header/checksum/display-ID validation; V3 only, no -9 fallback; Linux QI NULL.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-i2c",
+      "family": "info",
+      "nvapi_api": "NvAPI_I2CWrite / I2CWriteEx",
+      "nvapi_id": "0xE812EB07 / 0x283AC65A",
+      "risk": "bytes_written reports string char length not parsed byte count; no port/address/register/len validation or allowlist; stamp comments conflict; --force only; Linux all I2C QI NULL.",
+      "risk_note": "bytes_written reports string char length not parsed byte count; no port/address/register/len validation or allowlist; stamp comments conflict; --force only; Linux all I2C QI NULL.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "build-vbios-module",
+      "family": "power",
+      "nvapi_api": "module_patch::apply_patch (Linux B' lane)",
+      "nvapi_id": "",
+      "risk": "dry-run calls apply_patch (writes 4 source files) before dry-run check; no source-vs-installed driver version match; install no backup/signing check; reload no rollback. GB20B 0x2E12 absent families.",
+      "risk_note": "dry-run calls apply_patch (writes 4 source files) before dry-run check; no source-vs-installed driver version match; install no backup/signing check; reload no rollback. GB20B 0x2E12 absent families.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-power-limit",
+      "family": "power",
+      "nvapi_api": "ClientTgpWattSetStatus / reset_tgp_watt",
+      "nvapi_id": "0x67F31384 / 0xAFFC2279",
+      "risk": "Writes active row's default (driver index 2 = 5001000 on GB10) into caller --policy-index row; --policy-index 11 would overwrite 140000 default with sentinel.",
+      "risk_note": "Writes active row's default (driver index 2 = 5001000 on GB10) into caller --policy-index row; --policy-index 11 would overwrite 140000 default with sentinel.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-public-tgp-percent",
+      "family": "power",
+      "nvapi_api": "ClientPowerPoliciesSetStatus",
+      "nvapi_id": "0xAD95F5ED",
+      "risk": "Reads defaults from empty info.power_limits -> SetStatus count=0; prints applied:true if driver returns OK.",
+      "risk_note": "Reads defaults from empty info.power_limits -> SetStatus count=0; prints applied:true if driver returns OK.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-vbios-override",
+      "family": "power",
+      "nvapi_api": "Win32 SetupDi + registry (Windows vix lane)",
+      "nvapi_id": "",
+      "risk": "Propagates clear errors and clears vbios and 2/3-digit romOverride* values; idempotent; Linux early Windows-only error (positive).",
+      "risk_note": "Propagates clear errors and clears vbios and 2/3-digit romOverride* values; idempotent; Linux early Windows-only error (positive).",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-vbios-payload",
+      "family": "power",
+      "nvapi_api": "Linux B' payload/conf removal + reload/hot unbind",
+      "nvapi_id": "",
+      "risk": "let _ = remove_file yet still reports removed; hot-unbind failures notes-only exit 0; human text claims files removed/stock back even on partial failure; format string empty arg.",
+      "risk_note": "let _ = remove_file yet still reports removed; hot-unbind failures notes-only exit 0; human text claims files removed/stock back even on partial failure; format string empty arg.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-batteryboost2-status",
+      "family": "power",
+      "nvapi_api": "JPAC SYS_ClientJpacSetControl",
+      "nvapi_id": "0xD2561B69",
+      "risk": "Mobile-only; sends 1224 B JPAC struct; no readback, handle placement undocumented; ID docs conflict 0xD2561B69 vs 0xD27D0629.",
+      "risk_note": "Mobile-only; sends 1224 B JPAC struct; no readback, handle placement undocumented; ID docs conflict 0xD2561B69 vs 0xD27D0629.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-dnotifier",
+      "family": "power",
+      "nvapi_api": "ClientExternPowerStateSet",
+      "nvapi_id": "0x48E0847D",
+      "risk": "Levels 1..5 mapped -1..3; raw write no readback; no support gate though GB10 table unpopulated.",
+      "risk_note": "Levels 1..5 mapped -1..3; raw write no readback; no support gate though GB10 table unpopulated.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-power-command",
+      "family": "power",
+      "nvapi_api": "ClientPwrPoliciesSetControl",
+      "nvapi_id": "0x17695269",
+      "risk": "Checked path refuses on GB10 (no policyId-0 anchor); --force SET relies on GET 0x33AB0353 already -1; value 0/u32::MAX rejected; good guards.",
+      "risk_note": "Checked path refuses on GB10 (no policyId-0 anchor); --force SET relies on GET 0x33AB0353 already -1; value 0/u32::MAX rejected; good guards.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-power-control",
+      "family": "power",
+      "nvapi_api": "ClientTgpWattSetStatus / SetPowerControlRow",
+      "nvapi_id": "0x8B3E7343 / 0xAFFC2279",
+      "risk": "GB10 all rows identity{0,23} false -> guard refuses (fail-closed); missing channel bounds (>=258 panics); value 0/0xFFFFFFFF not rejected.",
+      "risk_note": "GB10 all rows identity{0,23} false -> guard refuses (fail-closed); missing channel bounds (>=258 panics); value 0/0xFFFFFFFF not rejected.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-power-mode",
+      "family": "power",
+      "nvapi_api": "ClientPowerModesSetControl",
+      "nvapi_id": "",
+      "risk": "Pre-write gate max_mode_idx==1 refuses GB10 (0xFFFF); RMW per App protocol; no readback after SET.",
+      "risk_note": "Pre-write gate max_mode_idx==1 refuses GB10 (0xFFFF); RMW per App protocol; no readback after SET.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-ppab-status",
+      "family": "power",
+      "nvapi_api": "ClientDynamicBoostSetStatus",
+      "nvapi_id": "0x1504FC3D",
+      "risk": "Global single-arg setter ignores per-GPU selector; private_lifecycle_init best-effort; no readback; QI NULL Linux.",
+      "risk_note": "Global single-arg setter ignores per-GPU selector; private_lifecycle_init best-effort; no readback; QI NULL Linux.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-public-tgp-percent",
+      "family": "power",
+      "nvapi_api": "ClientPowerPoliciesSetStatus",
+      "nvapi_id": "0xAD95F5ED",
+      "risk": "Percentage(percent) bypasses 0..=100 validation; never sets policy_id; no readback; GB10 empty power_limits -> applied:true possible without write; pynvoc same gap.",
+      "risk_note": "Percentage(percent) bypasses 0..=100 validation; never sets policy_id; no readback; GB10 empty power_limits -> applied:true possible without write; pynvoc same gap.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pwr-cur-limit",
+      "family": "power",
+      "nvapi_api": "PowerChannels info 0x67F31384 / compact SetPowerChannelValue",
+      "nvapi_id": "0x67F31384 / 0xAFFC2279",
+      "risk": "Index-key fix verified end-to-end (unique info index, mask 1<<index, readback). Residuals: V3 lane ignores --policy-index/no clamp; GB10 current rails (25,10)/(25,12) bypass OCP 1000..5001000 clamp; u32::MAX bypass; default index 2 sentinel row.",
+      "risk_note": "Index-key fix verified end-to-end (unique info index, mask 1<<index, readback). Residuals: V3 lane ignores --policy-index/no clamp; GB10 current rails (25,10)/(25,12) bypass OCP 1000..5001000 clamp; u32::MAX bypass; default index 2 sentinel row.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-vbios-override",
+      "family": "power",
+      "nvapi_api": "Windows vix-loader registry / NV_GPU_VBIOS_IMAGE",
+      "nvapi_id": "",
+      "risk": "Multiple high hazards: --mode patch --dry-run still writes registry; --image bypasses mode/safety/romOverride cleanup; file-mode clear error swallowed; rollback ignores errors yet rolled_back=true; image size ladder truncation risk.",
+      "risk_note": "Multiple high hazards: --mode patch --dry-run still writes registry; --image bypasses mode/safety/romOverride cleanup; file-mode clear error swallowed; rollback ignores errors yet rolled_back=true; image size ladder truncation risk.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-vbios-payload",
+      "family": "power",
+      "nvapi_api": "Linux B' firmware payload + modprobe conf + module patch",
+      "nvapi_id": "",
+      "risk": "conf read error drops other GPUs; apply failure leaves staged files/conf; prev_payload discovery stops at first; health check only /proc/gpus/<bdf> existence; GB20B 0x2E12 absent families.",
+      "risk_note": "conf read error drops other GPUs; apply failure leaves staged files/conf; prev_payload discovery stops at first; health check only /proc/gpus/<bdf> existence; GB20B 0x2E12 absent families.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-whispermode2-status",
+      "family": "power",
+      "nvapi_api": "JPAC SetWm2Active + SetWm2Mode",
+      "nvapi_id": "0xD2561B69",
+      "risk": "Non-atomic two-call WM2 enable/mode; no readback; JPAC ID docs conflict; handle placement concern.",
+      "risk_note": "Non-atomic two-call WM2 enable/mode; no readback; JPAC ID docs conflict; handle placement concern.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-temp-limit",
+      "family": "thermal-fan",
+      "nvapi_api": "ClientThermalPoliciesSetStatus 0x34C0B13D; TARGET 0xC4554575/0xE097144F",
+      "nvapi_id": "0x34C0B13D / 0xC4554575 / 0xE097144F",
+      "risk": "Default reset with empty sensor_limits sends SetStatus count=0 and reports applied:true; --slot 'stock' uses live target_temperature readback not VBIOS default, no 0/range rejection/readback.",
+      "risk_note": "Default reset with empty sensor_limits sends SetStatus count=0 and reports applied:true; --slot 'stock' uses live target_temperature readback not VBIOS default, no 0/range rejection/readback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-temp-sim",
+      "family": "thermal-fan",
+      "nvapi_api": "SetThermalSimulationMode Extended 0x95E71AB6 / Basic 0x8CD42541",
+      "nvapi_id": "0x95E71AB6 / 0x8CD42541",
+      "risk": "Extended->Basic fallback; GET uses Basic-only 0xAF97FE75; clean supported:false on GB10; not executed.",
+      "risk_note": "Extended->Basic fallback; GET uses Basic-only 0xAF97FE75; clean supported:false on GB10; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-thermal-channel-override",
+      "family": "thermal-fan",
+      "nvapi_api": "ThermChannel Control Set 0x8DF19FA2",
+      "nvapi_id": "0x8DF19FA2",
+      "risk": "Clears local buffer + SET, always applied:true, no re-GET verification.",
+      "risk_note": "Clears local buffer + SET, always applied:true, no re-GET verification.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-target-temp-limit",
+      "family": "thermal-fan",
+      "nvapi_api": "ClientThermalTargetSetStatus",
+      "nvapi_id": "0xE097144F / 0xC4554575 / 0x2F69F8E5",
+      "risk": "GB10 exposes only slot0 yet default/fallback writes index 2; CLI always prints policy_index.unwrap_or(2); unbounded policy-index shift (1u32<<index); no VBIOS min/max clamp.",
+      "risk_note": "GB10 exposes only slot0 yet default/fallback writes index 2; CLI always prints policy_index.unwrap_or(2); unbounded policy-index shift (1u32<<index); no VBIOS min/max clamp.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-temp-limit",
+      "family": "thermal-fan",
+      "nvapi_api": "ClientThermalPoliciesSetStatus 0x34C0B13D; Private INFO 0x2F69F8E5",
+      "nvapi_id": "0x34C0B13D / 0x0D258BB5",
+      "risk": "Documented lane mixes old driver curve temps with new requested frequencies; first TDP flag only; empty INFO -> count=0 SET; --nvml silently ignores --slot/--pff-curve/--remove-tdp-limit; stale warning cites nonexistent get-temp-thresholds.",
+      "risk_note": "Documented lane mixes old driver curve temps with new requested frequencies; first TDP flag only; empty INFO -> count=0 SET; --nvml silently ignores --slot/--pff-curve/--remove-tdp-limit; stale warning cites nonexistent get-temp-thresholds.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-temp-sim",
+      "family": "thermal-fan",
+      "nvapi_api": "SetThermalSimulationMode Extended/Basic",
+      "nvapi_id": "0x95E71AB6 / 0x8CD42541",
+      "risk": "No Celsius range validation (RE says temp<=0xFF); GB10 GET -104; SET not run.",
+      "risk_note": "No Celsius range validation (RE says temp<=0xFF); GB10 GET -104; SET not run.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-thermal-channel-override",
+      "family": "thermal-fan",
+      "nvapi_api": "ThermChannel Control Get 0xA933CE98 / Set 0x8DF19FA2",
+      "nvapi_id": "0xA933CE98 / 0x8DF19FA2",
+      "risk": "Default channel 1 wrong on GB10 (GPU_AVG=ch2, GPU_MAX=ch0); always applied:true regardless of retained_applied; GET/SET prime mismatch (0x3F vs 0x1CFFF fallback); is_temp_sim_supported not exposed.",
+      "risk_note": "Default channel 1 wrong on GB10 (GPU_AVG=ch2, GPU_MAX=ch0); always applied:true regardless of retained_applied; GET/SET prime mismatch (0x3F vs 0x1CFFF fallback); is_temp_sim_supported not exposed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-fan-curve",
+      "family": "thermal-fan",
+      "nvapi_api": "FanPolicy Get 0x0FE87B7F / Set 0x2B2A2A45",
+      "nvapi_id": "0x0FE87B7F / 0x2B2A2A45",
+      "risk": "0x214AC reset mask/flags GET/SET with no readback; project docs record accepted-but-no-op pin reset on 1650S/A4000.",
+      "risk_note": "0x214AC reset mask/flags GET/SET with no readback; project docs record accepted-but-no-op pin reset on 1650S/A4000.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-fan-speed",
+      "family": "thermal-fan",
+      "nvapi_api": "NVML set_default_fan_speed; NVAPI RestoreCoolerSettings / ResetNvapiFanControl",
+      "nvapi_id": "0xA58971A5",
+      "risk": "Restore-first returns applied:true and can skip control-block override clear; NVML fanless fan_indices=[] -> applied:true empty indices; --fan N no range check.",
+      "risk_note": "Restore-first returns applied:true and can skip control-block override clear; NVML fanless fan_indices=[] -> applied:true empty indices; --fan N no range check.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-fan-curve",
+      "family": "thermal-fan",
+      "nvapi_api": "ClientFanPoliciesSetControl 0xC181947A; SetCoolerLevels 0x891FA0AE",
+      "nvapi_id": "0xE543C540 / 0xC181947A",
+      "risk": "RPM Q16 u32 overflow (p.rpm*65536/100; 65536 wraps to 0); no readback; --activate separate transaction, failure leaves policy_switched_to_continuous:false silently; help positional/--curve mismatch.",
+      "risk_note": "RPM Q16 u32 overflow (p.rpm*65536/100; 65536 wraps to 0); no readback; --activate separate transaction, failure leaves policy_switched_to_continuous:false silently; help positional/--curve mismatch.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-fan-speed",
+      "family": "thermal-fan",
+      "nvapi_api": "ClientFanCoolersSetControl 0xA58971A5; SetCoolerLevels 0x891FA0AE; SetFanRpm 0xEB44E8AA",
+      "nvapi_id": "0xA58971A5 / 0x891FA0AE / 0xEB44E8AA",
+      "risk": "Manual default leaves override flag bit0=0 likely no-op on NDA path; NVML fanless applied:true empty fan_indices; applied_rpm echoes unclamped request; --cooler ignored on percent path; no 0..100 validation; phantom Cooler2 fallback.",
+      "risk_note": "Manual default leaves override flag bit0=0 likely no-op on NDA path; NVML fanless applied:true empty fan_indices; applied_rpm echoes unclamped request; --cooler ignored on percent path; no 0..100 validation; phantom Cooler2 fallback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-fanstop-status",
+      "family": "thermal-fan",
+      "nvapi_api": "FanArbitersSetControl",
+      "nvapi_id": "0x44CD3014",
+      "risk": "No curve 0..3 bounds check, no FanArbiterInfo FAN_STOP capability check, no readback, always applied:true.",
+      "risk_note": "No curve 0..3 bounds check, no FanArbiterInfo FAN_STOP capability check, no readback, always applied:true.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-freq-lock",
+      "family": "clock",
+      "nvapi_api": "PerfClientLimitsSetStatus",
+      "nvapi_id": "0x39442CFB",
+      "risk": "Writes 2 entries mode None with fresh buffer, no GET-merge; if SET replaces table could clear PstateSelect/Voltage locks; no readback.",
+      "risk_note": "Writes 2 entries mode None with fresh buffer, no GET-merge; if SET replaces table could clear PstateSelect/Voltage locks; no readback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-legacy-application-freq-lock",
+      "family": "clock",
+      "nvapi_api": "NVML nvmlDeviceResetApplicationsClocks",
+      "nvapi_id": "",
+      "risk": "NVML-only; applications clocks deprecated/unsupported on GB10; memory N/A.",
+      "risk_note": "NVML-only; applications clocks deprecated/unsupported on GB10; memory N/A.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-private-forced-pstate-lock-user",
+      "family": "clock",
+      "nvapi_api": "SetForcePstate (pstate=16,set_type=0)",
+      "nvapi_id": "0x025BFB10",
+      "risk": "Release sentinel unverified (docs conflict: no documented release path vs likely); no GetForcePstate readback; applied:true action release printed unconditionally.",
+      "risk_note": "Release sentinel unverified (docs conflict: no documented release path vs likely); no GetForcePstate readback; applied:true action release printed unconditionally.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-pstate-global-freq-offset",
+      "family": "clock",
+      "nvapi_api": "SetPstates20",
+      "nvapi_id": "0x0F4DAE6B",
+      "risk": "Builds offsets only from editable clocks; P8/Video/Memory appended writes cannot be reset; empty offsets can still send count=0 SET and report applied:true.",
+      "risk_note": "Builds offsets only from editable clocks; P8/Video/Memory appended writes cannot be reset; empty offsets can still send count=0 SET and report applied:true.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-pstate-lock",
+      "family": "clock",
+      "nvapi_api": "set_pstate_native -> PerfClientLimitsSetStatus; RatedTdpControl",
+      "nvapi_id": "0x39442CFB / 0xC9E9BB33",
+      "risk": "No roster validation/readback; V2 0x2030C only (no V1); clear_rated_tdp() fatal prelude can block reset.",
+      "risk_note": "No roster validation/readback; V2 0x2030C only (no V1); clear_rated_tdp() fatal prelude can block reset.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-subdomain-freq-ratio",
+      "family": "clock",
+      "nvapi_api": "TopRels GetInfo/GetControl/SetControl",
+      "nvapi_id": "0xCBFF71D0 / 0xEF3D20EA",
+      "risk": "Fails closed on GB10 at GetControl -1; with corrected mask reaches SET (needs GB10 guard); None prints 'driver did not retain' for non-carrier/unsupported.",
+      "risk_note": "Fails closed on GB10 at GetControl -1; with corrected mask reaches SET (needs GB10 guard); None prints 'driver did not retain' for non-carrier/unsupported.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-freq-lock",
+      "family": "clock",
+      "nvapi_api": "set_vfp_frequency_lock -> PerfClientLimitsSetStatus",
+      "nvapi_id": "0x39442CFB",
+      "risk": "Writes 2 entries (Graphics or Memory) fresh buffer no GET-merge; no readback; min<=max and MHz->kHz validated; processor/video rejected in reset path.",
+      "risk_note": "Writes 2 entries (Graphics or Memory) fresh buffer no GET-merge; no readback; min<=max and MHz->kHz validated; processor/video rejected in reset path.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-legacy-application-freq-lock",
+      "family": "clock",
+      "nvapi_api": "NVML SetApplicationsClocks",
+      "nvapi_id": "",
+      "risk": "NVML-only legacy; deprecated on GB10; no NVAPI fallback.",
+      "risk_note": "NVML-only legacy; deprecated on GB10; no NVAPI fallback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-legacy-freq",
+      "family": "clock",
+      "nvapi_api": "NvAPI_GPU_SetClocks V1",
+      "nvapi_id": "0x6F151055",
+      "risk": "V1 0x10104 only (comment says V2 0x20484 accepted); clocks[30]=MHz*2000, clocks[8]=MHz*1000; no readback; legacy.",
+      "risk_note": "V1 0x10104 only (comment says V2 0x20484 accepted); clocks[30]=MHz*2000, clocks[8]=MHz*1000; no readback; legacy.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-overclocked-pstates",
+      "family": "clock",
+      "nvapi_api": "EnableOverclockedPstates",
+      "nvapi_id": "0xB23B70EE",
+      "risk": "2-arg write; no readback; no GB10 guard.",
+      "risk_note": "2-arg write; no readback; no GB10 guard.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-forced-pstate-lock-user",
+      "family": "clock",
+      "nvapi_api": "SetForcePstate",
+      "nvapi_id": "0x025BFB10",
+      "risk": "Accepts any u32 pstate (driver spec 0..15/16/>=17 -5); no roster validation/readback/GB10 guard.",
+      "risk_note": "Accepts any u32 pstate (driver spec 0..15/16/>=17 -5); no roster validation/readback/GB10 guard.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-legacy-pstates20-freq-domain-global-offset",
+      "family": "clock",
+      "nvapi_api": "Get/SetPstates20Private",
+      "nvapi_id": "0xC5DDF56E / 0x4C0B519A",
+      "risk": "GET stamp 81044 -> locate -> refuse disabled slot -> patch -> SET -> GET verify; no rollback on mismatch; single stamp (146840 accepted); delta_percent unit unverified; wildcard doc mismatch.",
+      "risk_note": "GET stamp 81044 -> locate -> refuse disabled slot -> patch -> SET -> GET verify; no rollback on mismatch; single stamp (146840 accepted); delta_percent unit unverified; wildcard doc mismatch.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-permanent-pstate-lock-user",
+      "family": "clock",
+      "nvapi_api": "NvAPI_GPU_SetPerfLevel",
+      "nvapi_id": "0x75DD3E6A",
+      "risk": "QI NULL on GB10 -> NoImplementation; help references nonexistent get-pstate-native; if present prints applied:true without readback.",
+      "risk_note": "QI NULL on GB10 -> NoImplementation; help references nonexistent get-pstate-native; if present prints applied:true without readback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pstate-global-freq-offset",
+      "family": "clock",
+      "nvapi_api": "SetPstates20 minimal non-RMW builder",
+      "nvapi_id": "0x0F4DAE6B",
+      "risk": "Builds fresh V2(3) struct filling only pstate/domain/delta (caps/editable/type/range zero); no clamp/readback/rollback/V1 fallback; reports requested as applied; safer RMW method unused.",
+      "risk_note": "Builds fresh V2(3) struct filling only pstate/domain/delta (caps/editable/type/range zero); no clamp/readback/rollback/V1 fallback; reports requested as applied; safer RMW method unused.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pstate-lock",
+      "family": "clock",
+      "nvapi_api": "set_pstate_native -> PerfClientLimitsSetStatus",
+      "nvapi_id": "0x39442CFB",
+      "risk": "Any u8 pstate accepted without roster validation; no readback; magic 0x2030C only; clear_rated_tdp fatal; stale help refs.",
+      "risk_note": "Any u8 pstate accepted without roster validation; no readback; magic 0x2030C only; clear_rated_tdp fatal; stale help refs.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pstate-lock-via-mem-range",
+      "family": "clock",
+      "nvapi_api": "PerfClientLimitsSetStatus; NVML set_mem_locked_clocks",
+      "nvapi_id": "0x39442CFB",
+      "risk": "GB10 NVML memory P-State ranges all 0 -> derives lock window 0-50 MHz, warns only, applies via VFP Memory lock; both NVAPI and NVML paths identical; most dangerous auto fallback.",
+      "risk_note": "GB10 NVML memory P-State ranges all 0 -> derives lock window 0-50 MHz, warns only, applies via VFP Memory lock; both NVAPI and NVML paths identical; most dangerous auto fallback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pstate-range-lock",
+      "family": "clock",
+      "nvapi_api": "SetVfpLockEntries -> PerfClientLimitsSetStatus",
+      "nvapi_id": "0x39442CFB",
+      "risk": "Accepts any u8 low/high; reads back vfp_locks/pstate_lock_status but ignores mismatch; always applied:true.",
+      "risk_note": "Accepts any u8 low/high; reads back vfp_locks/pstate_lock_status but ignores mismatch; always applied:true.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-subdomain-freq-ratio",
+      "family": "clock",
+      "nvapi_api": "TopRels SetControl",
+      "nvapi_id": "0xEF3D20EA / 0xCBFF71D0",
+      "risk": "0.7-1.2 envelope clamp only in unused wrapper; accepts 0.0687..2.0 without force; no GB10 guard; error cites nonexistent --table; fails closed GB10 at GetControl -1.",
+      "risk_note": "0.7-1.2 envelope clamp only in unused wrapper; accepts 0.0687..2.0 without force; no GB10 guard; error cites nonexistent --table; fails closed GB10 at GetControl -1.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-legacy-gpc-rail-overvolt-limit",
+      "family": "voltage",
+      "nvapi_api": "SetPstates20 baseVoltages",
+      "nvapi_id": "0x0F4DAE6B",
+      "risk": "Ignores SetPstates20 status (let _ = status); on GB10 zero eligible entries yet prints applied:true (fake-OK recovery path); no readback.",
+      "risk_note": "Ignores SetPstates20 status (let _ = status); on GB10 zero eligible entries yet prints applied:true (fake-OK recovery path); no readback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-public-gpc-rail-volt-boost",
+      "family": "voltage",
+      "nvapi_api": "ClientVoltRailsSetControl",
+      "nvapi_id": "0xB9306D9B",
+      "risk": "Hardcodes SetVoltageBoost(0) with no prior snapshot/readback.",
+      "risk_note": "Hardcodes SetVoltageBoost(0) with no prior snapshot/readback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-volt-rail-limit",
+      "family": "voltage",
+      "nvapi_api": "VoltRailsSetControl",
+      "nvapi_id": "0x87C55C8A",
+      "risk": "previous field records post-reset retained 0 instead of captured prior; slots 4/5 crash-documented allowed; sequential no rollback/partial reporting; slot error text off-by-one 0..6.",
+      "risk_note": "previous field records post-reset retained 0 instead of captured prior; slots 4/5 crash-documented allowed; sequential no rollback/partial reporting; slot error text off-by-one 0..6.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-core-voltage-control",
+      "family": "voltage",
+      "nvapi_api": "NvAPI_GPU_SetCoreVoltageControl",
+      "nvapi_id": "0xDC2BD4A6",
+      "risk": "parse_usize as u32 truncation; raw unvalidated no readback; hi maps admin gate -104 to supported:false; RE says state word likely inert, recommends hide.",
+      "risk_note": "parse_usize as u32 truncation; raw unvalidated no readback; hi maps admin gate -104 to supported:false; RE says state word likely inert, recommends hide.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-gpc-volt-lock",
+      "family": "voltage",
+      "nvapi_api": "PerfClientLimitsSetStatus entry 6 Voltage",
+      "nvapi_id": "0x39442CFB",
+      "risk": "Default --feedback off sleeps 500ms returns Ok no readback; early return inside GPU loop skips remaining GPUs; failure with feedback leaves lock applied; no active range-lock check; unbounded target (0..10000 mV/uV).",
+      "risk_note": "Default --feedback off sleeps 500ms returns Ok no readback; early return inside GPU loop skips remaining GPUs; failure with feedback leaves lock applied; no active range-lock check; unbounded target (0..10000 mV/uV).",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-legacy-gpc-rail-overvolt-limit",
+      "family": "voltage",
+      "nvapi_api": "SetPstates20 baseVoltages",
+      "nvapi_id": "0x0F4DAE6B",
+      "risk": "Refuses safely on GB10 (no Core baseVoltage); sends V2(3) minimal only, no V1 fallback/no readback/no rollback; applied:true on OK.",
+      "risk_note": "Refuses safely on GB10 (no Core baseVoltage); sends V2(3) minimal only, no V1 fallback/no readback/no rollback; applied:true on OK.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-overvolt-uv",
+      "family": "voltage",
+      "nvapi_api": "SetPstates20 overvolt deltas",
+      "nvapi_id": "0x0F4DAE6B",
+      "risk": "GB10 get-settings overvolt [] yet issues SET and prints applied:true with caveat note; no clamp when unreported, no readback; V2(3) only.",
+      "risk_note": "GB10 get-settings overvolt [] yet issues SET and prints applied:true with caveat note; no clamp when unreported, no readback; V2(3) only.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-public-gpc-rail-volt-boost",
+      "family": "voltage",
+      "nvapi_api": "ClientVoltRailsSetControl",
+      "nvapi_id": "0xB9306D9B",
+      "risk": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; stamp comment 0x10048/72B wrong (handler exact 0x10028/40B).",
+      "risk_note": "Percentage tuple bypasses 0..100; no clamp/readback echoes requested; low-byte/truncation hazard; stamp comment 0x10048/72B wrong (handler exact 0x10028/40B).",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-vfe-var",
+      "family": "voltage",
+      "nvapi_api": "PerfVfeVarSetControl",
+      "nvapi_id": "0x79FA23A2",
+      "risk": "High risk: no mVolt+ identity block/boost-0%/semantic whitelist; dword0 type tag writable; rollback return ignored and SET error skips rollback; operates small static tier; documented kernel deadlock from blind var perturbation.",
+      "risk_note": "High risk: no mVolt+ identity block/boost-0%/semantic whitelist; dword0 type tag writable; rollback return ignored and SET error skips rollback; operates small static tier; documented kernel deadlock from blind var perturbation.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-volt-rail-limit",
+      "family": "voltage",
+      "nvapi_api": "VoltRailsSetControl / --target",
+      "nvapi_id": "0x87C55C8A",
+      "risk": "50-series stock-VBIOS-wall red line unimplemented; GB10 vbios_wall 0 + offset_ceiling 175 mV; unbounded i32 uV offset (saturating cast); slots 4/5 crash-documented without opt-in; --target base from unchecked status; no readback/watchdog.",
+      "risk_note": "50-series stock-VBIOS-wall red line unimplemented; GB10 vbios_wall 0 + offset_ceiling 175 mV; unbounded i32 uV offset (saturating cast); slots 4/5 crash-documented without opt-in; --target base from unchecked status; no readback/watchdog.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-private-freq-domain-global-offset",
+      "family": "vfp",
+      "nvapi_api": "ClkDomainsSetControl",
+      "nvapi_id": "0xD14B69CF",
+      "risk": "GB10 guard blocks before SET; 10 generic 'not supported' warnings with applied []; hides GB10 guard; Blackwell slot map conflict (2,3 vs 2,4).",
+      "risk_note": "GB10 guard blocks before SET; 10 generic 'not supported' warnings with applied []; hides GB10 guard; Blackwell slot map conflict (2,3 vs 2,4).",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-private-vftable-offset",
+      "family": "vfp",
+      "nvapi_api": "Private VFP SetControl 0xFEC00D04",
+      "nvapi_id": "0xFEC00D04",
+      "risk": "--domain sys resets MSD segment while reporting sys (wrong-domain risk); --domain default clears only mode-0 though help says both; no GB10 guard; reset_vfp_private lacks legacy/R535_WIDE ladder and verifies first point only.",
+      "risk_note": "--domain sys resets MSD segment while reporting sys (wrong-domain risk); --domain default clears only mode-0 though help says both; no GB10 guard; reset_vfp_private lacks legacy/R535_WIDE ladder and verifies first point only.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-public-vftable-gpc-lock",
+      "family": "vfp",
+      "nvapi_api": "PerfClientLimitsGetStatus 0xE440B867 / SetStatus 0x39442CFB",
+      "nvapi_id": "0xE440B867 / 0x39442CFB",
+      "risk": "F73 refuted on GB10: live PerfClientLimitsGetStatus with count=0/ids=[] returns count_out=7 entries; reset path re-writes full 7-entry table. No post-SET readback verification remains.",
+      "risk_note": "F73 refuted on GB10: live PerfClientLimitsGetStatus with count=0/ids=[] returns count_out=7 entries; reset path re-writes full 7-entry table. No post-SET readback verification remains.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-public-vftable-offset",
+      "family": "vfp",
+      "nvapi_api": "Public VFP Get/SetControl",
+      "nvapi_id": "0x23F1B133 / 0x0733E009",
+      "risk": "No readback/restore; pstates fast path returns on first Ok without verifying VFP cleared; memory-absent still sends no-op SET; no GB10 guard.",
+      "risk_note": "No readback/restore; pstates fast path returns on first Ok without verifying VFP cleared; memory-absent still sends no-op SET; no GB10 guard.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-freq-domain-global-offset",
+      "family": "vfp",
+      "nvapi_api": "ClkDomainsSetControl",
+      "nvapi_id": "0xD14B69CF",
+      "risk": "GB10 guard blocks before SET, yet CLI says 'record reported writable but write soft-failed (slot rejected?)' (guard folded to Ok(None)); Blackwell slots 2/3 vs xOCD 2/4; raw --slot unit parsing traps.",
+      "risk_note": "GB10 guard blocks before SET, yet CLI says 'record reported writable but write soft-failed (slot rejected?)' (guard folded to Ok(None)); Blackwell slots 2/3 vs xOCD 2/4; raw --slot unit parsing traps.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-vftable-point-offset",
+      "family": "vfp",
+      "nvapi_api": "Private VFP SetControl",
+      "nvapi_id": "0xFEC00D04",
+      "risk": "On GB10 --raw-converted always fails (default=0); no GB10 guard; write ladder skips R535_WIDE; forces user_type 8/6; persistent -9 readback treated as applied.",
+      "risk_note": "On GB10 --raw-converted always fails (default=0); no GB10 guard; write ladder skips R535_WIDE; forces user_type 8/6; persistent -9 readback treated as applied.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-private-vftable-range-offset",
+      "family": "vfp",
+      "nvapi_api": "Private VFP SetControl",
+      "nvapi_id": "0xFEC00D04",
+      "risk": "Partial-write hidden; verifies only mode(start)==1 not value/interior/end; raw i32->i16 silent wrap; --freq-mode loop discards earlier successes on later NotSupported; no GB10 guard.",
+      "risk_note": "Partial-write hidden; verifies only mode(start)==1 not value/interior/end; raw i32->i16 silent wrap; --freq-mode loop discards earlier successes on later NotSupported; no GB10 guard.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-public-vftable-point-offset",
+      "family": "vfp",
+      "nvapi_api": "Public VFP GetControl 0x23F1B133 / SetControl 0x0733E009",
+      "nvapi_id": "0x23F1B133 / 0x0733E009",
+      "risk": "Panics for point index >=255 (direct points[i] on [T;255]); absent/fixed indices 127..254 silently mask-set; no readback compare; GB10 all fixed -> likely fake-OK.",
+      "risk_note": "Panics for point index >=255 (direct points[i] on [T;255]); absent/fixed indices 127..254 silently mask-set; no readback compare; GB10 all fixed -> likely fake-OK.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-public-vftable-range-offset",
+      "family": "vfp",
+      "nvapi_api": "Public VFP SetControl",
+      "nvapi_id": "0x0733E009",
+      "risk": "Panics if end >=255 before building SET; no readback; writes same delta to range; no GB10 guard/fixed-point warning.",
+      "risk_note": "Panics if end >=255 before building SET; no readback; writes same delta to range; no GB10 guard/fixed-point warning.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "sync-vfp-memory-pstate",
+      "family": "vfp",
+      "nvapi_api": "set_nvapi_domain_vfp_deltas (Public VFP)",
+      "nvapi_id": "0x23F1B133 / 0x0733E009",
+      "risk": "GB10 fails safely (<2 memory points); elsewhere println! plain text pollutes -O json; no verification; V2-only no V1 fallback.",
+      "risk_note": "GB10 fails safely (<2 memory points); elsewhere println! plain text pollutes -O json; no verification; V2-only no V1 fallback.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-autoboost-status",
+      "family": "perf",
+      "nvapi_api": "NVML nvmlDeviceSetDefaultAutoBoostedClocksEnabled",
+      "nvapi_id": "",
+      "risk": "NVML-only; no --force/readback; fails NotSupported on GB10.",
+      "risk_note": "NVML-only; no --force/readback; fails NotSupported on GB10.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "reset-perf-freq-caps",
+      "family": "perf",
+      "nvapi_api": "PerfLimitsSetStatus 0x32CA4983",
+      "nvapi_id": "0x32CA4983",
+      "risk": "No verify/--force/bounds; perf_freq_caps readback layout does not match live GB10 response; SET untested.",
+      "risk_note": "No verify/--force/bounds; perf_freq_caps readback layout does not match live GB10 response; SET untested.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-autoboost-status",
+      "family": "perf",
+      "nvapi_api": "NVML nvmlDeviceSetAutoBoostedClocksEnabled",
+      "nvapi_id": "",
+      "risk": "NVML-only; no force/persistence warning/readback; fails on GB10 before write.",
+      "risk_note": "NVML-only; no force/persistence warning/readback; fails on GB10 before write.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-autoboost-support",
+      "family": "perf",
+      "nvapi_api": "NVML nvmlDeviceSetAPIRestriction",
+      "nvapi_id": "",
+      "risk": "NVML-only; state mapping open=false/restricted=true; no --force/readback; on supported GPUs restriction can block other processes' NVML setters.",
+      "risk_note": "NVML-only; state mapping open=false/restricted=true; no --force/readback; on supported GPUs restriction can block other processes' NVML setters.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-framerate-limit",
+      "family": "perf",
+      "nvapi_api": "DRS SetSetting 0x577DD202 / SaveSettings",
+      "nvapi_id": "0x10834FEE",
+      "risk": "Static hazards: accepts u32 fps while driver reads low u16; fps=0 writes 0xF0000000 and reports applied whereas GET treats 0 unset; no readback; PerGpu fan-out for global DRS; DRS absent Linux.",
+      "risk_note": "Static hazards: accepts u32 fps while driver reads low u16; fps=0 writes 0xF0000000 and reports applied whereas GET treats 0 unset; no readback; PerGpu fan-out for global DRS; DRS absent Linux.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-perf-freq-caps",
+      "family": "perf",
+      "nvapi_api": "PerfLimitsSetStatus 0x32CA4983",
+      "nvapi_id": "0x32CA4983",
+      "risk": "No --force/bounds/readback; accepts 0/huge saturating_mul; live readback mismatch; no CLI readback command.",
+      "risk_note": "No --force/bounds/readback; accepts 0/huge saturating_mul; live readback mismatch; no CLI readback command.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "set-pmgr-arbiter",
+      "family": "perf",
+      "nvapi_api": "NvAPI_GPU_SetPMGRVoltageRequestArbiterValues",
+      "nvapi_id": "0x9C4BB8D0",
+      "risk": "Opaque 11-dword write; no --force/RMW enforcement/readback; GET -104 on GB10 so SET expected inert; hi maps NotSupported to supported:false hiding raw status.",
+      "risk_note": "Opaque 11-dword write; no --force/RMW enforcement/readback; GET -104 on GB10 so SET expected inert; hi maps NotSupported to supported:false hiding raw status.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "oem-oc-scanner",
+      "family": "perf",
+      "nvapi_api": "7 OC-scanner IDs (Start 0xBC4AEE25 ... Incomplete 0xBE371D0A)",
+      "nvapi_id": "0xBC4AEE25, 0xC28B73DE, 0xCC727B22, 0x593E8E72, 0x1CB41116, 0x06DC7CE8, 0xBE371D0A",
+      "risk": "All 7 IDs QI NULL on Linux 620; not executed (safety rule). Static: --status prints applied:true; --start fire-and-forget; --incomplete omits feature GUID and discards results; callback V1 leaves validity/cookie zero; no timeout/abort.",
+      "risk_note": "All 7 IDs QI NULL on Linux 620; not executed (safety rule). Static: --status prints applied:true; --start fire-and-forget; --incomplete omits feature GUID and discards results; callback V1 leaves validity/cookie zero; no timeout/abort.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-apply",
+      "family": "perf",
+      "nvapi_api": "profile apply domain writers",
+      "nvapi_id": "",
+      "risk": "Readback verification skips percent power and overvolt fields; domain plan/rollback otherwise structured; not executed.",
+      "risk_note": "Readback verification skips percent power and overvolt fields; domain plan/rollback otherwise structured; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-capture-stock",
+      "family": "perf",
+      "nvapi_api": "capture_backup_now",
+      "nvapi_id": "",
+      "risk": "Captures QueryGpuSettings + curves/power/rails/toprels/clkdomains/vfpoints; not executed.",
+      "risk_note": "Captures QueryGpuSettings + curves/power/rails/toprels/clkdomains/vfpoints; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-copy",
+      "family": "perf",
+      "nvapi_api": "profile store copy",
+      "nvapi_id": "",
+      "risk": "Store copy; requires live identity (QueryGpuInfo+NVML UUID) even for store-only ops; not executed.",
+      "risk_note": "Store copy; requires live identity (QueryGpuInfo+NVML UUID) even for store-only ops; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-delete",
+      "family": "perf",
+      "nvapi_api": "profile store delete",
+      "nvapi_id": "",
+      "risk": "Clears active marker; store operation; requires live identity; not executed.",
+      "risk_note": "Clears active marker; store operation; requires live identity; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-export",
+      "family": "perf",
+      "nvapi_api": "profile package export",
+      "nvapi_id": "",
+      "risk": "Writes package file; live identity per GPU; not executed.",
+      "risk_note": "Writes package file; live identity per GPU; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-import",
+      "family": "perf",
+      "nvapi_api": "profile package import",
+      "nvapi_id": "",
+      "risk": "Store-only handler ignores target, but CLI still requires a selected live GPU; not executed.",
+      "risk_note": "Store-only handler ignores target, but CLI still requires a selected live GPU; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-rename",
+      "family": "perf",
+      "nvapi_api": "profile store rename",
+      "nvapi_id": "",
+      "risk": "Keeps active marker; requires live identity; not executed.",
+      "risk_note": "Keeps active marker; requires live identity; not executed.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-restore-last",
+      "family": "perf",
+      "nvapi_api": "restore_backup domain writers",
+      "nvapi_id": "",
+      "risk": "Divergences from apply: Pascal 2x axis omitted for PrivateVfOffsets; ClkDomains writes all slots unconditionally -> fails GB10 on first SET; fan cooler policy/level and NVAPI percent power omitted.",
+      "risk_note": "Divergences from apply: Pascal 2x axis omitted for PrivateVfOffsets; ClkDomains writes all slots unconditionally -> fails GB10 on first SET; fan cooler policy/level and NVAPI percent power omitted.",
+      "mode": "mutating",
+      "executed": false
+    },
+    {
+      "command": "profile-save",
+      "family": "perf",
+      "nvapi_api": "profile save/capture_context",
+      "nvapi_id": "",
+      "risk": "--domains help lists hyphenated names (clock-offsets, vfp-locks...) but DomainKind::parse requires underscores -> documented examples fail; requires live identity; not executed.",
+      "risk_note": "--domains help lists hyphenated names (clock-offsets, vfp-locks...) but DomainKind::parse requires underscores -> documented examples fail; requires live identity; not executed.",
+      "mode": "mutating",
+      "executed": false
+    }
+  ]
+}

@@ -46,6 +46,7 @@ a supported API contract. Start with the maintained wiki summary in
 | [`nvapi/unregistered-handler-triage-1.md`](nvapi/unregistered-handler-triage-1.md) | First batch of unregistered handler classifications | Windows driver R610.74 |
 | [`nvapi/unregistered-handler-triage-2.md`](nvapi/unregistered-handler-triage-2.md) | Second batch of unregistered handler classifications | Windows driver R610.74 |
 | [`nvapi/registerop-0x2eb3c140-handler-r61047.md`](nvapi/registerop-0x2eb3c140-handler-r61047.md) | RegisterOp read lane (per-chip GDDR6x/7 temps, Blackwell hotspot fallback) | Windows driver R610.47 |
+| [`nvapi/gb10-gb20b-620.73.04-nvapi-compat-audit.md`](nvapi/gb10-gb20b-620.73.04-nvapi-compat-audit.md) | GB10/GB20B SoC × Linux aarch64 NVAPI shim 620.73.04 compatibility audit: 592-entry QI/lifecycle matrix, 47-note struct/stamp matrix, SoC quirks, 44 HIGH findings and remediation status, reusable probe tooling | nvoc HEAD `17e91e4`, nvapi-rs `2a3008f`, 2026-12-15 |
 | [`nvapi/evidence/`](nvapi/evidence/) | Generated QueryInterface and handler input tables | Evidence for the two triage reports |
 
 ### VBIOS decoding

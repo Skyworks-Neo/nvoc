@@ -1,6 +1,7 @@
 mod conv;
 pub mod dll_path;
 pub mod doctor;
+pub(crate) mod doctor_matrix;
 mod error;
 mod gpu;
 mod gpu_type;
@@ -13,6 +14,9 @@ pub use gpu::nvapi_init_attempted;
 /// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等）。
 pub mod module_patch;
 mod nvapi;
+/// Native deterministic read-only NVAPI compatibility audit (catalog probes,
+/// Xid guard, verdict heuristics, JSON/Markdown reports + baseline diff).
+pub mod nvapi_audit;
 pub mod nvml;
 pub mod operation;
 pub mod profile;
@@ -36,7 +40,10 @@ pub use ::nvapi::{
     POWER_COMMAND_ENVELOPE_FLOOR_MW, POWER_COMMAND_ENVELOPE_MULTIPLE, power_command_envelope_max_mw,
 };
 pub use conv::ConvertEnum;
-pub use doctor::{NvapiDoctorEntry, NvapiDoctorReport, nvapi_doctor_report};
+pub use doctor::{
+    INTERFACE_VERSION_EX_ID, INTERFACE_VERSION_STRING_ID, NvapiDoctorEntry, NvapiDoctorMatrixEntry,
+    NvapiDoctorMatrixSummary, NvapiDoctorReport, NvapiInterfaceClass, nvapi_doctor_report,
+};
 pub use error::Error;
 pub use gpu::{GpuSelector, nvapi_interface_version};
 pub use gpu_type::{
@@ -44,28 +51,28 @@ pub use gpu_type::{
     GpuVoltageLockParams, OcPriorPoint,
 };
 pub use operation::{
-    CheckVoltageFrequency, ClearEdid, ClearVbiosOverride, DisableNvapiThermalSim, GetFanCurves,
-    GetPowerMode, GpuOperation, NvapiI2cTransaction, NvapiThermalChannelSnapshot,
-    NvapiThermalInputChannel, NvapiThermalInputState, OemOcScanner, OemOcScannerAction,
-    PmgrArbiterProbe, PrivateVfPairPlane, PrivateVfPairReport, PrivateVfPairWrite,
-    ProbeVoltageLimits, QueryApiRestriction, QueryAutoBoost, QueryClockOffset, QueryDisplays,
-    QueryDomainVfpIndices, QueryDomainVfpPoints, QueryEdid, QueryFanInfo, QueryGpuInfo,
-    QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
+    CheckVoltageFrequency, ClearEdid, ClearVbiosOverride, ClkDomainFieldSlotsInfo,
+    DisableNvapiThermalSim, GetFanCurves, GetPowerMode, GpuOperation, NvapiI2cTransaction,
+    NvapiThermalChannelSnapshot, NvapiThermalInputChannel, NvapiThermalInputState, OemOcScanner,
+    OemOcScannerAction, PmgrArbiterProbe, PrivateVfPairPlane, PrivateVfPairReport,
+    PrivateVfPairWrite, ProbeVoltageLimits, QueryApiRestriction, QueryAutoBoost, QueryClockOffset,
+    QueryDisplays, QueryDomainVfpIndices, QueryDomainVfpPoints, QueryEdid, QueryFanInfo,
+    QueryGpuInfo, QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
     QueryLegacyP0CoreMaxVoltageDelta, QueryNvapiAdcDevices, QueryNvapiBarInfo,
-    QueryNvapiBoostLocks, QueryNvapiClkDomainFreq, QueryNvapiClkDomainFreqDetail,
-    QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum,
-    QueryNvapiClkDomains, QueryNvapiClkVfControl, QueryNvapiClkVfPoints,
-    QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
-    QueryNvapiCoreVoltageControl, QueryNvapiDNotifier, QueryNvapiFanPolicyInfo,
-    QueryNvapiFramerateLimit, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
-    QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
-    QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
-    QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
-    QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex,
-    QueryNvapiTgpWattRange, QueryNvapiThermalChannels, QueryNvapiThermalInputs,
-    QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings, QueryNvapiThermalSim,
-    QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
-    QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
+    QueryNvapiBoostLocks, QueryNvapiClkDomainFieldSlots, QueryNvapiClkDomainFreq,
+    QueryNvapiClkDomainFreqDetail, QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch,
+    QueryNvapiClkDomainFreqsEnum, QueryNvapiClkDomains, QueryNvapiClkVfControl,
+    QueryNvapiClkVfPoints, QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps,
+    QueryNvapiCoolerInfo, QueryNvapiCoreVoltageControl, QueryNvapiDNotifier,
+    QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit, QueryNvapiI2cRead,
+    QueryNvapiOcScannerIncomplete, QueryNvapiPStateLevels, QueryNvapiPStateLockStatus,
+    QueryNvapiPmgrVoltageArbiter, QueryNvapiPowerCeiling, QueryNvapiPowerChannels,
+    QueryNvapiPowerCommand, QueryNvapiPstates20Private, QueryNvapiRatedTdp,
+    QueryNvapiRegisterThermals, QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies,
+    QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange, QueryNvapiThermalChannels,
+    QueryNvapiThermalInputs, QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings,
+    QueryNvapiThermalSim, QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices,
+    QueryNvapiVoltRails, QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
     QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
     QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosOverrideStatus,
     QueryVbiosSecurityInfo, QueryVbiosStatusString, QueryVbiosVersion, QueryVfpPointVoltage,

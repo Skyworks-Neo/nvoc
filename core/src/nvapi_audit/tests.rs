@@ -1,0 +1,2738 @@
+//! Synthetic-fixture tests for the native NVAPI compatibility audit.
+
+use super::heuristics::*;
+use super::process::*;
+use super::render::*;
+use super::*;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn probe(id: &str) -> &'static ProbeCatalogEntry {
+    find_probe(id).unwrap_or_else(|| panic!("missing catalog probe {id}"))
+}
+
+fn run_result(output: Value, rc: i32, ok: bool, error: Option<&str>) -> RunResult {
+    let payload = json!({
+        "backend": "nvapi",
+        "function": "test",
+        "ok": ok,
+        "results": [{
+            "backend": "nvapi",
+            "error": error,
+            "gpu_id": 1,
+            "ok": ok,
+            "output": output,
+        }],
+        "warnings": [],
+    });
+    RunResult {
+        rc: Some(rc),
+        stdout: payload.to_string(),
+        stderr: String::new(),
+        elapsed_ms: 1,
+        timed_out: false,
+        spawn_error: None,
+    }
+}
+
+fn raw_result(stdout: &str, rc: i32, stderr: &str, timed_out: bool) -> RunResult {
+    RunResult {
+        rc: Some(rc),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 1,
+        timed_out,
+        spawn_error: None,
+    }
+}
+
+fn evaluate(probe: &ProbeCatalogEntry, rr: &RunResult) -> ProbeRecord {
+    evaluate_probe(probe, rr, &[], &[], 30.0, None)
+}
+
+// ---------------------------------------------------------------------------
+// Catalog and safety
+// ---------------------------------------------------------------------------
+
+#[test]
+fn catalog_counts_and_disjointness() {
+    let stats = catalog_stats();
+    assert_eq!(stats.probe_count, 62);
+    assert_eq!(stats.probe_command_count, 58);
+    assert_eq!(stats.mutating_count, 88);
+    assert_eq!(stats.mutating_command_count, 88);
+    assert_eq!(catalog().len(), 62);
+    assert_eq!(mutating_catalog().len(), 88);
+    assert_eq!(FAMILIES.len(), 8);
+    assert_eq!(VERDICTS.len(), 8);
+
+    let ids: std::collections::BTreeSet<&str> =
+        catalog().iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids.len(), 62, "probe ids must be unique");
+
+    let mut mutating_commands: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for entry in mutating_catalog() {
+        assert_eq!(entry.mode, "mutating");
+        assert!(!entry.executed);
+        assert_eq!(entry.risk, entry.risk_note);
+        assert!(
+            is_mutating_command_name(&entry.command),
+            "{}",
+            entry.command
+        );
+        assert!(mutating_commands.insert(entry.command.as_str()));
+    }
+    let mut backends = std::collections::BTreeMap::new();
+    for entry in catalog() {
+        assert_eq!(entry.mode, "read-only", "{}", entry.id);
+        assert!(FAMILIES.contains(&entry.family.as_str()), "{}", entry.id);
+        assert!(
+            matches!(entry.backend.as_str(), "nvapi" | "nvml" | "none"),
+            "{}",
+            entry.id
+        );
+        *backends.entry(entry.backend.as_str()).or_insert(0usize) += 1;
+        assert!(!mutating_commands.contains(entry.command.as_str()));
+        assert!(!is_mutating_command_name(&entry.command));
+        if !entry.notes.is_empty() {
+            assert_eq!(entry.notes_basis, CATALOG_NOTES_BASIS);
+        }
+        assert_probe_allowed(entry, &entry.args)
+            .unwrap_or_else(|err| panic!("probe {} refused: {err}", entry.id));
+        let argv = build_argv("nvoc-cli", "0xF0100", entry, &entry.args).unwrap();
+        assert_eq!(argv[0], "nvoc-cli");
+        assert_eq!(&argv[1..3], ["-O", "json"]);
+        assert!(!argv.iter().any(|arg| arg == "--force"));
+    }
+    assert_eq!(backends.get("nvapi"), Some(&52));
+    assert_eq!(backends.get("nvml"), Some(&7));
+    assert_eq!(backends.get("none"), Some(&3));
+    let no_gpu: Vec<&str> = catalog()
+        .iter()
+        .filter(|entry| !entry.needs_gpu)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        no_gpu,
+        [
+            "meta.doctor",
+            "meta.list",
+            "meta.diff-vbios",
+            "info.get-gpu-list"
+        ]
+    );
+}
+
+#[test]
+fn catalog_fields_match_live_shapes() {
+    let expected: &[(&str, &[&str])] = &[
+        ("power.get-dnotifier", &["active", "levels"]),
+        ("power.get-power-control", &["class", "rows"]),
+        (
+            "thermal-fan.get-thermal-channels",
+            &[
+                "channels",
+                "primary",
+                "inputs",
+                "channel_mask",
+                "register_views",
+            ],
+        ),
+        (
+            "voltage.get-volt-rail-info",
+            &[
+                "rail_mask",
+                "p0_rails",
+                "vrm_devices",
+                "rail_descriptors",
+                "control",
+                "status",
+            ],
+        ),
+        (
+            "info.get-rm-info",
+            &[
+                "ram_type",
+                "ram_vendor",
+                "ram_size_kb",
+                "bus_width",
+                "l2_cache_size",
+                "sm_count",
+                "num_tpc",
+                "rop",
+            ],
+        ),
+        (
+            "perf.profile-list",
+            &[
+                "uuid",
+                "store",
+                "slots",
+                "active",
+                "stock_present",
+                "backup_last_present",
+            ],
+        ),
+        (
+            "perf.get-perf-policies",
+            &[
+                "supported_raw",
+                "supported",
+                "active",
+                "active_raw",
+                "limit_flags",
+                "decrease_reasons",
+                "timer_ns",
+                "policy_timers_ns",
+            ],
+        ),
+        (
+            "vfp.get-public-vftable",
+            &["domain", "segments", "points", "missing_domains", "indexed"],
+        ),
+        (
+            "vfp.get-private-vftable",
+            &["bank", "domain", "segments", "points"],
+        ),
+        (
+            "vfp.private-vftable-sys",
+            &["domain", "bank", "segments", "points"],
+        ),
+        (
+            "vfp.get-private-freq-domain-info",
+            &["controllable_mask", "entries"],
+        ),
+        (
+            "vfp.get-private-freq-domain-status",
+            &["freqs", "freq_ranges", "skipped_unreadable"],
+        ),
+        (
+            "power.get-pwr-cur-info",
+            &[
+                "control.compact_geometry",
+                "policies",
+                "nvvdd_ocp",
+                "msvdd_ocp",
+            ],
+        ),
+    ];
+    for (id, fields) in expected {
+        let entry = probe(id);
+        assert_eq!(entry.fields, *fields, "probe {id}");
+    }
+}
+
+#[test]
+fn env_stripping_removes_all_nvoc_controls() {
+    let stripped_names = [
+        "NVOC_GB10_ALLOW_COUNTER_MEASURE",
+        "NVOC_GB10_DISABLE_DIRECT_MEASURE",
+        "NVOC_ALLOW_VFE_VAR0_WRITE",
+        "NVOC_GB10_ALLOW_SOMETHING_ELSE",
+        "NVOC_GB10_DISABLE_SOMETHING_ELSE",
+        "NVOC_FREQ_ENUM_SWEEP",
+        "NVOC_CLK_MASK_SEED",
+        "NVOC_NVAPI_PATH",
+        "NVOC_NVML_PATH",
+        "NVOC_LINUX_VBIOS_ROOT",
+        "NVOC_FUTURE_BEHAVIOR_CONTROL",
+    ];
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = stripped_names
+        .iter()
+        .map(|name| (name.into(), "1".into()))
+        .collect();
+    vars.push(("NON_NVOC_KEEP_ME".into(), "keep".into()));
+    vars.push(("PATH".into(), "/usr/bin".into()));
+    let (env, stripped) = strip_nvoc_env(vars);
+    let kept: HashMap<String, String> = env
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    for name in stripped_names {
+        assert!(!kept.contains_key(name), "{name} should be stripped");
+        assert!(stripped.iter().any(|item| item == name));
+    }
+    assert_eq!(
+        kept.get("NON_NVOC_KEEP_ME").map(String::as_str),
+        Some("keep")
+    );
+    assert_eq!(kept.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert!(!stripped.iter().any(|item| item == "NON_NVOC_KEEP_ME"));
+    assert_eq!(stripped.len(), stripped_names.len());
+    assert!(stripped.windows(2).all(|pair| pair[0] <= pair[1]));
+    for name in DANGEROUS_ENV_EXACT {
+        assert!(is_dangerous_env_key(name));
+    }
+    assert!(is_dangerous_env_key("NVOC_ANYTHING"));
+    assert!(!is_dangerous_env_key("NON_NVOC"));
+}
+
+#[test]
+fn safety_guard_rejects_unsafe_probes_and_flags() {
+    let base = probe("info.get-uuid").clone();
+
+    let mut mutating_mode = base.clone();
+    mutating_mode.mode = "mutating".to_string();
+    let err = assert_probe_allowed(&mutating_mode, &[]).unwrap_err();
+    assert!(err.0.contains("refusing non-read-only probe mode"));
+
+    let mut unknown = base.clone();
+    unknown.command = "frobnicate".to_string();
+    let err = assert_probe_allowed(&unknown, &[]).unwrap_err();
+    assert!(err.0.contains("not in read-only whitelist"));
+
+    let mut mutating_command = base.clone();
+    mutating_command.command = "set-fan-speed".to_string();
+    let err = assert_probe_allowed(&mutating_command, &[]).unwrap_err();
+    assert!(err.0.contains("not in read-only whitelist"));
+
+    let err = assert_probe_allowed(&base, &["--force".to_string()]).unwrap_err();
+    assert!(err.0.contains("refusing forbidden flag '--force'"));
+    let err = assert_probe_allowed(&base, &["--force=1".to_string()]).unwrap_err();
+    assert!(err.0.contains("refusing forbidden flag '--force=1'"));
+    let err = assert_probe_allowed(&base, &["bad\0arg".to_string()]).unwrap_err();
+    assert!(err.0.contains("invalid argument"));
+
+    assert!(is_mutating_command_name("set-pwr-cur-limit"));
+    assert!(is_mutating_command_name("reset-power-limit"));
+    assert!(is_mutating_command_name("sync-vfp-memory-pstate"));
+    assert!(is_mutating_command_name("restart-display-driver"));
+    assert!(is_mutating_command_name("clear-edid"));
+    assert!(is_mutating_command_name("build-vbios-module"));
+    assert!(is_mutating_command_name("oem-oc-scanner"));
+    assert!(is_mutating_command_name("profile-apply"));
+    assert!(is_mutating_command_name("profile-restore-last"));
+    assert!(is_mutating_command_name("profile-capture-stock"));
+    assert!(is_mutating_command_name("profile-export"));
+    for allowed in [
+        "get-info",
+        "doctor",
+        "list",
+        "profile-show",
+        "profile-list",
+        "profile-diff",
+        "diff-vbios",
+    ] {
+        assert!(!is_mutating_command_name(allowed), "{allowed}");
+    }
+}
+
+#[test]
+fn build_argv_matches_backend_and_gpu_shape() {
+    let doctor = build_argv("cli", "0xGPU", probe("meta.doctor"), &[]).unwrap();
+    assert_eq!(doctor, ["cli", "-O", "json", "doctor"]);
+
+    let list = build_argv("cli", "0xGPU", probe("meta.list"), &[]).unwrap();
+    assert_eq!(list, ["cli", "-O", "json", "list"]);
+
+    let gpu_list = build_argv("cli", "0xGPU", probe("info.get-gpu-list"), &[]).unwrap();
+    assert_eq!(gpu_list, ["cli", "-O", "json", "--nvapi", "get-gpu-list"]);
+
+    let uuid = build_argv("cli", "0xGPU", probe("info.get-uuid"), &[]).unwrap();
+    assert_eq!(
+        uuid,
+        ["cli", "-O", "json", "--nvapi", "-g", "0xGPU", "get-uuid"]
+    );
+
+    let vfp = build_argv(
+        "cli",
+        "0xGPU",
+        probe("vfp.private-vftable-sys"),
+        &["--domain".to_string(), "sys".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        vfp,
+        [
+            "cli",
+            "-O",
+            "json",
+            "--nvapi",
+            "-g",
+            "0xGPU",
+            "get-private-vftable",
+            "--domain",
+            "sys"
+        ]
+    );
+
+    let nvml_probe = catalog()
+        .iter()
+        .find(|entry| entry.backend == "nvml")
+        .expect("nvml probe present");
+    let nvml = build_argv("cli", "0xGPU", nvml_probe, &[]).unwrap();
+    assert_eq!(&nvml[..4], ["cli", "-O", "json", "--nvml"]);
+
+    let mut bad = probe("info.get-uuid").clone();
+    bad.backend = "bogus".to_string();
+    let err = build_argv("cli", "0xGPU", &bad, &[]).unwrap_err();
+    assert!(err.0.contains("unknown backend"));
+}
+
+// ---------------------------------------------------------------------------
+// Parsing, JSON null, envelope and selected fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_json_maybe_distinguishes_null_from_failure() {
+    assert_eq!(parse_json_maybe("null"), Ok(Value::Null));
+    assert_eq!(parse_json_maybe(" \n\tnull \n"), Ok(Value::Null));
+    assert_eq!(parse_json_maybe(""), Err("empty stdout".to_string()));
+    assert_eq!(parse_json_maybe(" \n\t"), Err("empty stdout".to_string()));
+    let err = parse_json_maybe("{\"broken\":").unwrap_err();
+    assert!(err.starts_with("JSON parse error"), "{err}");
+    assert_eq!(parse_json_maybe("\"\"\n"), Ok(json!("")));
+}
+
+#[test]
+fn raw_json_null_reaches_empty_output_path() {
+    let read_only = probe("info.get-uuid");
+    let record = evaluate(read_only, &raw_result("null\n", 0, "", false));
+    assert_eq!(record.verdict, "EMPTY");
+    assert_ne!(record.status, "non-json");
+    assert_eq!(record.status, "ok (raw-json)");
+
+    for id in [
+        "clock.get-supported-legacy-application-freq",
+        "voltage.get-legacy-gpc-rail-volt-range",
+    ] {
+        let entry = probe(id);
+        let record = evaluate(entry, &raw_result("null", 0, "", false));
+        assert_eq!(record.verdict, "SUSPICIOUS", "{id}");
+        assert!(record.verdict_reason.contains("silent success"), "{id}");
+    }
+
+    let doctor_record = evaluate(probe("meta.doctor"), &raw_result("null", 0, "", false));
+    assert_eq!(doctor_record.verdict, "ERROR");
+    assert!(
+        doctor_record
+            .verdict_reason
+            .contains("no interface entries")
+    );
+}
+
+#[test]
+fn silent_commands_empty_strings_and_raw_empty_are_suspicious() {
+    for id in [
+        "clock.get-supported-legacy-application-freq",
+        "voltage.get-legacy-gpc-rail-volt-range",
+    ] {
+        let entry = probe(id);
+        for stdout in ["", "  \n\t", "\"\"", "\"\"\n"] {
+            let record = evaluate(entry, &raw_result(stdout, 0, "", false));
+            assert_eq!(record.verdict, "SUSPICIOUS", "{id} {stdout:?}");
+            assert!(record.verdict_reason.contains("silent success"));
+        }
+    }
+    let normal = probe("info.get-uuid");
+    let record = evaluate(normal, &raw_result("\"\"", 0, "", false));
+    assert_eq!(record.verdict, "EMPTY");
+    let record = evaluate(normal, &raw_result("", 0, "", false));
+    assert_eq!(record.verdict, "ERROR");
+}
+
+#[test]
+fn envelope_analysis_handles_single_result_and_raw_shapes() {
+    let payload = json!({
+        "ok": true,
+        "results": [{
+            "backend": "nvapi",
+            "error": null,
+            "gpu_id": 1,
+            "ok": true,
+            "output": {"value": 7},
+        }],
+        "warnings": [],
+    });
+    let env = analyze_envelope(&payload);
+    assert!(env.envelope);
+    assert_eq!(env.ok, Some(true));
+    assert_eq!(env.result_ok, Some(true));
+    assert_eq!(env.error_text, None);
+    assert_eq!(env.output, json!({"value": 7}));
+    assert_eq!(env.results_count, Some(1));
+
+    let no_output = json!({
+        "ok": true,
+        "results": [{"backend": "nvapi", "ok": true, "a": 1, "error": null}],
+    });
+    let env = analyze_envelope(&no_output);
+    assert_eq!(env.output, json!({"a": 1}));
+    assert_eq!(env.results_count, Some(1));
+
+    let raw = json!({"ok": false, "error": {"message": "boom"}, "x": 1});
+    let env = analyze_envelope(&raw);
+    assert!(!env.envelope);
+    assert_eq!(env.ok, Some(false));
+    assert_eq!(env.error_text.as_deref(), Some("boom"));
+    assert_eq!(env.output, raw);
+    assert_eq!(env.results_count, None);
+
+    let array = json!([1, 2]);
+    let env = analyze_envelope(&array);
+    assert!(!env.envelope);
+    assert_eq!(env.output, array);
+}
+
+#[test]
+fn extract_selected_supports_fields_list_doctor_and_fallbacks() {
+    let uuid = probe("info.get-uuid");
+    let selected = extract_selected(uuid, &json!({"value": "abc", "extra": 1}));
+    assert_eq!(selected["_top"]["value"], json!("abc"));
+    assert_eq!(selected["_top"]["extra"], json!(1));
+
+    let synthetic = ProbeCatalogEntry {
+        id: "synthetic".to_string(),
+        family: "info".to_string(),
+        command: "some-cmd".to_string(),
+        args: vec![],
+        backend: "nvapi".to_string(),
+        needs_gpu: true,
+        mode: "read-only".to_string(),
+        nvapi_api: String::new(),
+        nvapi_id: None,
+        sanity: String::new(),
+        notes: String::new(),
+        notes_basis: String::new(),
+        fields: vec!["a".to_string(), "b".to_string()],
+    };
+    let selected = extract_selected(&synthetic, &json!({"a": null, "b": null, "c": 42}));
+    assert!(selected.get("a").unwrap().is_null());
+    assert!(selected.get("b").unwrap().is_null());
+    assert_eq!(selected["_top"]["c"], json!(42));
+
+    let selected = extract_selected(&synthetic, &json!({"a": {"b": 3}, "c": 1}));
+    assert_eq!(selected["a"], json!({"b": 3}));
+    assert_eq!(
+        get_dotted_path(&json!({"a": {"b": 3}}), "a.b"),
+        Some(&json!(3))
+    );
+
+    let list = extract_selected(
+        probe("meta.list"),
+        &json!({
+            "groups": [
+                {"group": "info", "commands": [{"name": "get-info"}, {"name": "get-uuid"}]},
+                {"title": "power", "commands": []}
+            ]
+        }),
+    );
+    assert_eq!(list["group_count"], json!(2));
+    assert_eq!(list["command_count"], json!(2));
+    assert_eq!(list["group_names"], json!(["info", "power"]));
+
+    let doctor = extract_selected(
+        probe("meta.doctor"),
+        &json!({"entries": [], "all_resolved": true, "interface_version": "1.0"}),
+    );
+    assert_eq!(doctor["entry_count"], json!(0));
+    assert!(doctor.get("entries").is_none());
+
+    let non_dict = extract_selected(uuid, &json!("raw"));
+    assert_eq!(non_dict["_value"], json!("raw"));
+}
+
+#[test]
+fn compact_value_truncates_strings_lists_and_dicts() {
+    let long = "x".repeat(12);
+    assert_eq!(compact_value(&json!(long), 5), json!("xxxxx..."));
+    assert_eq!(compact_value(&json!({"a": 1}), 100), json!({"a": 1}));
+
+    let list: Vec<Value> = (0..10).map(|idx| json!({"v": idx})).collect();
+    let compact = compact_value(&Value::Array(list), 10);
+    assert_eq!(compact["_list_len"], json!(10));
+    assert_eq!(compact["_head"].as_array().unwrap().len(), 3);
+
+    let mut map = serde_json::Map::new();
+    for idx in 0..12 {
+        map.insert(format!("k{idx:02}"), json!(idx));
+    }
+    let compact = compact_value(&Value::Object(map), 10);
+    assert_eq!(compact["_keys_total"], json!(12));
+    assert_eq!(compact.as_object().unwrap().len(), 9);
+}
+
+#[test]
+fn pwr_cur_info_fields_extract_live_shape_and_notes_skip_null() {
+    let pwr = probe("power.get-pwr-cur-info");
+    assert_eq!(
+        pwr.fields,
+        [
+            "control.compact_geometry",
+            "policies",
+            "nvvdd_ocp",
+            "msvdd_ocp"
+        ]
+    );
+    let output = json!({
+        "control": {"compact_geometry": true, "values": [5001000, 265000]},
+        "policies": [{"index": 2, "role": "power rail", "subtype": 10}],
+        "nvvdd_ocp": null,
+        "msvdd_ocp": null,
+    });
+    let selected = extract_selected(pwr, &output);
+    assert_eq!(selected["control.compact_geometry"], json!(true));
+    assert_eq!(
+        selected["policies"],
+        json!([{"index": 2, "role": "power rail", "subtype": 10}])
+    );
+    assert!(selected["nvvdd_ocp"].is_null());
+    assert!(selected["msvdd_ocp"].is_null());
+    assert!(selected.get("_top").is_none());
+
+    let record = evaluate(pwr, &run_result(output, 0, true, None));
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    let notes = notes_for_md(&record);
+    assert!(notes.contains("compact_geometry=true"), "{notes}");
+    assert!(notes.contains("policies="), "{notes}");
+    assert!(!notes.contains("nvvdd_ocp"), "{notes}");
+    assert!(!notes.contains("msvdd_ocp"), "{notes}");
+    assert!(!notes.contains("=null"), "{notes}");
+}
+
+// ---------------------------------------------------------------------------
+// Doctor and error classification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn summarize_and_judge_doctor() {
+    let non_object = summarize_doctor(&Value::Null);
+    assert_eq!(non_object.entry_count, 0);
+    assert_eq!(non_object.missing, ["<doctor output not a JSON object>"]);
+
+    let base = json!({
+        "all_resolved": true,
+        "interface_version": "1.0",
+        "load_error": null,
+        "entries": [
+            {"id": "0x1", "name": "NvAPI_A", "resolved": true},
+            {"id": "0x2", "name": "NvAPI_B", "resolved": true},
+        ],
+    });
+    let summary = summarize_doctor(&base);
+    assert_eq!(summary.entry_count, 2);
+    assert_eq!(summary.resolved_count, 2);
+    assert_eq!(
+        judge_doctor(&summary),
+        ("OK".into(), "2/2 interfaces resolved".into())
+    );
+
+    let mut null_version = base.clone();
+    null_version["interface_version"] = Value::Null;
+    let summary = summarize_doctor(&null_version);
+    let (verdict, reason) = judge_doctor(&summary);
+    assert_eq!(verdict, "SUSPICIOUS");
+    assert!(reason.contains("interface_version=null"), "{reason}");
+
+    for all_resolved in [json!(false), Value::Null] {
+        let mut payload = base.clone();
+        payload["all_resolved"] = all_resolved;
+        let (verdict, reason) = judge_doctor(&summarize_doctor(&payload));
+        assert_eq!(verdict, "SUSPICIOUS");
+        assert!(reason.contains("all_resolved"), "{reason}");
+    }
+
+    let mut partial = base.clone();
+    partial["all_resolved"] = json!(false);
+    partial["entries"][1]["resolved"] = json!(false);
+    let summary = summarize_doctor(&partial);
+    assert_eq!(summary.resolved_count, 1);
+    assert_eq!(summary.missing, ["NvAPI_B (0x2)"]);
+    let (verdict, reason) = judge_doctor(&summary);
+    assert_eq!(verdict, "SUSPICIOUS");
+    assert!(reason.contains("partial resolution"), "{reason}");
+
+    let mut load_error = base.clone();
+    load_error["load_error"] = json!("boom");
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&load_error));
+    assert_eq!(verdict, "SUSPICIOUS");
+    assert!(reason.contains("load_error: boom"), "{reason}");
+
+    let mut zero = base.clone();
+    zero["all_resolved"] = json!(false);
+    for entry in zero["entries"].as_array_mut().unwrap() {
+        entry["resolved"] = json!(false);
+    }
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&zero));
+    assert_eq!(verdict, "UNSUPPORTED");
+    assert_eq!(reason, "0/2 interfaces resolved");
+
+    let empty = summarize_doctor(&json!({"all_resolved": true, "interface_version": "1.0"}));
+    assert_eq!(judge_doctor(&empty).0, "ERROR");
+    let empty_entries = summarize_doctor(&json!({"entries": []}));
+    assert_eq!(judge_doctor(&empty_entries).0, "ERROR");
+}
+
+#[test]
+fn evaluate_doctor_payloads() {
+    let doctor = probe("meta.doctor");
+    let ok_payload = json!({
+        "entries": [
+            {"id": "0x1", "name": "NvAPI_A", "resolved": true},
+            {"id": "0x2", "name": "NvAPI_B", "resolved": true},
+        ],
+        "all_resolved": true,
+        "interface_version": "1.0",
+        "load_error": null,
+    });
+    let record = evaluate(doctor, &raw_result(&ok_payload.to_string(), 0, "", false));
+    assert_eq!(record.verdict, "OK");
+    assert_eq!(record.ok, Some(true));
+    assert!(record.doctor_summary.is_some());
+    assert_eq!(record.selected_fields["entry_count"], json!(2));
+
+    let mut null_version = ok_payload.clone();
+    null_version["interface_version"] = Value::Null;
+    let record = evaluate(doctor, &raw_result(&null_version.to_string(), 0, "", false));
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    assert!(record.verdict_reason.contains("interface_version=null"));
+
+    for payload in [
+        json!({}),
+        json!({"all_resolved": true, "interface_version": "1.0"}),
+        json!({
+            "entries": [],
+            "all_resolved": true,
+            "interface_version": "1.0",
+        }),
+    ] {
+        let record = evaluate(doctor, &raw_result(&payload.to_string(), 0, "", false));
+        assert_eq!(record.verdict, "ERROR");
+        assert_eq!(record.ok, Some(false));
+        assert!(record.verdict_reason.contains("no interface entries"));
+    }
+
+    let zero_payload = json!({
+        "entries": [
+            {"id": "0x1", "name": "NvAPI_A", "resolved": false},
+            {"id": "0x2", "name": "NvAPI_B", "resolved": false},
+        ],
+        "all_resolved": false,
+        "interface_version": "1.0",
+        "load_error": null,
+    });
+    let record = evaluate(doctor, &raw_result(&zero_payload.to_string(), 1, "", false));
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert_eq!(record.ok, Some(false));
+
+    let partial_payload = json!({
+        "entries": [
+            {"id": "0x1", "name": "NvAPI_A", "resolved": true},
+            {"id": "0x2", "name": "NvAPI_B", "resolved": false},
+        ],
+        "all_resolved": false,
+        "interface_version": "1.0",
+        "load_error": null,
+    });
+    let record = evaluate(
+        doctor,
+        &raw_result(&partial_payload.to_string(), 1, "", false),
+    );
+    assert_eq!(record.verdict, "SUSPICIOUS");
+}
+
+#[test]
+fn classify_error_scoped_and_general_patterns() {
+    let overvolt = probe("voltage.get-legacy-gpc-rail-overvolt-limit");
+    let message =
+        "P0 Core baseVoltage entry not found — GPU may not support pstate voltage control";
+    assert_eq!(classify_error(overvolt, message).0, "UNSUPPORTED");
+    let record = evaluate(overvolt, &run_result(Value::Null, 1, false, Some(message)));
+    assert_eq!(record.verdict, "UNSUPPORTED");
+
+    let profile = probe("perf.profile-show");
+    let (verdict, reason) = classify_error(profile, "profile slot 'daily' not found");
+    assert_eq!(verdict, "EMPTY");
+    assert!(reason.contains("profile slot absent"));
+
+    let generic = probe("info.get-uuid");
+    assert_eq!(
+        classify_error(generic, "NVAPI error: NVAPI_NO_IMPLEMENTATION (-3)").0,
+        "UNSUPPORTED"
+    );
+    assert_eq!(classify_error(generic, "device closed").0, "ERROR");
+    assert_eq!(
+        classify_error(generic, "feature is not available on this GPU").0,
+        "UNSUPPORTED"
+    );
+    assert_eq!(classify_error(generic, "n/a").0, "UNSUPPORTED");
+
+    assert_eq!(
+        short_status_from_error(
+            Some("NVAPI error: NvAPI_GPU_X failed: NVAPI_NO_IMPLEMENTATION (-3)"),
+            Some(1)
+        ),
+        "NVAPI_NO_IMPLEMENTATION (-3)"
+    );
+    assert_eq!(
+        short_status_from_error(Some("NVAPI error: something bad"), Some(1)),
+        "something bad"
+    );
+    assert_eq!(short_status_from_error(None, Some(1)), "rc=1");
+    assert_eq!(short_status_from_error(None, Some(0)), "error");
+    assert_eq!(short_status_from_error(None, None), "error");
+}
+
+// ---------------------------------------------------------------------------
+// Sanity heuristics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deterministic_sanity_rules() {
+    let dnotifier = run_sanity_checks(
+        probe("power.get-dnotifier"),
+        &json!({
+            "active": "D1",
+            "levels": [
+                {"active": true, "level": "D1", "watts": null},
+                {"active": false, "level": "D2", "watts": 0.0},
+            ],
+        }),
+        None,
+    );
+    assert!(dnotifier.iter().any(|check| check.contains("null watts")));
+
+    let rails = run_sanity_checks(
+        probe("voltage.get-volt-rail-info"),
+        &json!({
+            "rail_mask": "0x00000003",
+            "vrm_devices": [
+                {"rail_index": 4},
+                {"rail_index": 18},
+                {"rail_index": 5},
+                {"rail_index": 19},
+            ],
+        }),
+        None,
+    );
+    assert!(
+        rails
+            .iter()
+            .any(|check| check.contains("rail_mask") && check.contains('4'))
+    );
+    let healthy_rails = run_sanity_checks(
+        probe("voltage.get-volt-rail-info"),
+        &json!({
+            "rail_mask": "0x00000003",
+            "vrm_devices": [{"rail_index": 0}, {"rail_index": 1}],
+        }),
+        None,
+    );
+    assert!(healthy_rails.is_empty());
+
+    let perf = probe("perf.get-perf-policies");
+    let perf_output = json!({
+        "decrease_reasons": {"bits": 0},
+        "limit_flags": ["voltage-rel-limit"],
+        "supported": ["power-limit"],
+    });
+    let doctor_missing = DoctorInterfaces {
+        rc: Some(1),
+        all_resolved: Some(json!(false)),
+        interface_version: Some(json!("1.0")),
+        load_error: None,
+        entry_count: 1,
+        resolved_count: 0,
+        missing: vec!["NvAPI_GPU_GetPerfDecreaseInfo (mVolt+) (0x7F7F4600)".to_string()],
+        entries: vec![DoctorEntry {
+            id: Some(json!("0x7F7F4600")),
+            name: Some(json!("NvAPI_GPU_GetPerfDecreaseInfo")),
+            resolved: false,
+        }],
+    };
+    let checks = run_sanity_checks(perf, &perf_output, Some(&doctor_missing));
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("GetPerfDecreaseInfo"))
+    );
+    let doctor_resolved = DoctorInterfaces {
+        resolved_count: 1,
+        missing: vec![],
+        entries: vec![DoctorEntry {
+            id: Some(json!("0x7F7F4600")),
+            name: Some(json!("NvAPI_GPU_GetPerfDecreaseInfo")),
+            resolved: true,
+        }],
+        ..doctor_missing
+    };
+    let checks = run_sanity_checks(perf, &perf_output, Some(&doctor_resolved));
+    assert!(
+        !checks
+            .iter()
+            .any(|check| check.contains("GetPerfDecreaseInfo"))
+    );
+
+    let thermal = probe("thermal-fan.get-thermal-channels");
+    let poison = run_sanity_checks(
+        thermal,
+        &json!({
+            "primary": [{"type": "GPU_AVG", "temp_c": 45.5}],
+            "register_views": {"blackwell_hotspot_register_c": 17},
+        }),
+        None,
+    );
+    assert!(poison.iter().any(|check| check.contains("0xBADF1100")));
+    let below = run_sanity_checks(
+        thermal,
+        &json!({
+            "primary": [{"type": "GPU_AVG", "temp_c": 45.5}],
+            "register_views": {"blackwell_hotspot_register_c": 30},
+        }),
+        None,
+    );
+    assert!(below.iter().any(|check| check.contains("below GPU_AVG")));
+    let healthy = run_sanity_checks(
+        thermal,
+        &json!({
+            "primary": [{"type": "GPU_AVG", "temp_c": 45.5}],
+            "register_views": {"blackwell_hotspot_register_c": 60},
+        }),
+        None,
+    );
+    assert!(healthy.is_empty());
+
+    let public_temp = evaluate(
+        probe("thermal-fan.get-public-temp-limit"),
+        &run_result(
+            json!({
+                "min_temp_c": null,
+                "max_temp_c": null,
+                "default_temp_c": null,
+                "curve": null,
+            }),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(public_temp.verdict, "SUSPICIOUS");
+    assert!(public_temp.verdict_reason.contains("temperature-limit"));
+    assert!(
+        !public_temp
+            .verdict_reason
+            .contains("only null/empty fields")
+    );
+}
+
+#[test]
+fn additional_sanity_rules_cover_sentinels_and_domains() {
+    // Nested last_error + numeric/string sentinels + u32::MAX + tiny MHz.
+    let checks = run_sanity_checks(
+        probe("info.get-info"),
+        &json!({
+            "watt": 5001.0,
+            "label": "limit 5001 W",
+            "mask": 4294967295u64,
+            "freq_mhz": 0.5,
+            "nested": {"last_error": "NVAPI error: boom"},
+        }),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("nested last_error"))
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("unbounded sentinel"))
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("u32::MAX sentinel"))
+    );
+    assert!(checks.iter().any(|check| check.contains("<1 MHz")));
+
+    // Unknown architecture decode.
+    let checks = run_sanity_checks(
+        probe("info.get-info"),
+        &json!({"arch": {"Unknown": {"id": 432, "implementation": 11}}}),
+        None,
+    );
+    assert!(checks.iter().any(|check| check.contains("Unknown")));
+
+    // Status rail sum > 1.5x draw.
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({"power_rails_w": {"a": 20.0, "b": 20.0}, "power_draw_w": 18.0}),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("power_rails_w sum 40.00 W"))
+    );
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({"power_rails_w": {"a": 10.0}, "power_draw_w": 18.0}),
+        None,
+    );
+    assert!(checks.is_empty());
+
+    // VBIOS payload null power_summary.
+    let checks = run_sanity_checks(
+        probe("info.get-vbios-payload-status"),
+        &json!({"power_summary": null}),
+        None,
+    );
+    assert!(checks.iter().any(|check| check.contains("power_summary")));
+
+    // I2C scan count=0 is suspicious only for scan variants.
+    let i2c_scan = probe("info.get-i2c-scan");
+    let checks = run_sanity_checks(i2c_scan, &json!({"count": 0}), None);
+    assert!(checks.iter().any(|check| check.contains("count=0")));
+    let checks = run_sanity_checks(probe("info.get-i2c"), &json!({"count": 0}), None);
+    assert!(checks.is_empty());
+
+    // P-State memory range 0/0.
+    let checks = run_sanity_checks(
+        probe("clock.get-pstate-freq-range"),
+        &json!([{
+            "pstate": "P8",
+            "max_core_mhz": 884,
+            "min_memory_mhz": 0,
+            "max_memory_mhz": 0,
+        }]),
+        None,
+    );
+    assert!(checks.iter().any(|check| check.contains("0/0")));
+
+    // Legacy fan policy all-zero raw + empty entries.
+    let checks = run_sanity_checks(
+        probe("thermal-fan.get-legacy-fan-policy"),
+        &json!({"raw": "00000000", "entries": []}),
+        None,
+    );
+    assert!(checks.iter().any(|check| check.contains("all-zero raw")));
+
+    // Private VFT all-zero defaults with populated currents.
+    let checks = run_sanity_checks(
+        probe("vfp.get-private-vftable"),
+        &json!({"points": [
+            {"freq_default_mhz": 0, "freq_current_mhz": 1000},
+            {"freq_default_mhz": null, "freq_current_mhz": 2000},
+        ]}),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("freq_default_mhz=0"))
+    );
+
+    // Wrong domain mapping sys -> msd.
+    let checks = run_sanity_checks(
+        probe("vfp.private-vftable-sys"),
+        &json!({"domain": "msd", "points": []}),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("wrong-domain mapping"))
+    );
+}
+
+#[test]
+fn capability_refusal_and_empty_response_rules() {
+    let mode = probe("power.get-power-mode");
+    let record = evaluate(
+        mode,
+        &run_result(
+            json!({"supported": false, "last_error": null}),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert_eq!(record.status, "ok (supported=false)");
+    assert!(record.verdict_reason.contains("clean capability refusal"));
+
+    let uuid = probe("info.get-uuid");
+    let record = evaluate(
+        uuid,
+        &run_result(json!({"status_name": "NoImplementation"}), 0, true, None),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    let record = evaluate(
+        uuid,
+        &run_result(json!({"status_code": -104}), 0, true, None),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+
+    // Positional domain supported:false without last_error is SUSPICIOUS.
+    let status_domain = probe("vfp.freq-domain-status-domain0");
+    let record = evaluate(
+        status_domain,
+        &run_result(json!({"supported": false}), 0, true, None),
+    );
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    assert!(record.verdict_reason.contains("positional domain"));
+    let record = evaluate(
+        status_domain,
+        &run_result(
+            json!({"supported": false, "last_error": "NotSupported"}),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+
+    let record = evaluate(uuid, &run_result(json!({}), 0, true, None));
+    assert_eq!(record.verdict, "EMPTY");
+    let record = evaluate(
+        uuid,
+        &run_result(json!({"a": null, "b": ""}), 0, true, None),
+    );
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    assert!(record.verdict_reason.contains("only null/empty fields"));
+}
+
+#[test]
+fn evaluate_probe_handles_timeout_spawn_error_and_non_json() {
+    let uuid = probe("info.get-uuid");
+
+    let mut timeout = raw_result(
+        "partial out\nNVRM: Xid (PCI:0000:01:00): 62\n",
+        0,
+        "PMU has halted\n",
+        true,
+    );
+    timeout.rc = None;
+    let record = evaluate_probe(
+        uuid,
+        &timeout,
+        &["cli".to_string(), "get-uuid".to_string()],
+        &[],
+        30.0,
+        None,
+    );
+    assert_eq!(record.verdict, "TIMEOUT");
+    assert_eq!(record.status, "timeout");
+    assert_eq!(record.ok, Some(false));
+    assert_eq!(record.error.as_deref(), Some("timed out after 30s"));
+    assert!(record.stdout_preview.contains("NVRM: Xid"));
+    assert!(record.stderr_preview.contains("PMU has halted"));
+    assert_eq!(record.invocation, ["cli", "get-uuid"]);
+    let hits = extract_cli_xid_lines(&timeout.stdout, &timeout.stderr);
+    assert_eq!(hits.len(), 2);
+
+    let spawn_error = RunResult {
+        rc: None,
+        stdout: String::new(),
+        stderr: "no such file".to_string(),
+        elapsed_ms: 2,
+        timed_out: false,
+        spawn_error: Some("no such file".to_string()),
+    };
+    let record = evaluate(uuid, &spawn_error);
+    assert_eq!(record.verdict, "ERROR");
+    assert_eq!(record.status, "spawn-error");
+    assert!(record.verdict_reason.contains("failed to spawn CLI"));
+
+    let record = evaluate(uuid, &raw_result("not-json", 0, "", false));
+    assert_eq!(record.verdict, "ERROR");
+    assert_eq!(record.status, "non-json");
+    assert_eq!(record.ok, None);
+    assert!(record.verdict_reason.contains("not valid JSON"));
+
+    let record = evaluate(uuid, &raw_result("", 1, "boom", false));
+    assert_eq!(record.verdict, "ERROR");
+    assert_eq!(record.status, "boom");
+    assert_eq!(record.error.as_deref(), Some("boom"));
+
+    let record = evaluate(
+        uuid,
+        &run_result(Value::Null, 1, false, Some("NVAPI_NO_IMPLEMENTATION (-3)")),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert_eq!(record.status, "NVAPI_NO_IMPLEMENTATION (-3)");
+
+    let record = evaluate(uuid, &run_result(json!("x"), 0, true, None));
+    assert_eq!(record.verdict, "OK");
+    assert_eq!(record.status, "ok");
+    assert_eq!(record.ok, Some(true));
+    assert_eq!(record.results_count, Some(1));
+    assert_eq!(record.verdict_reason, "completed rc=0");
+    assert_eq!(notes_for_md(&record), "value=\"x\"");
+
+    let raw_ok = evaluate(uuid, &raw_result("{\"value\":\"x\"}", 0, "", false));
+    assert_eq!(raw_ok.verdict, "OK");
+    assert_eq!(raw_ok.status, "ok (raw-json)");
+}
+
+#[test]
+fn xid_extraction_dedupes_truncates_and_counts() {
+    let hits = extract_cli_xid_lines(
+        "partial line\nNVRM: Xid (PCI:0000:01:00): 62, pid=1\n",
+        "PMU has halted\nRESET_REQUIRED\nPMU has halted\n",
+    );
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().any(|hit| hit.contains("Xid")));
+    assert!(hits.iter().any(|hit| hit.contains("PMU has halted")));
+    assert!(hits.iter().any(|hit| hit.contains("RESET_REQUIRED")));
+
+    let lines = extract_xid_lines("clean\n  Xid one  \nXid one\nXid two\n");
+    assert_eq!(lines, ["Xid one", "Xid two"]);
+    let long_line = format!("Xid {}", "x".repeat(700));
+    let lines = extract_xid_lines(&long_line);
+    assert_eq!(lines[0].chars().count(), 600);
+}
+
+// ---------------------------------------------------------------------------
+// Process runner / timeout / Xid guard
+// ---------------------------------------------------------------------------
+
+static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "nvoc-audit-test-{prefix}-{}-{nanos}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cmd_result(stdout: &str, rc: i32, stderr: &str) -> RunResult {
+    RunResult {
+        rc: Some(rc),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 1,
+        timed_out: false,
+        spawn_error: None,
+    }
+}
+
+type FakeHandler = Box<dyn Fn(&[String], &[(OsString, OsString)]) -> RunResult + Send + Sync>;
+
+struct FakeExecutor {
+    handler: FakeHandler,
+}
+
+impl FakeExecutor {
+    fn new<F>(handler: F) -> Self
+    where
+        F: Fn(&[String], &[(OsString, OsString)]) -> RunResult + Send + Sync + 'static,
+    {
+        Self {
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl ProcessExecutor for FakeExecutor {
+    fn run(&self, argv: &[String], _timeout: Duration, env: &[(OsString, OsString)]) -> RunResult {
+        (self.handler)(argv, env)
+    }
+}
+
+#[cfg(unix)]
+fn shell_env() -> Vec<(OsString, OsString)> {
+    vec![(
+        OsString::from("PATH"),
+        std::env::var_os("PATH").unwrap_or_default(),
+    )]
+}
+
+#[cfg(unix)]
+#[test]
+fn run_process_timeout_retains_partial_output() {
+    let argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf 'partial out\nNVRM: Xid (PCI:0000:01:00): 62, pid=1\n'; printf 'PMU has halted\n' >&2; sleep 5"#
+            .to_string(),
+    ];
+    let result = run_process(&argv, Duration::from_millis(300), &shell_env());
+    assert!(result.timed_out);
+    assert_eq!(result.rc, None);
+    assert!(result.spawn_error.is_none());
+    assert!(result.elapsed_ms < 3000, "elapsed {}", result.elapsed_ms);
+    assert!(result.stdout.contains("partial out"), "{}", result.stdout);
+    assert!(result.stdout.contains("NVRM: Xid"), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("PMU has halted"),
+        "{}",
+        result.stderr
+    );
+    let hits = extract_cli_xid_lines(&result.stdout, &result.stderr);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|hit| hit.contains("Xid")));
+    assert!(hits.iter().any(|hit| hit.contains("PMU has halted")));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_process_retains_partial_output_when_drain_times_out() {
+    if !Path::new("/usr/bin/setsid").exists() && !Path::new("/bin/setsid").exists() {
+        return;
+    }
+    let argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"setsid sleep 1 & printf 'drain out\nRESET_REQUIRED\n'; sleep 2"#.to_string(),
+    ];
+    let result = run_process_with_drain(
+        &argv,
+        Duration::from_millis(300),
+        &shell_env(),
+        Duration::from_millis(200),
+    );
+    assert!(result.timed_out);
+    assert_eq!(result.rc, None);
+    assert!(result.elapsed_ms < 1500, "elapsed {}", result.elapsed_ms);
+    assert!(result.stdout.contains("drain out"), "{:?}", result.stdout);
+    assert!(
+        result.stdout.contains("RESET_REQUIRED"),
+        "{:?}",
+        result.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_process_captures_rc_output_and_clears_env() {
+    let argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf '{"ok":true}'; printf 'err-line' >&2; printf '%s|%s' "${KEEP-unset}" "${HOME-unset}" >&2; exit 3"#
+            .to_string(),
+    ];
+    let mut env = shell_env();
+    env.push((OsString::from("KEEP"), OsString::from("ok")));
+    let result = run_process(&argv, Duration::from_secs(5), &env);
+    assert!(!result.timed_out);
+    assert_eq!(result.rc, Some(3));
+    assert_eq!(result.stdout, "{\"ok\":true}");
+    assert!(result.stderr.contains("err-line"));
+    assert!(result.stderr.contains("ok|unset"), "{}", result.stderr);
+}
+
+#[test]
+fn run_process_spawn_error_is_reported() {
+    let argv = vec!["/definitely/not/a/real/nvoc-binary-xyz".to_string()];
+    let result = run_process(&argv, Duration::from_secs(1), &[]);
+    assert!(!result.timed_out);
+    assert_eq!(result.rc, None);
+    let err = result.spawn_error.expect("spawn error");
+    assert!(!err.is_empty());
+    assert_eq!(result.stderr, err);
+}
+
+#[test]
+fn unhealthy_marker_detection_is_case_insensitive() {
+    assert_eq!(
+        find_unhealthy_marker("GPU requires a reset now"),
+        Some("requires a reset".to_string())
+    );
+    assert_eq!(
+        find_unhealthy_marker("NVIDIA-SMI has failed because of an error"),
+        Some("NVIDIA-SMI has failed".to_string())
+    );
+    assert_eq!(
+        find_unhealthy_marker("Couldn't communicate with the NVIDIA driver"),
+        Some("Couldn't communicate".to_string())
+    );
+    assert_eq!(find_unhealthy_marker("all good, healthy"), None);
+}
+
+#[test]
+fn xid_guard_initializes_scans_and_reports_errors() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_clone = Arc::clone(&calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        calls_clone.lock().unwrap().push(argv.to_vec());
+        if argv[0].ends_with("journalctl") {
+            if argv.iter().any(|arg| arg == "--since") {
+                cmd_result("NVRM: Xid (PCI:0000:01:00): 62, pid=1\n", 0, "")
+            } else {
+                cmd_result("clean baseline\n", 0, "")
+            }
+        } else {
+            cmd_result("", 1, "unexpected")
+        }
+    });
+    let mut guard = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        None,
+        Vec::new(),
+    );
+    guard.initialize(&exec).unwrap();
+    assert_eq!(guard.backend, "journalctl");
+    assert!(guard.baseline_hits.is_empty());
+    let hits = guard.scan_since(Some(1234.9), &exec).unwrap();
+    assert_eq!(hits, ["NVRM: Xid (PCI:0000:01:00): 62, pid=1"]);
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[0].iter().any(|arg| arg == "-k"));
+    assert!(!recorded[0].iter().any(|arg| arg == "--since"));
+    assert!(recorded[1].iter().any(|arg| arg == "--since"));
+    assert!(recorded[1].iter().any(|arg| arg == "@1234"));
+}
+
+#[test]
+fn xid_guard_baseline_hit_dmesg_fallback_and_unavailable() {
+    let baseline_exec = FakeExecutor::new(|argv, _env| {
+        if argv[0].ends_with("journalctl") {
+            cmd_result("kernel: Xid (PCI:0000:01:00): 62\nPMU has halted\n", 0, "")
+        } else {
+            cmd_result("", 1, "")
+        }
+    });
+    let mut guard = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        None,
+        Vec::new(),
+    );
+    guard.initialize(&baseline_exec).unwrap();
+    assert_eq!(guard.baseline_hits.len(), 2);
+    assert!(guard.baseline_hits[0].contains("Xid"));
+
+    let dmesg_calls = Arc::new(AtomicUsize::new(0));
+    let dmesg_calls_clone = Arc::clone(&dmesg_calls);
+    let dmesg_exec = FakeExecutor::new(move |argv, _env| {
+        if argv[0].ends_with("journalctl") {
+            cmd_result("", 1, "journal unavailable")
+        } else if argv[0].ends_with("dmesg") {
+            let call = dmesg_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                cmd_result("clean dmesg\n", 0, "")
+            } else {
+                cmd_result("RESET_REQUIRED\n", 0, "")
+            }
+        } else {
+            cmd_result("", 1, "")
+        }
+    });
+    let mut fallback = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        Some(PathBuf::from("/fake/dmesg")),
+        Vec::new(),
+    );
+    fallback.initialize(&dmesg_exec).unwrap();
+    assert_eq!(fallback.backend, "dmesg");
+    assert!(fallback.baseline_hits.is_empty());
+    let hits = fallback.scan_since(None, &dmesg_exec).unwrap();
+    assert_eq!(hits, ["RESET_REQUIRED"]);
+
+    let mut unavailable = XidGuard::with_binaries(true, None, None, Vec::new());
+    let err = unavailable.initialize(&dmesg_exec).unwrap_err();
+    assert!(err.contains("cannot read kernel log"));
+    assert!(err.contains("--no-xid-check"));
+
+    let disabled_exec = FakeExecutor::new(|_argv, _env| panic!("disabled guard must not run"));
+    let mut disabled = XidGuard::with_binaries(false, None, None, Vec::new());
+    disabled.initialize(&disabled_exec).unwrap();
+    assert!(
+        disabled
+            .scan_since(None, &disabled_exec)
+            .unwrap()
+            .is_empty()
+    );
+
+    let scan_error_calls = Arc::new(AtomicUsize::new(0));
+    let scan_error_calls_clone = Arc::clone(&scan_error_calls);
+    let scan_error_exec = FakeExecutor::new(move |_argv, _env| {
+        let call = scan_error_calls_clone.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            cmd_result("clean\n", 0, "")
+        } else {
+            cmd_result("", 1, "permission denied")
+        }
+    });
+    let mut scan_error_guard = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        None,
+        Vec::new(),
+    );
+    scan_error_guard.initialize(&scan_error_exec).unwrap();
+    let err = scan_error_guard
+        .scan_since(Some(1.0), &scan_error_exec)
+        .unwrap_err();
+    assert!(err.contains("journalctl scan failed: rc=1"), "{err}");
+    assert!(err.contains("permission denied"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Compare, markdown and catalog listing
+// ---------------------------------------------------------------------------
+
+fn record_for(id: &str, verdict: &str, status: &str, reason: &str) -> ProbeRecord {
+    let entry = probe(id);
+    ProbeRecord {
+        id: entry.id.clone(),
+        family: entry.family.clone(),
+        command: entry.command.clone(),
+        args: entry.args.clone(),
+        catalog_args: entry.args.clone(),
+        mode: entry.mode.clone(),
+        backend: entry.backend.clone(),
+        needs_gpu: entry.needs_gpu,
+        nvapi_api: entry.nvapi_api.clone(),
+        nvapi_id: entry.nvapi_id.clone(),
+        sanity: entry.sanity.clone(),
+        notes: entry.notes.clone(),
+        notes_basis: entry.notes_basis.clone(),
+        invocation: vec![
+            "nvoc-cli".to_string(),
+            "-O".to_string(),
+            "json".to_string(),
+            entry.command.clone(),
+        ],
+        rc: Some(0),
+        ok: Some(true),
+        status: status.to_string(),
+        error: None,
+        selected_fields: json!({}),
+        elapsed_ms: 1,
+        timed_out: false,
+        verdict: verdict.to_string(),
+        verdict_reason: reason.to_string(),
+        xid_check: XidCheck::default(),
+        stdout_preview: String::new(),
+        stderr_preview: String::new(),
+        results_count: None,
+        doctor_summary: None,
+    }
+}
+
+fn sample_report(probes: Vec<ProbeRecord>) -> AuditReport {
+    let count = probes.len();
+    let mut family_counts = std::collections::BTreeMap::new();
+    family_counts.insert(
+        "info".to_string(),
+        FamilyCount {
+            total: count,
+            executed: count,
+            verdicts: std::collections::BTreeMap::from([("OK".to_string(), count)]),
+        },
+    );
+    AuditReport {
+        schema: SCHEMA_VERSION.to_string(),
+        generated_at: "2026-01-01T00:00:00+00:00".to_string(),
+        generated_at_utc: "2026-01-01T00:00:00+00:00".to_string(),
+        tag: None,
+        run_status: "COMPLETED".to_string(),
+        abort_reason: None,
+        exit_code: 0,
+        gpu_slug: "gpu-test".to_string(),
+        runner: RunnerInfo {
+            script: "nvoc-cli".to_string(),
+            cli: "nvoc-cli".to_string(),
+            gpu_selector: "0xF0100".to_string(),
+            timeout_s: 30.0,
+            out_dir: ".".to_string(),
+            only_family: None,
+            xid_check_enabled: true,
+            xid_guard_backend: "journalctl".to_string(),
+            xid_guard_summary: "journalctl: baseline clean".to_string(),
+            env_vars_stripped: Vec::new(),
+            never_pass_flags: vec!["--force".to_string()],
+            skip_identity: false,
+            read_only_whitelist_commands: 58,
+            mutating_commands_catalogued: 88,
+            catalog_notes_basis: CATALOG_NOTES_BASIS.to_string(),
+        },
+        environment: EnvironmentInfo {
+            date: "2026-01-01T00:00:00+00:00".to_string(),
+            date_utc: "2026-01-01T00:00:00+00:00".to_string(),
+            hostname: "host".to_string(),
+            uname: "Linux test".to_string(),
+            platform: "Linux-test".to_string(),
+            kernel: "6.0".to_string(),
+            driver_version: Some("620.0".to_string()),
+            gpu: EnvironmentGpu {
+                selector: "0xF0100".to_string(),
+                slug: "gpu-test".to_string(),
+                gpu_id: Some("0xF0100".to_string()),
+                name: Some("Test GPU".to_string()),
+                codename: Some("GB20B".to_string()),
+                arch: None,
+                bios_version: None,
+                gpu_type: None,
+                system_type: None,
+                driver_version: Some("620.0".to_string()),
+                pci_bus_id: None,
+                uuid: None,
+            },
+            nvidia_smi: Some(NvidiaSmiReport {
+                health: HealthReport {
+                    ok: true,
+                    reason: "healthy".to_string(),
+                    plain_rc: Some(0),
+                    query_rc: Some(0),
+                    unhealthy_match: None,
+                    devices: Vec::new(),
+                    plain_output_excerpt: String::new(),
+                    plain_stderr: String::new(),
+                    query_stderr: String::new(),
+                },
+                devices: Vec::new(),
+            }),
+            get_info: None,
+            doctor: None,
+            identity_skipped: false,
+            captured_at: None,
+            captured_at_utc: None,
+            nvrm_version_file: None,
+            post_run_health: None,
+        },
+        doctor_interfaces: Some(DoctorInterfaces {
+            rc: Some(1),
+            all_resolved: Some(json!(false)),
+            interface_version: None,
+            load_error: None,
+            entry_count: 17,
+            resolved_count: 16,
+            missing: vec!["NvAPI_Test (0x1)".to_string()],
+            entries: Vec::new(),
+        }),
+        summary: AuditSummary {
+            total_probes: count,
+            executed: count,
+            not_run: 0,
+            verdict_counts: VerdictCounts {
+                ok: count,
+                ..VerdictCounts::default()
+            },
+            family_counts,
+            families_selected: vec!["info".to_string()],
+            mutating_not_executed: 88,
+            doctor_total: Some(17),
+            doctor_resolved: Some(16),
+            xid_events: 0,
+        },
+        probes,
+        mutating_not_executed: mutating_catalog().to_vec(),
+        xid_events: Vec::new(),
+        compare: None,
+        json_path: "out.json".to_string(),
+        md_path: "out.md".to_string(),
+    }
+}
+
+#[test]
+fn markdown_renders_doctor_null_entry_count_and_tables() {
+    let report = sample_report(vec![record_for(
+        "info.get-uuid",
+        "OK",
+        "ok",
+        "completed rc=0",
+    )]);
+    let markdown = render_markdown(&report);
+    assert!(
+        markdown.contains("- interface_version: `null`"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("`None`"));
+    assert!(
+        markdown.contains("full 17-entry resolution table"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("full 53-entry"));
+    assert!(markdown.contains("## Environment"));
+    assert!(markdown.contains("| GPU | Test GPU |"));
+    assert!(markdown.contains("| CLI timeout (s) | 30.0 |"));
+    assert!(markdown.contains("| Verdict OK | 1 |"));
+    assert!(markdown.contains("| Doctor interfaces resolved | 16/17 |"));
+    assert!(markdown.contains("| Mutating catalog entries (never executed) | 88 |"));
+    assert!(markdown.contains("### info (1 probes)"));
+    assert!(markdown.contains("| Command | NVAPI API / ID | rc | Status | Verdict | Notes |"));
+    assert!(markdown.contains("## Mutating catalog - NOT executed"));
+    assert!(markdown.contains("`set-fan-speed`"));
+    assert!(markdown.contains("Never pass `--force`"));
+    assert!(markdown.ends_with("\n"));
+}
+
+#[test]
+fn compare_with_baseline_reports_changes_new_and_missing() {
+    let current_probes = vec![
+        record_for("info.get-uuid", "OK", "ok", "completed rc=0"),
+        record_for("info.get-info", "OK", "ok", "completed rc=0"),
+        record_for("info.get-gpu-list", "OK", "ok", "completed rc=0"),
+    ];
+    let mut report = sample_report(current_probes);
+    let baseline = json!({
+        "schema": SCHEMA_VERSION,
+        "generated_at": "2025-01-01T00:00:00+00:00",
+        "tag": "base",
+        "run_status": "COMPLETED",
+        "gpu_slug": "nvidia-gb10",
+        "environment": {
+            "driver_version": "619.0",
+            "gpu": {
+                "name": "NVIDIA GB10",
+                "codename": "GB20B",
+                "driver_version": "618.0",
+            },
+        },
+        "probes": [
+            {
+                "id": "info.get-uuid",
+                "command": "get-uuid",
+                "verdict": "OK",
+                "status": "ok",
+                "verdict_reason": "completed rc=0",
+            },
+            {
+                "id": "info.get-info",
+                "command": "get-info",
+                "verdict": "ERROR",
+                "status": "boom",
+                "verdict_reason": "boom",
+            },
+            {
+                "id": "gone.probe",
+                "command": "get-gone",
+                "verdict": "EMPTY",
+                "status": "empty",
+                "verdict_reason": "empty",
+            },
+        ],
+    });
+    let comparison = compare_with_baseline(&baseline, "baseline.json", &report);
+    assert_eq!(comparison.summary.baseline_probe_count, 3);
+    assert_eq!(comparison.summary.current_probe_count, 3);
+    assert_eq!(comparison.summary.compared, 2);
+    assert_eq!(comparison.summary.identical, 1);
+    assert_eq!(comparison.summary.changed, 1);
+    assert_eq!(comparison.summary.new_probes, 1);
+    assert_eq!(comparison.summary.missing_probes, 1);
+    assert_eq!(comparison.baseline.driver_version, Some(json!("619.0")));
+    assert_eq!(comparison.baseline.gpu_name, Some(json!("NVIDIA GB10")));
+    assert_eq!(comparison.current.driver_version, Some(json!("620.0")));
+    assert_eq!(comparison.changes.len(), 1);
+    let change = &comparison.changes[0];
+    assert_eq!(change.id, "info.get-info");
+    assert_eq!(change.baseline_verdict, Some(json!("ERROR")));
+    assert_eq!(change.current_verdict, Some(json!("OK")));
+    assert_eq!(change.change, "verdict ERROR -> OK; status 'boom' -> 'ok'");
+    assert_eq!(comparison.new_probes[0].id, "info.get-gpu-list");
+    assert_eq!(comparison.missing_probes[0].id, "gone.probe");
+
+    let mut fallback_baseline = baseline.clone();
+    fallback_baseline["environment"]["driver_version"] = Value::Null;
+    let fallback = compare_with_baseline(&fallback_baseline, "baseline.json", &report);
+    assert_eq!(fallback.baseline.driver_version, Some(json!("618.0")));
+
+    report.compare = Some(comparison);
+    let markdown = render_markdown(&report);
+    assert!(markdown.contains("## Diff vs baseline `baseline.json`"));
+    assert!(markdown.contains(
+        "- Compared 2 probe(s): 1 identical, 1 changed, 1 new, 1 missing from current run"
+    ));
+    assert!(markdown.contains("| Probe | Command | Baseline verdict | Current verdict | Change |"));
+    assert!(markdown.contains(
+        "| info.get-info | `get-info` | ERROR | OK | verdict ERROR -> OK; status 'boom' -> 'ok' |"
+    ));
+    assert!(markdown.contains("- New probes not in baseline: `info.get-gpu-list`"));
+    assert!(markdown.contains("- Baseline probes not in current run: `gone.probe`"));
+}
+
+#[test]
+fn load_baseline_validates_file_json_and_probes() {
+    let dir = TestDir::new("baseline");
+    let missing = dir.path().join("missing.json");
+    let err = load_baseline(&missing).unwrap_err();
+    assert!(err.contains("baseline file not found"), "{err}");
+
+    let bad_json = dir.path().join("bad.json");
+    std::fs::write(&bad_json, "{not json").unwrap();
+    let err = load_baseline(&bad_json).unwrap_err();
+    assert!(err.contains("cannot read baseline JSON"), "{err}");
+
+    let no_probes = dir.path().join("no-probes.json");
+    std::fs::write(&no_probes, "{\"schema\":\"x\"}").unwrap();
+    let err = load_baseline(&no_probes).unwrap_err();
+    assert!(err.contains("missing probes[]"), "{err}");
+
+    let good = dir.path().join("good.json");
+    std::fs::write(&good, "{\"probes\":[]}").unwrap();
+    let data = load_baseline(&good).unwrap();
+    assert_eq!(data["probes"], json!([]));
+}
+
+#[test]
+fn render_catalog_text_matches_listing_shape() {
+    let text = render_catalog_text(None);
+    assert!(text.starts_with("READ-ONLY CATALOG: 62 probes / 58 commands (mode=read-only)\n"));
+    assert!(text.contains("ID\tFAMILY\tCOMMAND\tARGS\tBACKEND\tNVAPI_API\tNVAPI_ID\tSANITY\tNOTES (prior manual audit)"));
+    assert!(
+        text.contains("meta.doctor\tmeta\tdoctor\t-\tnone\tnvapi_QueryInterface (53 probes)\t-\t")
+    );
+    assert!(text.contains(
+        "\nNON-EXECUTED MUTATING CATALOG: 88 commands (mode=mutating, executed=false)\n"
+    ));
+    assert!(text.contains("COMMAND\tFAMILY\tNVAPI_API\tNVAPI_ID\tRISK"));
+    assert!(text.contains("set-fan-speed\tthermal-fan\t"));
+    assert!(text.ends_with('\n'));
+
+    let filtered = render_catalog_text(Some(&["meta".to_string()]));
+    assert!(filtered.starts_with("READ-ONLY CATALOG: 3 probes / 3 commands (mode=read-only)"));
+    assert!(filtered.contains("NON-EXECUTED MUTATING CATALOG: 0 commands"));
+}
+
+#[test]
+fn slug_fixtures_versions_and_time_helpers() {
+    assert_eq!(
+        slugify_gpu(
+            Some(&json!({"name": "NVIDIA GB10", "codename": "GB20B"})),
+            "0xF0100"
+        ),
+        "nvidia-gb10-gb20b-0xf0100"
+    );
+    assert_eq!(slugify_gpu(None, "0xF0100"), "gpu-0xf0100");
+    assert_eq!(
+        slugify_gpu(
+            Some(&json!({"name": "GB20B", "codename": "GB20B"})),
+            "0xF0100"
+        ),
+        "gb20b-0xf0100"
+    );
+    assert_eq!(
+        slugify_gpu(
+            Some(&json!({"name": "NVIDIA GB10", "codename": "GB20B"})),
+            "0xf0100"
+        ),
+        "nvidia-gb10-gb20b-0xf0100"
+    );
+    assert_eq!(slugify_gpu(None, "---"), "gpu-gpu");
+
+    let dir = TestDir::new("fixtures");
+    let fixtures = make_diff_fixtures(dir.path()).unwrap();
+    assert_eq!(fixtures.len(), 2);
+    let left_path = PathBuf::from(&fixtures["{fixture_a}"]);
+    let right_path = PathBuf::from(&fixtures["{fixture_b}"]);
+    let left = std::fs::read(&left_path).unwrap();
+    let right = std::fs::read(&right_path).unwrap();
+    assert_eq!(left.len(), 64);
+    assert_eq!(right.len(), 64);
+    assert_eq!(right[20], 0xAA);
+    assert_eq!(right[40], 0xBB);
+    for idx in 0..64 {
+        if idx != 20 && idx != 40 {
+            assert_eq!(left[idx], right[idx], "offset {idx}");
+        }
+    }
+    let resolved = resolve_probe_args(probe("meta.diff-vbios"), &fixtures);
+    assert_eq!(
+        resolved,
+        vec![
+            fixtures["{fixture_a}"].clone(),
+            fixtures["{fixture_b}"].clone()
+        ]
+    );
+
+    assert_eq!(
+        parse_driver_version_from_nvrm(
+            "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  620.73.04  Release Build  (dvs-builder@U22)\nGCC version: x"
+        ),
+        Some("620.73.04".to_string())
+    );
+    assert_eq!(parse_driver_version_from_nvrm("no version here"), None);
+
+    let utc = utc_now_iso();
+    assert!(utc.ends_with("+00:00"), "{utc}");
+    assert_eq!(utc.len(), 25, "{utc}");
+    let local = local_now_iso();
+    assert_eq!(local.len(), 25, "{local}");
+    let stamp = local_timestamp();
+    assert_eq!(stamp.len(), 15, "{stamp}");
+    assert_eq!(&stamp[8..9], "-");
+    assert_eq!(
+        clean_path_display(Path::new("./nvapi-compat-audit/x.json")),
+        "nvapi-compat-audit/x.json"
+    );
+    assert!(!hostname().is_empty());
+    assert!(!uname_string().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end runner with synthetic fake executor
+// ---------------------------------------------------------------------------
+
+fn ok_envelope(output: Value) -> RunResult {
+    let payload = json!({
+        "backend": "nvapi",
+        "function": "test",
+        "ok": true,
+        "results": [{
+            "backend": "nvapi",
+            "error": null,
+            "gpu_id": 1,
+            "ok": true,
+            "output": output,
+        }],
+        "warnings": [],
+    });
+    cmd_result(&payload.to_string(), 0, "")
+}
+
+fn command_of(argv: &[String]) -> &str {
+    let mut idx = 3;
+    while idx < argv.len() {
+        match argv[idx].as_str() {
+            "--nvapi" | "--nvml" => idx += 1,
+            "-g" => idx += 2,
+            command => return command,
+        }
+    }
+    ""
+}
+
+fn get_info_output() -> Value {
+    json!({
+        "id": 983296,
+        "name": "NVIDIA GB10",
+        "codename": "GB20B",
+        "arch": {"GB200": "GB20B"},
+        "bios_version": "9a.0b.34.00.00",
+        "gpu_type": "Discrete",
+        "system_type": "Desktop",
+        "uuid": "GPU-bbc68b9e",
+    })
+}
+
+fn doctor_payload() -> String {
+    json!({
+        "all_resolved": true,
+        "interface_version": "r621_20 (driver 620.73.04)",
+        "load_error": null,
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true}
+        ],
+    })
+    .to_string()
+}
+
+fn fake_cli_reply(argv: &[String]) -> RunResult {
+    match command_of(argv) {
+        "get-info" => ok_envelope(get_info_output()),
+        "doctor" => cmd_result(&doctor_payload(), 0, ""),
+        "list" => ok_envelope(json!({
+            "groups": [
+                {"group": "meta", "commands": [{"name": "doctor"}, {"name": "list"}]}
+            ]
+        })),
+        "diff-vbios" => ok_envelope(json!({
+            "left_len": 64,
+            "right_len": 64,
+            "common_prefix_len": 20,
+            "common_suffix_len": 23,
+            "runs_total": 2,
+        })),
+        _ => ok_envelope(json!({"value": 1})),
+    }
+}
+
+fn healthy_smi_reply(argv: &[String]) -> RunResult {
+    if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+        cmd_result(
+            "NVIDIA GB10, GPU-bbc68b9e, 620.73.04, 9a.0b.34.00.00, \
+             0000000F:01:00.0, P8, 40, 20.00 W, 1",
+            0,
+            "",
+        )
+    } else {
+        cmd_result("NVIDIA-SMI 620.73.04", 0, "")
+    }
+}
+
+fn meta_options(out_dir: &Path, tag: Option<&str>) -> AuditOptions {
+    let mut options = AuditOptions::new();
+    options.cli = std::env::current_exe().unwrap();
+    options.gpu = "0xF0100".to_string();
+    options.out_dir = out_dir.to_path_buf();
+    options.tag = tag.map(str::to_string);
+    options.only_family = vec!["meta".to_string()];
+    options
+}
+
+fn deps_with_journal<'a>(exec: &'a dyn ProcessExecutor, journalctl: bool) -> super::AuditDeps<'a> {
+    super::AuditDeps {
+        executor: exec,
+        journalctl: if journalctl {
+            Some(PathBuf::from("/fake/journalctl"))
+        } else {
+            None
+        },
+        dmesg: None,
+    }
+}
+
+#[test]
+fn run_completed_writes_json_markdown_and_compatible_schema() {
+    let dir = TestDir::new("run-complete");
+    let options = meta_options(dir.path(), Some("gb10 test"));
+    let cli_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let env_keys: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let fixture_present: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls_clone = Arc::clone(&cli_calls);
+    let env_keys_clone = Arc::clone(&env_keys);
+    let fixture_present_clone = Arc::clone(&fixture_present);
+    let exec = FakeExecutor::new(move |argv, env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("kernel log clean\n", 0, "");
+        }
+        cli_calls_clone.lock().unwrap().push(argv.to_vec());
+        let keys: Vec<String> = env
+            .iter()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        env_keys_clone.lock().unwrap().push(keys);
+        if command_of(argv) == "diff-vbios" {
+            let present = argv
+                .iter()
+                .rev()
+                .take(2)
+                .all(|arg| Path::new(arg).is_file());
+            fixture_present_clone.lock().unwrap().push(present);
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("completed run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.run_status, "COMPLETED");
+    assert!(outcome.abort_reason.is_none());
+    assert_eq!(outcome.report.exit_code, 0);
+
+    let report = &outcome.report;
+    assert_eq!(report.schema, SCHEMA_VERSION);
+    assert_eq!(report.gpu_slug, "nvidia-gb10-gb20b-0xf0100");
+    assert_eq!(report.tag.as_deref(), Some("gb10 test"));
+    assert_eq!(report.probes.len(), 3);
+    let ids: Vec<&str> = report
+        .probes
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    assert_eq!(ids, ["meta.doctor", "meta.list", "meta.diff-vbios"]);
+    assert!(report.probes.iter().all(|record| record.verdict == "OK"));
+    let doctor_record = &report.probes[0];
+    assert_eq!(doctor_record.status, "all_resolved=true; 1/1 resolved");
+    assert_eq!(doctor_record.verdict_reason, "1/1 interfaces resolved");
+    assert!(doctor_record.doctor_summary.is_some());
+    assert_eq!(doctor_record.selected_fields["entry_count"], json!(1));
+    assert!(doctor_record.xid_check.checked);
+    assert_eq!(
+        doctor_record.xid_check.backend.as_deref(),
+        Some("journalctl")
+    );
+    assert!(doctor_record.xid_check.hits.is_empty());
+
+    let summary = &report.summary;
+    assert_eq!(summary.total_probes, 3);
+    assert_eq!(summary.executed, 3);
+    assert_eq!(summary.not_run, 0);
+    assert_eq!(summary.verdict_counts.ok, 3);
+    assert_eq!(summary.verdict_counts.not_run, 0);
+    assert_eq!(summary.families_selected, ["meta"]);
+    assert_eq!(summary.family_counts["meta"].total, 3);
+    assert_eq!(summary.family_counts["meta"].executed, 3);
+    assert_eq!(summary.family_counts["meta"].verdicts["OK"], 3);
+    assert_eq!(summary.mutating_not_executed, 88);
+    assert_eq!(summary.doctor_total, Some(1));
+    assert_eq!(summary.doctor_resolved, Some(1));
+    assert_eq!(summary.xid_events, 0);
+    assert_eq!(report.mutating_not_executed.len(), 88);
+    assert!(report.xid_events.is_empty());
+    assert!(report.compare.is_none());
+
+    let runner = &report.runner;
+    assert_eq!(
+        runner.cli,
+        clean_path_display(&std::env::current_exe().unwrap())
+    );
+    assert_eq!(runner.gpu_selector, "0xF0100");
+    assert_eq!(runner.timeout_s, 30.0);
+    assert_eq!(runner.out_dir, clean_path_display(dir.path()));
+    assert_eq!(runner.only_family, Some(vec!["meta".to_string()]));
+    assert_eq!(runner.xid_guard_backend, "journalctl");
+    assert_eq!(runner.xid_guard_summary, "journalctl: baseline clean");
+    assert_eq!(runner.read_only_whitelist_commands, 58);
+    assert_eq!(runner.mutating_commands_catalogued, 88);
+    assert!(runner.script.contains("nvapi_audit.rs"));
+    assert_eq!(runner.never_pass_flags, ["--force"]);
+    assert!(!runner.skip_identity);
+    assert!(
+        runner
+            .env_vars_stripped
+            .iter()
+            .all(|name| !name.starts_with("NVOC_"))
+    );
+
+    let env = &report.environment;
+    assert_eq!(env.driver_version.as_deref(), Some("620.73.04"));
+    assert_eq!(env.gpu.gpu_id.as_deref(), Some("0xF0100"));
+    assert_eq!(env.gpu.name.as_deref(), Some("NVIDIA GB10"));
+    assert_eq!(env.gpu.codename.as_deref(), Some("GB20B"));
+    assert_eq!(env.gpu.slug, "nvidia-gb10-gb20b-0xf0100");
+    assert_eq!(env.gpu.bios_version.as_deref(), Some("9a.0b.34.00.00"));
+    assert_eq!(env.gpu.gpu_type.as_deref(), Some("Discrete"));
+    assert_eq!(env.gpu.system_type.as_deref(), Some("Desktop"));
+    assert_eq!(env.gpu.pci_bus_id.as_deref(), Some("0000000F:01:00.0"));
+    assert_eq!(env.gpu.uuid.as_deref(), Some("GPU-bbc68b9e"));
+    assert!(env.captured_at.is_some());
+    assert!(env.captured_at_utc.is_some());
+    assert!(env.get_info.is_some());
+    assert!(env.doctor.is_some());
+    assert!(env.nvidia_smi.as_ref().is_some_and(|smi| smi.health.ok));
+    assert!(env.post_run_health.as_ref().is_some_and(|health| health.ok));
+    assert!(!env.identity_skipped);
+
+    let doctor = report
+        .doctor_interfaces
+        .as_ref()
+        .expect("doctor interfaces");
+    assert_eq!(doctor.rc, Some(0));
+    assert_eq!(doctor.entry_count, 1);
+    assert_eq!(doctor.resolved_count, 1);
+    assert_eq!(doctor.all_resolved, Some(json!(true)));
+    assert_eq!(
+        doctor.interface_version.as_ref().and_then(Value::as_str),
+        Some("r621_20 (driver 620.73.04)")
+    );
+
+    let file_name = outcome.json_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        file_name.starts_with("nvapi-compat-nvidia-gb10-gb20b-0xf0100-gb10-test-"),
+        "{file_name}"
+    );
+    assert!(file_name.ends_with(".json"));
+    assert!(outcome.json_path.is_file());
+    assert!(outcome.md_path.is_file());
+    assert_eq!(report.json_path, clean_path_display(&outcome.json_path));
+    assert_eq!(report.md_path, clean_path_display(&outcome.md_path));
+
+    let json_value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&outcome.json_path).unwrap()).unwrap();
+    let roundtrip: AuditReport = serde_json::from_value(json_value.clone()).unwrap();
+    assert_eq!(roundtrip, outcome.report);
+    let required_keys = [
+        "schema",
+        "generated_at",
+        "generated_at_utc",
+        "tag",
+        "run_status",
+        "abort_reason",
+        "exit_code",
+        "gpu_slug",
+        "runner",
+        "environment",
+        "doctor_interfaces",
+        "summary",
+        "probes",
+        "mutating_not_executed",
+        "xid_events",
+        "compare",
+        "json_path",
+        "md_path",
+    ];
+    for key in required_keys {
+        assert!(
+            json_value.get(key).is_some(),
+            "report JSON missing top-level key {key}"
+        );
+    }
+    assert_eq!(json_value["schema"], json!(SCHEMA_VERSION));
+    assert_eq!(json_value["run_status"], json!("COMPLETED"));
+    assert_eq!(json_value["tag"], json!("gb10 test"));
+    assert_eq!(json_value["compare"], Value::Null);
+    assert_eq!(
+        json_value["mutating_not_executed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        88
+    );
+    assert_eq!(json_value["probes"].as_array().unwrap().len(), 3);
+    assert_eq!(json_value["summary"]["verdict_counts"]["OK"], json!(3));
+    assert_eq!(json_value["summary"]["verdict_counts"]["NOT_RUN"], json!(0));
+
+    let markdown = std::fs::read_to_string(&outcome.md_path).unwrap();
+    assert!(markdown.contains("# NVAPI Compatibility Audit - NVIDIA GB10"));
+    assert!(markdown.contains("- Run status: **COMPLETED** (exit code 0)"));
+    assert!(markdown.contains("- Tag: `gb10 test`"));
+    assert!(markdown.contains("### meta (3 probes)"));
+    assert!(markdown.contains("| Doctor interfaces resolved | 1/1 |"));
+    assert!(markdown.contains("`diff-vbios <fixture_a> <fixture_b>`"));
+    assert!(markdown.contains("## Mutating catalog - NOT executed"));
+    assert!(markdown.contains("| Verdict OK | 3 |"));
+
+    let lines = outcome.output_lines();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0],
+        "[nvapi-compat] status=COMPLETED probes=3/3 OK=3 UNSUPPORTED=0 ERROR=0 \
+         TIMEOUT=0 EMPTY=0 SUSPICIOUS=0 ABORTED_XID=0 NOT_RUN=0"
+    );
+    assert!(lines[1].starts_with("[nvapi-compat] json: "));
+    assert!(lines[2].starts_with("[nvapi-compat] md:   "));
+
+    let calls = cli_calls.lock().unwrap().clone();
+    assert!(
+        calls.len() >= 5,
+        "expected identity + 3 probes, got {}",
+        calls.len()
+    );
+    for argv in &calls {
+        let command = command_of(argv);
+        assert!(
+            !is_mutating_command_name(command),
+            "mutating command {command}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--force" || arg.starts_with("--force="))
+        );
+    }
+    for keys in env_keys.lock().unwrap().iter() {
+        assert!(
+            keys.iter().all(|key| !key.starts_with("NVOC_")),
+            "NVOC_* leaked: {keys:?}"
+        );
+    }
+    assert_eq!(fixture_present.lock().unwrap().as_slice(), [true]);
+    let diff_record = &report.probes[2];
+    assert_eq!(diff_record.args.len(), 2);
+    for arg in &diff_record.args {
+        assert!(
+            !Path::new(arg).exists(),
+            "fixture should be cleaned up: {arg}"
+        );
+    }
+    assert_eq!(diff_record.catalog_args, ["{fixture_a}", "{fixture_b}"]);
+}
+
+#[test]
+fn run_skip_identity_uses_selector_slug_and_skips_identity_calls() {
+    let dir = TestDir::new("run-skip-id");
+    let mut options = meta_options(dir.path(), None);
+    options.skip_identity = true;
+    let cli_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls_clone = Arc::clone(&cli_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        cli_calls_clone
+            .lock()
+            .unwrap()
+            .push(command_of(argv).to_string());
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("skip identity run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.report.gpu_slug, "gpu-0xf0100");
+    assert_eq!(outcome.report.probes.len(), 3);
+    assert_eq!(
+        outcome.report.probes[0].status,
+        "all_resolved=true; 1/1 resolved"
+    );
+    assert!(outcome.report.doctor_interfaces.is_some());
+    assert!(outcome.report.environment.get_info.is_none());
+    assert!(outcome.report.environment.doctor.is_none());
+    assert!(outcome.report.environment.identity_skipped);
+    assert!(outcome.report.runner.skip_identity);
+    assert_eq!(
+        outcome.report.environment.gpu.name.as_deref(),
+        Some("NVIDIA GB10")
+    );
+    assert_eq!(
+        outcome.report.environment.gpu.gpu_id.as_deref(),
+        Some("0xF0100")
+    );
+    let calls = cli_calls.lock().unwrap().clone();
+    assert_eq!(calls, ["doctor", "list", "diff-vbios"]);
+    let file_name = outcome.json_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        file_name.starts_with("nvapi-compat-gpu-0xf0100-"),
+        "{file_name}"
+    );
+}
+
+#[test]
+fn run_with_compare_writes_diff_section_and_summary() {
+    let dir_a = TestDir::new("run-compare-a");
+    let dir_b = TestDir::new("run-compare-b");
+    let normal_exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        fake_cli_reply(argv)
+    });
+    let options_a = meta_options(dir_a.path(), Some("base"));
+    let deps_a = deps_with_journal(&normal_exec, true);
+    let outcome_a = run_with_deps(&options_a, &deps_a).expect("baseline run");
+    assert_eq!(outcome_a.exit_code, 0);
+
+    let mut baseline_value = serde_json::to_value(&outcome_a.report).unwrap();
+    let probes = baseline_value["probes"].as_array_mut().unwrap();
+    probes[0]["verdict"] = json!("SUSPICIOUS");
+    probes[0]["status"] = json!("old status");
+    probes[0]["verdict_reason"] = json!("old reason");
+    probes.push(json!({
+        "id": "gone.probe",
+        "command": "get-gone",
+        "verdict": "EMPTY",
+        "status": "empty",
+        "verdict_reason": "empty",
+    }));
+    let baseline_path = dir_a.path().join("baseline.json");
+    std::fs::write(
+        &baseline_path,
+        serde_json::to_string_pretty(&baseline_value).unwrap(),
+    )
+    .unwrap();
+
+    let mut options_b = meta_options(dir_b.path(), Some("next"));
+    options_b.compare = Some(baseline_path.clone());
+    let deps_b = deps_with_journal(&normal_exec, true);
+    let outcome_b = run_with_deps(&options_b, &deps_b).expect("compare run");
+    assert_eq!(outcome_b.exit_code, 0);
+    let comparison = outcome_b.report.compare.as_ref().expect("compare block");
+    assert_eq!(comparison.baseline.path, clean_path_display(&baseline_path));
+    assert_eq!(comparison.baseline.gpu_name, Some(json!("NVIDIA GB10")));
+    assert_eq!(comparison.baseline.codename, Some(json!("GB20B")));
+    assert_eq!(comparison.baseline.driver_version, Some(json!("620.73.04")));
+    assert_eq!(comparison.summary.baseline_probe_count, 4);
+    assert_eq!(comparison.summary.current_probe_count, 3);
+    assert_eq!(comparison.summary.compared, 3);
+    assert_eq!(comparison.summary.identical, 2);
+    assert_eq!(comparison.summary.changed, 1);
+    assert_eq!(comparison.summary.new_probes, 0);
+    assert_eq!(comparison.summary.missing_probes, 1);
+    assert_eq!(comparison.changes.len(), 1);
+    assert_eq!(comparison.changes[0].id, "meta.doctor");
+    assert_eq!(
+        comparison.changes[0].change,
+        "verdict SUSPICIOUS -> OK; status 'old status' -> 'all_resolved=true; 1/1 resolved'"
+    );
+    assert_eq!(comparison.missing_probes[0].id, "gone.probe");
+    let markdown = std::fs::read_to_string(&outcome_b.md_path).unwrap();
+    assert!(markdown.contains("## Diff vs baseline"));
+    assert!(markdown.contains("2 identical, 1 changed, 0 new, 1 missing"));
+    assert!(markdown.contains("| meta.doctor | `doctor` | SUSPICIOUS | OK |"));
+    assert!(markdown.contains("- Baseline probes not in current run: `gone.probe`"));
+}
+
+#[test]
+fn run_aborts_on_kernel_xid_after_probe() {
+    let dir = TestDir::new("run-xid");
+    let options = meta_options(dir.path(), Some("xid"));
+    let since_calls = Arc::new(AtomicUsize::new(0));
+    let since_calls_clone = Arc::clone(&since_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            if argv.iter().any(|arg| arg == "--since") {
+                let call = since_calls_clone.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    cmd_result("clean\n", 0, "")
+                } else {
+                    cmd_result(
+                        "NVRM: Xid (PCI:0000:01:00): 62, pid=123, name=nvoc-cli\n",
+                        0,
+                        "",
+                    )
+                }
+            } else {
+                cmd_result("baseline clean\n", 0, "")
+            }
+        } else {
+            fake_cli_reply(argv)
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("xid abort report");
+    assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    assert_eq!(outcome.exit_code, 3);
+    let reason = outcome.abort_reason.as_deref().unwrap();
+    assert!(reason.contains("after probe meta.doctor"), "{reason}");
+
+    let report = &outcome.report;
+    assert_eq!(report.probes.len(), 3);
+    assert_eq!(report.probes[0].id, "meta.doctor");
+    assert_eq!(report.probes[0].verdict, "ABORTED_XID");
+    assert_eq!(report.probes[0].rc, Some(0));
+    assert!(report.probes[0].xid_check.checked);
+    assert_eq!(
+        report.probes[0].xid_check.backend.as_deref(),
+        Some("journalctl")
+    );
+    assert_eq!(report.probes[0].xid_check.hits.len(), 1);
+    assert!(report.probes[0].xid_check.hits[0].contains("Xid"));
+    assert!(
+        report.probes[0]
+            .verdict_reason
+            .starts_with("Xid / PMU has halted / RESET_REQUIRED detected after probe:")
+    );
+    for record in &report.probes[1..] {
+        assert_eq!(record.verdict, "NOT_RUN");
+        assert_eq!(record.status, "not-run");
+        assert!(record.invocation.is_empty());
+        assert!(!record.xid_check.checked);
+        assert_eq!(record.error.as_deref(), Some(reason));
+    }
+    assert_eq!(report.xid_events.len(), 1);
+    assert_eq!(report.xid_events[0].phase, "probe");
+    assert_eq!(
+        report.xid_events[0].probe_id.as_deref(),
+        Some("meta.doctor")
+    );
+    assert_eq!(report.xid_events[0].source, "journalctl");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "journalctl 1: Xid hit after probe meta.doctor (1 lines)"
+    );
+    assert_eq!(report.summary.executed, 1);
+    assert_eq!(report.summary.not_run, 2);
+    assert_eq!(report.summary.verdict_counts.aborted_xid, 1);
+    assert_eq!(report.summary.verdict_counts.not_run, 2);
+    let markdown = std::fs::read_to_string(&outcome.md_path).unwrap();
+    assert!(markdown.contains("Run status: **ABORTED_XID** (exit code 3)"));
+    assert!(markdown.contains("Abort reason: Xid / PMU has halted"));
+}
+
+#[test]
+fn run_scans_cli_output_for_xid_when_kernel_guard_disabled() {
+    let dir = TestDir::new("run-cli-xid");
+    let mut options = meta_options(dir.path(), None);
+    options.no_xid_check = true;
+    let doctor_calls = Arc::new(AtomicUsize::new(0));
+    let doctor_calls_clone = Arc::clone(&doctor_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            panic!("journalctl must not be invoked when --no-xid-check is set");
+        }
+        if command_of(argv) == "doctor" {
+            let call = doctor_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return cmd_result(&doctor_payload(), 0, "");
+            }
+            return cmd_result(
+                "{\"ok\":true,\"results\":[{\"ok\":true,\"output\":{\"note\":\"NVRM: Xid (PCI:0000:01:00): 62\"}}]}",
+                0,
+                "",
+            );
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("cli xid abort");
+    assert_eq!(outcome.exit_code, 3);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    let record = &outcome.report.probes[0];
+    assert_eq!(record.verdict, "ABORTED_XID");
+    assert!(!record.xid_check.checked);
+    assert_eq!(record.xid_check.backend.as_deref(), Some("disabled"));
+    assert_eq!(record.xid_check.hits.len(), 1);
+    assert!(record.xid_check.hits[0].starts_with("cli_output: "));
+    assert_eq!(outcome.report.xid_events[0].source, "cli_output");
+    assert_eq!(outcome.report.probes[1].verdict, "NOT_RUN");
+    assert_eq!(
+        outcome.report.runner.xid_guard_summary,
+        "cli_output 1: Xid hit after probe meta.doctor (1 lines)"
+    );
+    assert_eq!(outcome.report.runner.xid_guard_backend, "disabled");
+}
+
+#[test]
+fn run_reports_unhealthy_gpu_and_guard_unavailable() {
+    let dir = TestDir::new("run-health");
+    let mut options = meta_options(dir.path(), None);
+    options.no_xid_check = true;
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+                cmd_result(
+                    "NVIDIA GB10, GPU-x, 620.73.04, vbios, pci, P8, 40, 20 W, 1",
+                    0,
+                    "",
+                )
+            } else {
+                cmd_result("GPU requires a reset", 0, "")
+            }
+        } else {
+            panic!("CLI must not be invoked on unhealthy GPU");
+        }
+    });
+    let deps = deps_with_journal(&exec, false);
+    let outcome = run_with_deps(&options, &deps).expect("unhealthy report");
+    assert_eq!(outcome.exit_code, EXIT_GPU_UNHEALTHY);
+    assert_eq!(outcome.run_status, "GPU_UNHEALTHY");
+    assert_eq!(
+        outcome.abort_reason.as_deref(),
+        Some("unhealthy marker: requires a reset")
+    );
+    assert_eq!(outcome.report.probes.len(), 3);
+    assert!(
+        outcome
+            .report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+    assert_eq!(outcome.report.summary.executed, 0);
+    assert_eq!(outcome.report.summary.not_run, 3);
+    assert!(outcome.json_path.is_file());
+    assert!(outcome.md_path.is_file());
+
+    let dir2 = TestDir::new("run-guard-unavailable");
+    let options2 = meta_options(dir2.path(), None);
+    let panic_exec = FakeExecutor::new(|_argv, _env| panic!("no process should run without guard"));
+    let deps2 = deps_with_journal(&panic_exec, false);
+    let outcome2 = run_with_deps(&options2, &deps2).expect("guard unavailable report");
+    assert_eq!(outcome2.exit_code, EXIT_PREFLIGHT);
+    assert_eq!(outcome2.run_status, "XID_GUARD_UNAVAILABLE");
+    let reason = outcome2.abort_reason.as_deref().unwrap();
+    assert!(reason.contains("cannot read kernel log"), "{reason}");
+    assert_eq!(outcome2.report.runner.xid_guard_backend, "unavailable");
+    assert!(
+        outcome2
+            .report
+            .runner
+            .xid_guard_summary
+            .starts_with("unavailable:")
+    );
+    assert_eq!(outcome2.report.probes.len(), 3);
+    assert!(
+        outcome2
+            .report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+    assert_eq!(outcome2.report.summary.not_run, 3);
+    assert_eq!(outcome2.report.gpu_slug, "gpu-0xf0100");
+    let file_name = outcome2.json_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        file_name.starts_with("nvapi-compat-gpu-0xf0100-"),
+        "{file_name}"
+    );
+    assert!(outcome2.json_path.is_file());
+    assert!(outcome2.md_path.is_file());
+}
+
+#[test]
+fn run_usage_and_baseline_errors_return_err_without_report() {
+    let dir = TestDir::new("run-errors");
+    let panic_exec = FakeExecutor::new(|_argv, _env| panic!("should not spawn"));
+
+    let mut bad_timeout = meta_options(dir.path(), None);
+    bad_timeout.timeout_s = 0.0;
+    let err = run_with_deps(&bad_timeout, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().contains("--timeout must be positive"));
+
+    let mut bad_family = meta_options(dir.path(), None);
+    bad_family.only_family = vec!["bogus".to_string()];
+    let err = run_with_deps(&bad_family, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert!(err.message().contains("invalid family 'bogus'"));
+
+    let mut missing_cli = meta_options(dir.path(), None);
+    missing_cli.cli = PathBuf::from("/definitely/not/a/real/nvoc-cli");
+    let err = run_with_deps(&missing_cli, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert!(
+        err.message()
+            .contains("CLI binary not found or not executable")
+    );
+
+    let mut missing_baseline = meta_options(dir.path(), None);
+    missing_baseline.compare = Some(dir.path().join("missing-baseline.json"));
+    let err = run_with_deps(&missing_baseline, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert!(err.message().contains("baseline file not found"));
+
+    let bad_baseline = dir.path().join("bad-baseline.json");
+    std::fs::write(&bad_baseline, "{\"schema\":\"x\"}").unwrap();
+    let mut invalid_baseline = meta_options(dir.path(), None);
+    invalid_baseline.compare = Some(bad_baseline);
+    let err = run_with_deps(&invalid_baseline, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert!(err.message().contains("missing probes[]"));
+
+    let out_file = dir.path().join("not-a-dir");
+    std::fs::write(&out_file, "file").unwrap();
+    let mut bad_out = meta_options(&out_file, None);
+    bad_out.out_dir = out_file;
+    let err = run_with_deps(&bad_out, &deps_with_journal(&panic_exec, false)).unwrap_err();
+    assert!(err.message().contains("cannot create output directory"));
+}
+
+#[test]
+fn numeric_sentinels_are_scoped_to_power_context_and_skip_indices() {
+    // VFE equation/mask indices legitimately contain 1001 — not a power
+    // sentinel. The VFE probe must stay clean.
+    let vfe = probe("voltage.get-vfe-tables");
+    let vfe_output = json!({
+        "equ_control": {
+            "entries": [{"index": 1001, "type_raw": 2, "dwords": [1, 2, 3]}],
+            "mask_bits": [1001],
+        },
+        "equ_info": {"entries": [{"index": 3}]},
+        "failed_tables": [],
+        "partial": false,
+    });
+    let checks = run_sanity_checks(vfe, &vfe_output, None);
+    assert!(checks.is_empty(), "{checks:?}");
+
+    // Power/watt fields (and power-family probes) still surface sentinels,
+    // including the watts form 1001 of the 1_001_000 mW marker.
+    let info = probe("info.get-info");
+    let checks = run_sanity_checks(info, &json!({"watt": 1001}), None);
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("unbounded sentinel")),
+        "{checks:?}"
+    );
+    let checks = run_sanity_checks(info, &json!({"index": 1001}), None);
+    assert!(checks.is_empty(), "{checks:?}");
+    let checks = run_sanity_checks(
+        probe("power.get-pwr-cur-info"),
+        &json!({"control": {"values": [5001000, 265000]}}),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("unbounded sentinel")),
+        "{checks:?}"
+    );
+}
+
+#[test]
+fn power_rail_mismatch_ignores_low_idle_draw() {
+    let status = probe("info.get-status");
+    // GB10 idle P8: 8.6 W across two rails vs 5.4 W NVML draw is not flagged.
+    let checks = run_sanity_checks(
+        status,
+        &json!({"power_rails_w": {"a": 0.8, "b": 7.8}, "power_draw_w": 5.4}),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    // At meaningful load (>10 W) the >1.5x mismatch still flags.
+    let checks = run_sanity_checks(
+        status,
+        &json!({"power_rails_w": {"a": 20.0, "b": 20.0}, "power_draw_w": 18.0}),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("power_rails_w sum 40.00 W")),
+        "{checks:?}"
+    );
+}
+
+#[test]
+fn explicit_reason_turns_supported_false_refusals_clean() {
+    let legacy = probe("voltage.get-legacy-gpc-rail-volt-range");
+    let record = evaluate(
+        legacy,
+        &run_result(
+            json!({
+                "ranges": [],
+                "supported": false,
+                "reason": "Pstates20 baseVoltage exposes no Core/GPC entries on GB10",
+            }),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert!(
+        record
+            .verdict_reason
+            .contains("Pstates20 baseVoltage exposes no Core/GPC"),
+        "{}",
+        record.verdict_reason
+    );
+
+    let domain = probe("vfp.freq-domain-status-domain0");
+    let record = evaluate(
+        domain,
+        &run_result(
+            json!({
+                "supported": false,
+                "domain_bit": 0,
+                "reason": "counter-based MEASURE_FREQ is blocked on GB10",
+            }),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "UNSUPPORTED");
+    assert!(
+        record
+            .verdict_reason
+            .contains("counter-based MEASURE_FREQ is blocked"),
+        "{}",
+        record.verdict_reason
+    );
+}

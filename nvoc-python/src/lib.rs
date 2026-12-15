@@ -1166,15 +1166,28 @@ fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
     // 0x7F7F4600 — thermal/power/AC-battery/API/insufficient-power). Raw
     // bitset plus decoded names, mirroring the `perf` block above; the
     // dashboard can now show WHY the GPU is below peak, not just that it is.
-    {
-        let bits = status.performance_decrease.bits();
-        map.insert(
-            "perf_decrease".into(),
-            value_object([
-                ("raw", u64_value(bits as u64)),
-                ("flags", text_array_value(decode_perf_decrease_flags(bits))),
-            ]),
-        );
+    match status.performance_decrease {
+        Some(reasons) => {
+            let bits = reasons.bits();
+            map.insert(
+                "perf_decrease".into(),
+                value_object([
+                    ("available", bool_value(true)),
+                    ("raw", u64_value(bits as u64)),
+                    ("flags", text_array_value(decode_perf_decrease_flags(bits))),
+                ]),
+            );
+        }
+        None => {
+            map.insert(
+                "perf_decrease".into(),
+                value_object([
+                    ("available", bool_value(false)),
+                    ("raw", Value::Null),
+                    ("flags", Value::Null),
+                ]),
+            );
+        }
     }
 
     // Power topology (`ClientPowerTopologyGetStatus` 0xEDCF624E): per-channel
@@ -1671,6 +1684,21 @@ fn normalize_tdp_temp_limits(target: &GpuTarget<'_>) -> PyResultValue {
             limits
                 .max_temp
                 .map(|v| u64_value(v.0 as u64))
+                .unwrap_or(Value::Null),
+        ),
+        ("supported", bool_value(limits.temp_limit_supported)),
+        (
+            "source",
+            limits
+                .temp_limit_source
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "reason",
+            limits
+                .temp_limit_reason
+                .map(Value::from)
                 .unwrap_or(Value::Null),
         ),
     ]))
@@ -2185,7 +2213,13 @@ fn query_tdp_temp_limits(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
 }
 
 #[pyfunction]
-fn probe_voltage_limits(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (gpu, experimental = false))]
+fn probe_voltage_limits(py: Python<'_>, gpu: &str, experimental: bool) -> PyResult<Py<PyAny>> {
+    if !experimental {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "probe_voltage_limits is a MUTATING VFP/voltage probe (resets VFP, sets voltage boost, writes VFP locks); pass experimental=True to opt in. GB10/GB20B integrated SoCs are refused unconditionally.",
+        ));
+    }
     let value = with_target(gpu, "nvapi", normalize_voltage_limits)?;
     py_value(py, &value)
 }
@@ -2359,7 +2393,22 @@ fn query_tgp_watt_range(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
         Ok(match info {
             None => Value::Null,
             Some(r) => value_object([
-                ("policy_index", Value::from(r.policy_index)),
+                (
+                    "policy_index",
+                    if r.policy_index_known {
+                        u64_value(r.policy_index as u64)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                ("policy_index_known", Value::from(r.policy_index_known)),
+                ("policy_index_source", text(r.policy_index_source)),
+                (
+                    "raw_row_offset",
+                    r.raw_row_offset
+                        .map(|offset| u64_value(offset as u64))
+                        .unwrap_or(Value::Null),
+                ),
                 (
                     "min_watt",
                     r.min_watt.map(Value::from).unwrap_or(Value::Null),
@@ -2372,6 +2421,7 @@ fn query_tgp_watt_range(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                     "max_watt",
                     r.max_watt.map(Value::from).unwrap_or(Value::Null),
                 ),
+                ("unbounded", Value::from(r.unbounded)),
             ]),
         })
     })?;
@@ -2443,13 +2493,7 @@ fn reset_tgp_watt(py: Python<'_>, gpu: &str, policy_index: Option<usize>) -> PyR
             inventory_cache.entry(BackendSet::Nvapi)?
         };
         let target = selected_target(&inventory.0, gpu)?;
-        run(
-            &target,
-            ResetNvapiTgpWatt {
-                policy_index: policy_index.or(Some(2)),
-            },
-        )
-        .map_err(to_py_err)?;
+        run(&target, ResetNvapiTgpWatt { policy_index }).map_err(to_py_err)?;
         Ok(())
     })
 }
@@ -2500,7 +2544,22 @@ fn query_power_ceiling(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
         Ok(match info {
             None => Value::Null,
             Some(c) => value_object([
-                ("policy_index", Value::from(c.policy_index as u64)),
+                (
+                    "policy_index",
+                    if c.policy_index_known {
+                        u64_value(c.policy_index as u64)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                ("policy_index_known", Value::from(c.policy_index_known)),
+                ("policy_index_source", text(c.policy_index_source)),
+                (
+                    "raw_row_offset",
+                    c.raw_row_offset
+                        .map(|offset| u64_value(offset as u64))
+                        .unwrap_or(Value::Null),
+                ),
                 (
                     "default_watt",
                     c.default_watt.map(Value::from).unwrap_or(Value::Null),
@@ -2517,6 +2576,7 @@ fn query_power_ceiling(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                     "ceiling_watt",
                     c.ceiling_watt.map(Value::from).unwrap_or(Value::Null),
                 ),
+                ("unbounded", Value::from(c.unbounded)),
             ]),
         })
     })?;
@@ -2770,6 +2830,14 @@ fn query_adc_devices(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 fn nvapi_doctor(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let report = nvoc_core::nvapi_doctor_report();
+    let opt_text = |value: &Option<String>| match value {
+        Some(v) => text(v),
+        None => Value::Null,
+    };
+    let opt_static_text = |value: Option<&'static str>| match value {
+        Some(v) => text(v),
+        None => Value::Null,
+    };
     let entries = report
         .entries
         .iter()
@@ -2778,30 +2846,77 @@ fn nvapi_doctor(py: Python<'_>) -> PyResult<Py<PyAny>> {
                 ("name", text(e.name)),
                 ("id", text(format!("0x{:08X}", e.id))),
                 ("resolved", Value::from(e.resolved)),
+                ("family", text(e.family)),
+                ("classification", text(e.classification.as_str())),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let summary = &report.matrix_summary;
+    let matrix_summary = value_object([
+        ("total", u64_value(summary.total as u64)),
+        ("resolved", u64_value(summary.resolved as u64)),
+        ("wrapped", u64_value(summary.wrapped as u64)),
+        ("unwrapped", u64_value(summary.unwrapped as u64)),
+        ("linux_absent", u64_value(summary.linux_absent as u64)),
+        ("shim_total", u64_value(summary.shim_total as u64)),
+        ("shim_resolved", u64_value(summary.shim_resolved as u64)),
+        (
+            "linux_absent_resolved",
+            u64_value(summary.linux_absent_resolved as u64),
+        ),
+        (
+            "unexpected_missing",
+            text_array_value(summary.unexpected_missing.clone()),
+        ),
+        (
+            "unexpected_present",
+            text_array_value(summary.unexpected_present.clone()),
+        ),
+    ]);
+    let matrix = report
+        .matrix
+        .iter()
+        .map(|e| {
+            value_object([
+                ("name", text(e.name)),
+                ("id", text(format!("0x{:08X}", e.id))),
+                ("family", text(e.family)),
+                ("classification", text(e.classification.as_str())),
+                ("resolved", Value::from(e.resolved)),
+                ("curated", Value::from(e.curated)),
             ])
         })
         .collect::<Vec<_>>();
     let value = value_object([
+        ("interface_version", opt_text(&report.interface_version)),
         (
-            "interface_version",
-            match &report.interface_version {
-                Some(v) => text(v),
-                None => Value::Null,
-            },
+            "interface_version_source",
+            opt_static_text(report.interface_version_source),
         ),
         (
-            "load_error",
-            match &report.load_error {
-                Some(v) => text(v),
-                None => Value::Null,
-            },
+            "interface_version_warning",
+            opt_text(&report.interface_version_warning),
         ),
+        ("driver_version", opt_text(&report.driver_version)),
+        ("build_branch", opt_text(&report.build_branch)),
+        ("load_error", opt_text(&report.load_error)),
         ("all_resolved", Value::from(report.all_resolved())),
+        (
+            "all_expected_resolved",
+            Value::from(report.all_expected_resolved()),
+        ),
+        ("matrix_drift", Value::from(report.matrix_drift())),
         (
             "missing",
             Value::Array(report.missing().into_iter().map(text).collect()),
         ),
+        (
+            "expected_missing",
+            Value::Array(report.expected_missing().into_iter().map(text).collect()),
+        ),
         ("entries", Value::Array(entries)),
+        ("matrix_summary", matrix_summary),
+        ("matrix", Value::Array(matrix)),
     ]);
     py_value(py, &value)
 }

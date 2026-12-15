@@ -454,8 +454,10 @@ fn restore_memory_vfp(gpu: &Gpu, vfp: &BTreeMap<usize, KilohertzDelta>) -> Resul
 }
 
 /// 将所有 pstate 的 Core baseVoltage delta 清零（适用于 Maxwell / 9 系及更早）。
-/// 遍历驱动报告的全部 pstate，对每个含有可编辑 Core baseVoltage 的条目发起单独写入，
-/// 单个 pstate 失败时打印警告并继续，不中断其他 pstate 的清零。
+/// 对每个含有可编辑 Core baseVoltage 的 pstate 发起单独写入；写入错误立即传播
+/// （不再 `let _ = status`），随后重新读取 P-States 校验每个目标 delta 已归零。
+/// 没有任何可编辑 Core baseVoltage 条目的 GPU（如 GB10/SoC）返回明确的
+/// unsupported/no-op 错误，绝不假装 `applied:true`。
 #[allow(clippy::field_reassign_with_default)] // struct literal form fails: NV_GPU_PERF_PSTATES20_INFO V1/V2 type alias mismatch
 pub fn reset_all_pstate_base_voltages(gpu: &Gpu) -> Result<(), Error> {
     use ::nvapi::sys::gpu::pstate as sys_pstate;
@@ -465,23 +467,33 @@ pub fn reset_all_pstate_base_voltages(gpu: &Gpu) -> Result<(), Error> {
         .pstates()
         .map_err(|e| Error::from(format!("Failed to read pstates: {:?}", e)))?;
 
+    let mut editable_targets = Vec::new();
     for ps in &pstates.pstates {
-        // 找到 Core 域的 baseVoltage 条目
         let base_volt = match ps
             .base_voltages
             .iter()
             .find(|v| v.voltage_domain == VoltageDomain::Core)
         {
-            Some(v) => v,
-            None => continue, // 该 pstate 无 Core 电压条目，跳过
+            Some(v) if v.editable => v,
+            _ => continue,
         };
+        editable_targets.push((ps.id, base_volt.voltage.0, base_volt.voltage_delta.range));
+    }
 
-        if !base_volt.editable {
-            continue; // 不可编辑，跳过
-        }
+    if editable_targets.is_empty() {
+        let roster: Vec<String> = pstates
+            .pstates
+            .iter()
+            .map(|p| format!("{:?}", p.id))
+            .collect();
+        return Err(Error::Custom(format!(
+            "no editable Core baseVoltage entries on this GPU (P-States: [{}]) — \
+             SetPstates20 base-voltage reset is unsupported/no-op here (e.g. GB10/SoC)",
+            roster.join(", ")
+        )));
+    }
 
-        let range = base_volt.voltage_delta.range;
-
+    for (pstate, volt_uv, range) in &editable_targets {
         // 构造单 pstate 写入结构
         let mut info = sys_pstate::NV_GPU_PERF_PSTATES20_INFO::default();
         info.bIsEditable = ::nvapi::sys::types::BoolU32::from(true);
@@ -491,13 +503,13 @@ pub fn reset_all_pstate_base_voltages(gpu: &Gpu) -> Result<(), Error> {
 
         {
             let pe = &mut info.pstates[0];
-            pe.pstateId = ps.id.value();
+            pe.pstateId = pstate.value();
             pe.bIsEditable = ::nvapi::sys::types::BoolU32::from(true);
 
             let ve = &mut pe.baseVoltages[0];
             ve.domainId = VoltageDomain::Core.value();
             ve.bIsEditable = ::nvapi::sys::types::BoolU32::from(true);
-            ve.volt_uV = base_volt.voltage.0;
+            ve.volt_uV = *volt_uv;
             ve.voltDelta_uV.value = 0; // 清零
             ve.voltDelta_uV.min = range.min.0;
             ve.voltDelta_uV.max = range.max.0;
@@ -506,10 +518,47 @@ pub fn reset_all_pstate_base_voltages(gpu: &Gpu) -> Result<(), Error> {
         let status = unsafe {
             sys_pstate::undocumented::NvAPI_GPU_SetPstates20(*gpu.inner().handle(), &info)
         };
-
-        let _ = status;
+        if status != 0 {
+            return Err(Error::Custom(format!(
+                "NvAPI_GPU_SetPstates20 failed for {:?} while resetting Core baseVoltage: {} (raw {})",
+                pstate,
+                super::operation::nvapi_status_name(status),
+                status
+            )));
+        }
     }
 
+    // Readback: every target P-State must now report delta 0. A driver that
+    // accepted SET but silently kept the delta is reported as a failure.
+    let after = gpu
+        .inner()
+        .pstates()
+        .map_err(|e| Error::from(format!("Failed to read back pstates after reset: {:?}", e)))?;
+    let mut mismatches = Vec::new();
+    for (pstate, _, _) in &editable_targets {
+        let delta = after
+            .pstates
+            .iter()
+            .find(|p| p.id == *pstate)
+            .and_then(|p| {
+                p.base_voltages
+                    .iter()
+                    .find(|v| v.voltage_domain == VoltageDomain::Core)
+            })
+            .map(|v| v.voltage_delta.value.0);
+        if delta != Some(0) {
+            mismatches.push(format!(
+                "{:?}: readback delta {:?} (expected Some(0))",
+                pstate, delta
+            ));
+        }
+    }
+    if !mismatches.is_empty() {
+        return Err(Error::Custom(format!(
+            "SetPstates20 base-voltage reset did not retain zero delta: {}",
+            mismatches.join("; ")
+        )));
+    }
     Ok(())
 }
 
@@ -718,6 +767,20 @@ pub fn set_nvapi_pstate_lock(
 
     let min_target_mem_clock_mhz = low_perf_entry.3;
     let max_target_mem_clock_mhz = high_perf_entry.4;
+    if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
+        return Err(Error::Custom(format!(
+            "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
+             (unified-memory / GB10 SoC or NVML memory reporting N/A) — refusing to derive a \
+             spurious 0-{margin} MHz memory lock; use an explicit locked-memory-clock window instead",
+            margin = NVAPI_PSTATE_LOCK_MARGIN_MHZ
+        )));
+    }
+    if max_target_mem_clock_mhz == 0 || max_target_mem_clock_mhz < min_target_mem_clock_mhz {
+        return Err(Error::Custom(format!(
+            "memory P-State clock range for {range_label} on GPU {gpu_id} is invalid \
+             (min={min_target_mem_clock_mhz} MHz, max={max_target_mem_clock_mhz} MHz) — refusing to derive a memory lock"
+        )));
+    }
     let min_lock_mhz = min_target_mem_clock_mhz.saturating_sub(NVAPI_PSTATE_LOCK_MARGIN_MHZ);
     let max_lock_mhz = max_target_mem_clock_mhz.saturating_add(NVAPI_PSTATE_LOCK_MARGIN_MHZ);
 
@@ -872,23 +935,26 @@ pub fn reset_vfp_deltas(gpu: &Gpu, domain: VfpResetDomain) -> Result<(), Error> 
             .is_ok()
     };
 
+    // Track per-domain fast-path success. We return Ok only once EVERY
+    // requested domain is verified; any requested domain whose fast path
+    // failed or was skipped falls through to the per-point VFP reset below.
+    let mut graphics_verified = false;
+    let mut memory_verified = false;
+
     if is_legacy {
-        let mut any_ok = false;
-        if reset_graphics && try_set_p0(ClockDomain::Graphics) {
-            any_ok = true;
+        if reset_graphics {
+            graphics_verified = try_set_p0(ClockDomain::Graphics);
         }
-        if reset_memory && try_set_p0(ClockDomain::Memory) {
-            any_ok = true;
-        }
-        if any_ok {
-            return Ok(());
+        if reset_memory {
+            memory_verified = try_set_p0(ClockDomain::Memory);
         }
     }
 
     // 快速路径：通过 set_pstates 分别清零 Graphics 和 Memory 的 P0 偏置
-    // 等价于命令行 `set OC -p P0`，速度远快于逐点 VFP 循环
-    // 两者独立容错，TDR 恢复期间单项失败不阻断另一项的重置
-    let graphics_ok = if reset_graphics {
+    // 等价于命令行 `set OC -p P0`，速度远快于逐点 VFP 循环。
+    // 每个域独立尝试，但只有所有请求域都成功才返回 Ok（否则未验证的域走
+    // 逐点保底路径，不能因为另一个域成功就掩盖失败）。
+    if reset_graphics && !graphics_verified {
         // Backup memory VFP before touching Graphics P0 because some drivers
         // rewrite Memory VFP / default-frequency entries when Graphics P0 is modified.
         let mem_backup = capture_memory_vfp(gpu)?;
@@ -898,64 +964,59 @@ pub fn reset_vfp_deltas(gpu: &Gpu, domain: VfpResetDomain) -> Result<(), Error> 
                 .iter()
                 .cloned(),
         );
-        if let Err(e) = &r {
-            let _ = e;
-        }
-        let ok = r.is_ok();
+        graphics_verified = r.is_ok();
 
         if let Some(mem) = mem_backup {
-            // Best-effort restore of memory VFP; if this fails, the slow path
-            // below (per-point reset) will still run, so ignore errors here.
-            let _ = restore_memory_vfp(gpu, &mem);
+            // Restoring the memory VFP snapshot is part of the reset contract:
+            // touching Graphics P0 can rewrite Memory VFP, and a restore
+            // failure must surface (it cannot be hidden by the graphics success
+            // or retried by the slow path — that path only clears requested
+            // domain deltas, it does not rebuild the prior memory curve).
+            restore_memory_vfp(gpu, &mem).map_err(|e| {
+                Error::Custom(format!(
+                    "graphics P0 VFP reset triggered a memory-VFP rewrite and restoring the memory VFP snapshot failed: {e}"
+                ))
+            })?;
         }
+    }
 
-        ok
-    } else {
-        false
-    };
-
-    let memory_ok = if reset_memory {
+    if reset_memory && !memory_verified {
         let r = gpu.inner().set_pstates(
             [(PState::P0, ClockDomain::Memory, KilohertzDelta(0))]
                 .iter()
                 .cloned(),
         );
-        if let Err(e) = &r {
-            let _ = e;
-        }
-        r.is_ok()
-    } else {
-        false
-    };
+        memory_verified = r.is_ok();
+    }
 
-    if graphics_ok || memory_ok {
+    let all_verified = (!reset_graphics || graphics_verified) && (!reset_memory || memory_verified);
+    if all_verified {
         return Ok(());
     }
 
-    // 保底路径：逐点清零 VFP 曲线
+    // 保底路径：对快速路径未能验证的请求域逐点清零 VFP 曲线。已验证的域不再
+    // 重复写入；所有未验证域必须成功，否则错误向上传播（Ok 仅代表全部请求域
+    // 最终确认成功）。
+    let reset_graphics_points = reset_graphics && !graphics_verified;
+    let reset_memory_points = reset_memory && !memory_verified;
     let point_range: usize = gpu_type
         .as_ref()
         .map(|t| t.vfp_point_range())
         .unwrap_or(126);
 
     for point in 0..=point_range {
-        match domain {
-            VfpResetDomain::All => {
-                gpu.set_vfp(
-                    iter::once((point, KilohertzDelta(0))),
-                    iter::once((point, KilohertzDelta(0))),
-                )
-                .map_err(Error::from)?;
-            }
-            VfpResetDomain::Core => {
-                gpu.set_vfp(iter::once((point, KilohertzDelta(0))), iter::empty())
-                    .map_err(Error::from)?;
-            }
-            VfpResetDomain::Memory => {
-                gpu.set_vfp(iter::empty(), iter::once((point, KilohertzDelta(0))))
-                    .map_err(Error::from)?;
-            }
-        }
+        let graphics_points: Vec<(usize, KilohertzDelta)> = if reset_graphics_points {
+            vec![(point, KilohertzDelta(0))]
+        } else {
+            Vec::new()
+        };
+        let memory_points: Vec<(usize, KilohertzDelta)> = if reset_memory_points {
+            vec![(point, KilohertzDelta(0))]
+        } else {
+            Vec::new()
+        };
+        gpu.set_vfp(graphics_points.into_iter(), memory_points.into_iter())
+            .map_err(Error::from)?;
     }
     Ok(())
 }
@@ -1171,21 +1232,36 @@ pub fn handle_test_voltage_limits(
     let mut vfp_strict_inc_flag = 0;
     let mut margin_threshold_check = 0;
 
+    // SAFETY G70/F70: this probe mutates VFP locks and voltage boost.
+    // Refuse on GB10/GB20B integrated SoCs before ANY write, and validate
+    // ALL selected GPUs up front so a mixed desktop+SoC selection cannot
+    // mutate the first GPU before a later GPU triggers the refusal.
+    let mut classified = Vec::with_capacity(gpus.len());
     for gpu in gpus {
-        core_reset_vfp(gpu)?;
-
         let info = gpu.info()?;
         let gpu_type = fetch_gpu_type(&info);
+        if super::gpu_type::is_gb10_soc_identity(&info.name, &info.codename)
+            || matches!(gpu_type, Ok(GpuType::Gb10Soc))
+        {
+            return Err(Error::Custom(
+                "refused: probe-voltage-limits mutates VFP locks/voltage boost and is not qualified on GB10/GB20B integrated SoC"
+                    .into(),
+            ));
+        }
+        classified.push(gpu_type);
+    }
 
-        // 桌面端先拉满 voltage boost 再探测电压界限；移动端与未识别型号
-        // 跳过（原为 name.contains("Laptop"/"Device") 的自发启发式，现统一
-        // 走 gpu_type 判定）。
+    for (gpu, gpu_type) in gpus.iter().zip(classified) {
+        core_reset_vfp(gpu)?;
+
+        // 桌面端先拉满 voltage boost 再探测电压界限；移动端、Blackwell
+        // (non-GB, guarded refusal) 与未识别型号跳过。
         let skip_boost_max = match gpu_type {
-            Ok(ref t) => t.is_mobile() || t.is_unknown(),
+            Ok(ref t) => t.is_mobile() || t.is_unknown() || t.is_blackwell(),
             Err(_) => true,
         };
         if !skip_boost_max {
-            let _ = gpu.set_voltage_boost(Percentage(100));
+            gpu.set_voltage_boost(Percentage(100))?;
         }
 
         if let Ok(ref t) = gpu_type {
@@ -1298,6 +1374,26 @@ pub fn handle_test_voltage_limits(
     ))
 }
 
+/// Pair each documented thermal-policy limit with the sensor at the same
+/// positional index when one exists. The limits are the authoritative list:
+/// a shorter/empty `GetThermalSettings` sensor table must never drop them
+/// (F87's zip bug). Kept as an iterator so callers can retain optional sensor
+/// context/error visibility without tying the two arrays' lengths together.
+fn sensor_limits_with_optional_sensor<'a>(
+    sensors: &'a [::nvapi::hi::SensorDesc],
+    sensor_limits: &'a [::nvapi::hi::SensorLimit],
+) -> impl Iterator<
+    Item = (
+        Option<&'a ::nvapi::hi::SensorDesc>,
+        &'a ::nvapi::hi::SensorLimit,
+    ),
+> {
+    sensor_limits
+        .iter()
+        .enumerate()
+        .map(move |(idx, limit)| (sensors.get(idx), limit))
+}
+
 pub fn get_gpu_tdp_temp_limit(
     gpus: &[&Gpu],
     mut print_separator: impl FnMut(),
@@ -1324,20 +1420,16 @@ pub fn get_gpu_tdp_temp_limit(
             print_separator();
         }
 
-        //temp limit readout
-        for (_sensor, limit) in info.sensors.iter().zip(
-            info.sensor_limits
-                .iter()
-                .map(Some)
-                .chain(iter::repeat(None)),
-        ) {
-            if let Some(limit) = limit {
-                min_temp_lim = Some(limit.range.min);
-                max_temp_lim = Some(limit.range.max);
-                default_temp_lim = Some(limit.default);
-                if let Some(pff) = &limit.throttle_curve {
-                    current_pff_curve = Some(pff.clone());
-                }
+        //temp limit readout — iterate sensor_limits independently; the
+        // optional sensor is paired by position when present, never required.
+        for (_sensor, limit) in
+            sensor_limits_with_optional_sensor(&info.sensors, &info.sensor_limits)
+        {
+            min_temp_lim = Some(limit.range.min);
+            max_temp_lim = Some(limit.range.max);
+            default_temp_lim = Some(limit.default);
+            if let Some(pff) = &limit.throttle_curve {
+                current_pff_curve = Some(pff.clone());
             }
         }
     }
@@ -1470,4 +1562,67 @@ pub fn set_legacy_clocks_nvapi(gpu: &Gpu, core_mhz: u32, mem_mhz: u32) -> Result
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod temp_limit_iter_tests {
+    use super::sensor_limits_with_optional_sensor;
+    use ::nvapi::hi::{Celsius, Range, SensorDesc, SensorLimit, ThermalController, ThermalTarget};
+
+    fn limit(min: i32, max: i32, default: i32) -> SensorLimit {
+        SensorLimit {
+            range: Range {
+                min: Celsius(min),
+                max: Celsius(max),
+            },
+            default: Celsius(default),
+            flags: 0,
+            throttle_curve: None,
+        }
+    }
+
+    fn sensor(target: ThermalTarget) -> SensorDesc {
+        SensorDesc {
+            controller: ThermalController::GpuInternal,
+            target,
+            range: Range {
+                min: Celsius(-40),
+                max: Celsius(150),
+            },
+            channel_num: None,
+            channel_type: None,
+            offset_sw: None,
+            offset_hw: None,
+            scaling: None,
+            same_sensor_as: None,
+        }
+    }
+
+    #[test]
+    fn sensor_limits_survive_empty_or_shorter_sensor_table() {
+        let limits = [limit(65, 91, 83), limit(70, 95, 87)];
+
+        // Empty sensors: all documented limits are still yielded.
+        let empty: Vec<_> = sensor_limits_with_optional_sensor(&[], &limits).collect();
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|(s, _)| s.is_none()));
+        assert_eq!(empty[0].1.range.min, Celsius(65));
+        assert_eq!(empty[1].1.default, Celsius(87));
+
+        // One sensor but two limits: the second survives without pairing.
+        let sensors = [sensor(ThermalTarget::Gpu)];
+        let paired: Vec<_> = sensor_limits_with_optional_sensor(&sensors, &limits).collect();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].0.map(|s| s.target), Some(ThermalTarget::Gpu));
+        assert!(paired[1].0.is_none());
+        assert_eq!(paired[1].1.range.max, Celsius(95));
+
+        // More sensors than limits: array length is limit-driven.
+        let many_sensors = [sensor(ThermalTarget::Gpu), sensor(ThermalTarget::Gpu)];
+        let short_limits = [limit(65, 91, 83)];
+        let out: Vec<_> =
+            sensor_limits_with_optional_sensor(&many_sensors, &short_limits).collect();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].0.is_some());
+    }
 }

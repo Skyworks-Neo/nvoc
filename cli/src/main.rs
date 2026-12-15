@@ -53,6 +53,9 @@ fn cli_main() {
             println!("{}", run.rendered);
             exit(run.exit_code);
         }
+        Err(err) if err.print_clap() => {
+            exit(err.exit_code());
+        }
         Err(err) => {
             eprintln!(
                 "{}",

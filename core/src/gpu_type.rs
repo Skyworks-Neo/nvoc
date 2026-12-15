@@ -16,6 +16,11 @@ use crate::{ClkVfDomainHint, ClkVfPointsPrivate, ClkVfSegmentKind};
 pub enum GpuType {
     Mobile50Series,
     Desktop50Series,
+    /// Integrated SoC Blackwell (GB10 / GB20B — NVIDIA DGX Spark class).
+    /// NOT a discrete 50-series card: carries unified memory and a fragile
+    /// PMU (counter-measure paths are forbidden; write surfaces are guarded
+    /// by nvapi-rs fail-closed gates).
+    Gb10Soc,
     Mobile40Series,
     Desktop40Series,
     Mobile30Series,
@@ -62,6 +67,7 @@ impl fmt::Display for GpuType {
         match self {
             GpuType::Mobile50Series => write!(f, "50 series mobile detected"),
             GpuType::Desktop50Series => write!(f, "50 series desktop detected"),
+            GpuType::Gb10Soc => write!(f, "GB10/GB20B integrated SoC detected"),
             GpuType::Mobile40Series => write!(f, "40 series mobile detected"),
             GpuType::Desktop40Series => write!(f, "40 series desktop detected"),
             GpuType::Mobile30Series => write!(f, "30 series mobile detected"),
@@ -143,6 +149,13 @@ pub fn detect_gpu_type(gpu_name: &str, codename: &str) -> GpuType {
         || combined.contains("P100")
         || combined.contains("L40")
         || combined.contains("L4");
+
+    // GB10 / GB20B is an integrated Grace-Blackwell SoC, not a discrete
+    // GeForce GB20x part. Detect it before the generic GB* family branch so
+    // SoC-specific safety gates (counter-measure batch, identity) apply.
+    if is_gb10_soc_identity(gpu_name, codename) {
+        return GpuType::Gb10Soc;
+    }
 
     // Chip family: CODENAME prefix only (see the doc comment above).
     if codename.starts_with("GB") {
@@ -246,6 +259,19 @@ pub fn detect_gpu_type(gpu_name: &str, codename: &str) -> GpuType {
     }
 }
 
+/// Exact-token GB10 / GB20B integrated-SoC identity detector (mirrors the
+/// nvapi-rs `full_name_is_gb10_token` rule: `GB100`/`GB102`/`GB10B` do not
+/// match). `codename` is the driver short name (`GB20B` live on GB10).
+pub fn is_gb10_soc_identity(gpu_name: &str, codename: &str) -> bool {
+    let codename = codename.trim();
+    if codename.eq_ignore_ascii_case("GB20B") {
+        return true;
+    }
+    gpu_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case("GB10"))
+}
+
 /// 从 `GpuInfo` 获取 GPU 世代类型
 pub fn fetch_gpu_type(info: &GpuInfo) -> Result<GpuType, Error> {
     Ok(detect_gpu_type(&info.name, &info.codename))
@@ -292,7 +318,12 @@ fn derive_identity_gaps(
 ) -> (::nvapi::GpuType, ::nvapi::Foundry, ::nvapi::SystemType) {
     use ::nvapi::{Foundry, GpuType as NvGpuType, SystemType};
 
-    let gpu_type = if gpu_type == NvGpuType::Unknown {
+    let gb10_soc = is_gb10_soc_identity(name, codename);
+    let gpu_type = if gb10_soc {
+        // Grace-Blackwell GB10 is an integrated SoC, never a discrete GPU —
+        // force the truthful value even if a backend/table reported Discrete.
+        NvGpuType::Integrated
+    } else if gpu_type == NvGpuType::Unknown {
         NvGpuType::Discrete
     } else {
         gpu_type
@@ -304,7 +335,12 @@ fn derive_identity_gaps(
         foundry
     };
 
-    let system_type = if system_type == SystemType::Unknown {
+    let system_type = if gb10_soc {
+        // NVAPI only models Laptop/Desktop; do not fabricate Desktop (or
+        // trust a Desktop default) for an integrated SoC with no chassis
+        // semantics.
+        SystemType::Unknown
+    } else if system_type == SystemType::Unknown {
         let combined = format!("{name}{codename}");
         if combined.contains("Laptop") || combined.contains("Notebook") {
             SystemType::Laptop
@@ -607,6 +643,19 @@ impl GpuType {
                 testing_step: 3,
                 freq_step_exp_core: 3,
             },
+            GpuType::Gb10Soc => GpuOcParams {
+                // Integrated SoC: conservative/unknown-class scan params;
+                // not a desktop 50-series OC target.
+                minimum_delta_core_freq_step: 15000,
+                core_oc_safe_limit: 300000,
+                init_core_oc_value: 0,
+                safe_elasticity_per_cycle: 50000,
+                fluctuation_coefficient: 2,
+                is_50_series: false,
+                wakeup_load_needed: false,
+                testing_step: 3,
+                freq_step_exp_core: 3,
+            },
             GpuType::Unknown => GpuOcParams {
                 minimum_delta_core_freq_step: 15000,
                 core_oc_safe_limit: 300000,
@@ -720,6 +769,7 @@ impl GpuType {
             self,
             GpuType::Mobile50Series
                 | GpuType::Desktop50Series
+                | GpuType::Gb10Soc
                 | GpuType::WorkstationBlackwell
                 | GpuType::ServerBlackwell
         )
@@ -1318,11 +1368,17 @@ impl FabricTree {
     ///
     /// A table whose ext slots do not come back decoded (Blackwell today —
     /// the reader gates that layout, see `nvapi-rs` `blackwell_layout`)
-    /// arrives here as a table that declares no edge, so a 50-series write
-    /// goes out raw, the way it did before this relation existed. Giving
-    /// those cards their true edges is a separate change.
+    /// reports the relation as UNKNOWN (empty roster/edges,
+    /// `table_available() == false`) instead of treating zeroed ext data as
+    /// "declares no edges". Giving those cards their true edges is a separate
+    /// change.
     pub fn from_table(table: Option<&ClkVfPointsPrivate>) -> Self {
         match table {
+            // Blackwell sparse records gate the ext/fabric slots: zeroed ext
+            // data is NOT "declares no edges" — report the relation UNKNOWN
+            // (empty roster/edges, table_available false) rather than a bogus
+            // roster-minus-owners artifact like ["host"].
+            Some(t) if t.fabric_ext_unavailable => Self::default(),
             Some(t) => {
                 let (roster, edges) = derive_structure(t);
                 Self {
@@ -1892,5 +1948,76 @@ mod fabric_tests {
         assert_eq!(FabricDomain::Sys.bit(), 3);
         assert_eq!(FabricDomain::Msd.bit(), 5);
         assert_eq!(FabricDomain::Host.bit(), 9);
+    }
+}
+
+#[cfg(test)]
+mod gb10_soc_classification_tests {
+    use super::*;
+    use ::nvapi::{Foundry, GpuType as NvGpuType, SystemType};
+
+    #[test]
+    fn gb10_is_explicit_soc_and_never_batch_measured() {
+        let t = detect_gpu_type("NVIDIA GB10", "GB20B");
+        assert_eq!(t, GpuType::Gb10Soc);
+        assert!(!t.supports_clk_measure_batch());
+        assert!(!t.is_pre_ampere());
+        assert!(t.is_blackwell());
+        assert!(!t.is_mobile());
+        assert!(!t.needs_gc6_wake());
+        assert!(!t.supports_xbar_offset());
+        // GB20B codename alone (e.g. DGX Spark) also classifies as SoC.
+        assert_eq!(
+            detect_gpu_type("NVIDIA DGX Spark", "GB20B"),
+            GpuType::Gb10Soc
+        );
+        // Similar tokens must not overmatch.
+        assert_eq!(
+            detect_gpu_type("NVIDIA GeForce RTX 5090", "GB202"),
+            GpuType::Desktop50Series
+        );
+        assert!(GpuType::Desktop50Series.supports_clk_measure_batch());
+        assert_ne!(detect_gpu_type("NVIDIA GB100", "GB100"), GpuType::Gb10Soc);
+        assert_eq!(
+            detect_gpu_type("NVIDIA GeForce RTX 5090", "GB202"),
+            GpuType::Desktop50Series
+        );
+    }
+
+    #[test]
+    fn gb10_undecoded_fabric_ext_reports_relation_unknown() {
+        let table = ClkVfPointsPrivate {
+            fabric_ext_unavailable: true,
+            ..Default::default()
+        };
+        let tree = FabricTree::from_table(Some(&table));
+        assert!(!tree.table_available());
+        assert!(tree.roster().is_empty());
+        assert!(!tree.has_edges());
+    }
+
+    #[test]
+    fn gb10_identity_gaps_do_not_fabricate_discrete_or_desktop() {
+        let (gt, fd, st) = derive_identity_gaps(
+            "NVIDIA GB10",
+            "GB20B",
+            NvGpuType::Unknown,
+            Foundry::Unknown,
+            SystemType::Unknown,
+        );
+        assert_eq!(gt, NvGpuType::Integrated);
+        assert_eq!(fd, Foundry::TSMC);
+        assert_eq!(st, SystemType::Unknown);
+        // Even a backend that reports Discrete/Desktop must not misdescribe
+        // GB10/GB20B as a discrete desktop GPU.
+        let (gt, _, st) = derive_identity_gaps(
+            "NVIDIA GB10",
+            "GB20B",
+            NvGpuType::Discrete,
+            Foundry::TSMC,
+            SystemType::Desktop,
+        );
+        assert_eq!(gt, NvGpuType::Integrated);
+        assert_eq!(st, SystemType::Unknown);
     }
 }
