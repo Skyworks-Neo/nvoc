@@ -604,6 +604,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_event14_gsp_dump_detail_with_ucodereset_tdr() {
+        let gsp_dump = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='nvlddmkm'/><EventID Qualifiers='49322'>14</EventID><Version>0</Version><Level>2</Level><TimeCreated SystemTime='2026-12-15T14:22:26.5095537Z'/><Channel>System</Channel></System><EventData><Data>\Device\Video8</Data><Data>32575b7c 000060d8 00000000 202f33f0 202f3460 202f34d2 202e6a4a 202e75b4</Data><Binary>0000000002003000000000000E00AAC0000000000000000000000000000000000000000000000000</Binary></EventData></Event>"#;
+        let event = parse_event_xml("System", gsp_dump).expect("Event 14 parses");
+        assert_eq!(event.event_id, 14);
+        assert_eq!(event.provider, "nvlddmkm");
+        assert!(event.is_tdr);
+        assert!(event.detail.contains(r"\Device\Video8"));
+        assert!(
+            event.detail.contains(
+                "32575b7c 000060d8 00000000 202f33f0 202f3460 202f34d2 202e6a4a 202e75b4"
+            )
+        );
+
+        let reset = r#"<Event><System><Provider Name='nvlddmkm'/><EventID>153</EventID><TimeCreated SystemTime='2026-12-15T14:22:26.5095537Z'/></System><EventData><Data>\Device\Video8</Data><Data>UCodeReset TDR occurred on GPUID:100</Data></EventData></Event>"#;
+        let reset = parse_event_xml("System", reset).expect("Event 153 parses");
+        assert!(reset.is_tdr);
+        assert_eq!(reset.gpu_id_raw.as_deref(), Some("100"));
+        assert!(reset.matches_target_gpu(Some(0x100)));
+    }
+
+    #[test]
     fn parses_provider_display_4101_and_driverframework_log() {
         let display = r#"<Event><System><Provider Name='Display'/><EventID>4101</EventID><TimeCreated SystemTime='2026-07-25T11:22:33Z'/></System><EventData><Data>Display driver nvlddmkm stopped responding and has successfully recovered.</Data></EventData></Event>"#;
         let event = parse_event_xml("System", display).unwrap();

@@ -34,9 +34,18 @@ the audit.
 - **TDR incident and V3 exclusion:** during V3 counter-measure probing on this
   host, repeated `0xFB8F61EC` V3 calls (stamp `0x30178`) triggered GPU TDRs
   after a failed V3 call poisoned the rest of the in-process measurement
-  family. All V3 runtime call paths were then removed; the final live audit
-  contains **no V3 call**. A single isolated V3 repro is deferred until
-  explicit user authorization and was not run for this report.
+  family. Windows System Event Log confirms the Windows V3 failures also
+  reached the GSP: Event ID 14 on `\Device\Video8` carries the GSP dump
+  `32575b7c 000060d8 00000000 202f33f0 202f3460 202f34d2 202e6a4a 202e75b4`
+  at the same timestamp as Event ID 153 `UCodeReset TDR occurred on
+  GPUID:100` (e.g. 2026-12-15 22:22:26, 22:22:39, 22:22:41, 22:22:43,
+  22:22:46, 22:22:50; the `\Device\VideoN` index shifted as the GPU reset).
+  This is the same counter-measure V3 → RM `0x20809018` path that halts the
+  GSP PMU on GB10 Linux, so Windows V3 death is a GSP-level failure too, with
+  the Windows-only `-1`/`-104` poisoning and TDR reset sequence as its
+  observable API/OS symptoms. All V3 runtime call paths were then removed; the
+  final live audit contains **no V3 call**. A single isolated V3 repro is
+  deferred until explicit user authorization and was not run for this report.
 - **Local reports (gitignored, uncommitted):**
   - `reverse/nvapi-compat-audit-win621-4060l/nvapi-compat-nvidia-geforce-rtx-4060-laptop-gpu-ad107-b-0x0100-win621-rtx4060l-20261215-210912.{json,md}`
     (621.40 baseline)
@@ -92,7 +101,7 @@ below).
 | Area / command | Evidence (handler VAs, stamps, live behavior) | Fix landed |
 |---|---|---|
 | `vfp.get-private-freq-domain-status` + **V3 removal** | Direct handler `0x1802230B0` requires exact stamp `0x1000C`, maps `a2[1]` via `0x18017C820`, sets RM `0x20809006` (escape `0x07000049`), writes kHz at `+8`; no arch gate. Counter handler `0x180222560` accepts V1 `0x10020`, V2 `0x20020`, V3 `0x30178` and uses RM `0x20809018`. On 621.40 Counter V3 returns `NVAPI_ERROR (-1)` for domain entries ≥3 and poisons subsequent same-process measurement calls with `-104`; repeated V3 threads correlate with live TDRs. | No-arg path now measures **direct first** (`QueryNvapiClkDomainFreqDirect`) for every mapped domain; a non-empty direct result skips the counter batch and returns `supported:true`, `source:"direct_measure"` with all 7 domains (Gpc/Xbar/M/Sys/Hub/Disp/Host). The V3 batch (`0x30178`) was removed from `nvapi-rs` runtime entirely (`clk_domain_freqs_batch` = direct first, then per-domain V1/V2 only for non-GB10 domains direct could not read); sys V3 struct/constants/tests removed and counter docs warn. Remaining all-skipped/empty result is explained `supported:false` + reason. |
-| V3 counter handler root cause (static, 621.40) | Decompile of `0x180222560`: accepts V3 stamp with no architecture gate; unconditionally passes header `a2[1]` through `0x18017C820` to write a single RM domain-mask bit; copies `count` (u8 at API `+11`) entries with **no bounds check** against the 0x178-byte caller struct; forwards raw per-entry domain bytes to the internal 32-byte entry array and calls RM `0x20809018` (escape `0x07000109`). Historical live evidence: pre-Ada T10 V3 stalled RM and marked the GPU lost. | Runtime V3 call eliminated (see above). Any future single V3 repro requires explicit authorization and isolated health checks; no V3 call exists in the product path. |
+| V3 counter handler root cause (static, 621.40) | Decompile of `0x180222560`: accepts V3 stamp with no architecture gate; unconditionally passes header `a2[1]` through `0x18017C820` to write a single RM domain-mask bit; copies `count` (u8 at API `+11`) entries with **no bounds check** against the 0x178-byte caller struct; forwards raw per-entry domain bytes to the internal 32-byte entry array and calls RM `0x20809018` (escape `0x07000109`). Live Windows evidence: Event ID 14 `\Device\Video8` GSP dump `32575b7c 000060d8 00000000 202f33f0 202f3460 202f34d2 202e6a4a 202e75b4` paired with Event ID 153 `UCodeReset TDR occurred on GPUID:100`; pre-Ada T10 V3 stalled RM and marked the GPU lost. | Runtime V3 call eliminated (see above). Any future single V3 repro requires explicit authorization and isolated health checks; no V3 call exists in the product path. |
 | `power.get-pwr-cur-info` | OCP summary rendered sentinel `5001000` as `default_A/max_A=5001.0` and `default_mA=5001000` → audit SUSPICIOUS. | `power_ocp_summary_row` reuses sentinel classification: `*_raw` retained, `*_A`/`*_mA` null for unbounded sentinel, plus `is_unbounded_sentinel`, `unbounded`, `display`. Live `msvdd_ocp` is now null/raw-sentinel; audit OK. |
 | `power.get-dnotifier` | Active D1 Unlimited legitimately reports `watts:null`; sanity rule flagged any active null watts as SUSPICIOUS. | Sanity now treats D1 Unlimited null watts as valid semantics (only active D2–D5 null watts flag). Live audit OK. |
 | `info.get-display-list` / `info.get-edid` | Mixed laptop with no NVIDIA-connected display: display list succeeded empty; EDID probe still hardcoded `0x00010001` and got `NVAPI_INVALID_ARGUMENT (-5)` → ERROR. | Display enumeration is stateful (`Connected` / `SuccessfullyEmpty` / `UnsupportedOrError`); `SuccessfullyEmpty` skips EDID probing with status `no-nvidia-display` and clean UNSUPPORTED reason instead of a bogus fallback probe. Linux fallback preserved. |
