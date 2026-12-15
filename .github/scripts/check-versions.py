@@ -21,6 +21,7 @@ CRATES = [
     "cli",
     "auto-optimizer",
     "srv",
+    "autostart",
     "cli-stressor-rs",
     "nvoc-python",
     "xtask",

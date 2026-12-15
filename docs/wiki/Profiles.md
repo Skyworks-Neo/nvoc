@@ -65,11 +65,49 @@ nvoc-cli profile-export --out daily.nvocprofile.json daily
 nvoc-cli profile-import daily.nvocprofile.json --on-conflict rename
 ```
 
-Same operations from Python via `pynvoc`: `profile_capture_stock`, `profile_save`, `profile_list`, `profile_show`, `profile_diff`, `profile_apply`, `profile_restore_last`, `profile_export`, `profile_import` (all take `gpu`, most take `profile_root`; `profile_apply` exposes `dry_run` / `no_verify` / `no_rollback` / `rebase`).
+Same operations from Python via `pynvoc`: `profile_capture_stock`, `profile_save`, `profile_list`, `profile_show`, `profile_diff`, `profile_apply`, `profile_restore_last`, `profile_export`, `profile_import` (all take `gpu`, most take `profile_root`; `profile_apply` exposes `dry_run` / `no_verify` / `no_rollback` / `rebase` / `skip_missing` / `require_success`).
+
+### Boot-time auto-apply (`nvoc-autostart`)
+
+`autostart/` installs a one-shot boot hook that runs `nvoc-cli profile-apply NAME` once per boot. It does **not** need `nvoc-srv` and does not start a daemon.
+
+```sh
+# Linux (systemd, default): a 30 s boot timer drives the oneshot,
+# plus a 10-minute "healthy" timer
+sudo nvoc-autostart install --profile daily
+# Linux without systemd: root cron @reboot block, same semantics
+sudo nvoc-autostart install --profile daily --scheduler cron
+# Windows (elevated): scheduled tasks, SYSTEM at boot by default
+nvoc-autostart install --profile daily
+nvoc-autostart install --profile daily --trigger logon   # Fast Startup / per-user
+
+# Preview first on either platform: no files written, no task created
+nvoc-autostart install --profile daily --dry-run
+nvoc-autostart run --profile daily --dry-run
+```
+
+Both hosts call a supervisor (`nvoc-autostart run`) that:
+
+1. waits up to `--wait-secs` (default 180) for `nvoc-cli get-gpu-list` to answer, so a driver that has not finished initializing is not mistaken for a missing GPU;
+2. spawns `nvoc-cli profile-apply NAME --skip-missing --require-success` **as a child process** — a stale NVML handle can segfault, and the supervisor must survive to record the failure;
+3. records the attempt in a state file before spawning, so even a hard crash leaves evidence.
+
+**Multi-GPU.** The boot command never passes `--gpu`. `profile-apply` fans out per GPU and each card resolves `NAME` in its own UUID-keyed directory, so two different cards can hold completely different tunings under the same slot name. `--skip-missing` turns "this card has no such slot" into a logged skip instead of a failure; a run where **no** card has the slot is still an error. A per-GPU failure does not undo the other cards, and `--require-success` makes any rollback exit non-zero.
+
+**Crash-loop guard.** Every `run` increments `boots_since_healthy`; only the delayed `healthy` hook (10 minutes after boot) clears it. If the machine reboots before that marker fires `--max-boots` times (default 3), the next boot skips the apply and logs why. Counters older than 24 hours decay, so occasional quick reboots do not accumulate. Recovery: fix the profile, then `nvoc-autostart reset`.
+
+State and logs: `/var/lib/nvoc/autostart/state.json` + journald (systemd) or `/var/log/nvoc/autostart.log` (cron) on Linux; `%PROGRAMDATA%\nvoc\autostart\state.json` + `%PROGRAMDATA%\nvoc\logs\nvoc-autostart.log` on Windows. Inspect with `nvoc-autostart status`; remove with `nvoc-autostart uninstall`.
+
+**Caveats.**
+- Never add `--rebase` to the hook: an identity refusal after a VBIOS flash must stop and wait for a human.
+- If `nvoc-srv` also manages fans, save the boot slot without the `fan` domain (`profile-save daily --domains ...`), or the two controllers will fight.
+- The `power` domain is captured as a percentage and percentage writes are not read back; prefer a `watts` profile for the boot slot when verification matters.
+- Windows Fast Startup turns "shutdown" into hibernate, so a boot trigger does not fire; use `--trigger logon` there.
+- An eGPU that is absent at boot is not discovered at all; `--skip-missing` cannot help (needs a device-event hook). Suspend/resume replay is likewise not covered.
 
 ### Out of scope (v1)
 
-Boot-time auto-apply (srv integration needs crash-loop protection — a readiness handshake like xOCD's startup channel or an in-progress marker), voltage-rail and clock-lock appliers, and the auto-optimizer `vfp-final.csv` → profile bridge.
+Voltage-rail and clock-lock appliers and the auto-optimizer `vfp-final.csv` → profile bridge.
 
 <a id="中文"></a>
 
@@ -136,6 +174,43 @@ Boot-time auto-apply (srv integration needs crash-loop protection — a readines
 
 机制对比逆向结论（2026-10，issue #360）：MSI Afterburner 以 `ProfileContents` 位掩码选捕获域、按"含总线号的硬件串"分目录（反面教材）；xOCD 以版本化 JSON 包 + 逐控制项 readback 兼容裁决 + apply→verify→restore 生命周期；两者与 #360 的 UUID 绑定方案共同构成本模块的骨架。
 
+### 开机自动应用（`nvoc-autostart`）
+
+`autostart/` 安装一个每次开机只跑一次的一次性钩子，执行 `nvoc-cli profile-apply NAME`。它**不需要** `nvoc-srv`，也不启动常驻进程。
+
+```sh
+# Linux（默认 systemd）：30 秒开机定时器驱动 oneshot，另有 10 分钟后的 healthy 定时器
+sudo nvoc-autostart install --profile daily
+# 无 systemd 的 Linux：root crontab 的 @reboot 块，语义相同
+sudo nvoc-autostart install --profile daily --scheduler cron
+# Windows（管理员）：计划任务，默认开机以 SYSTEM 运行
+nvoc-autostart install --profile daily
+nvoc-autostart install --profile daily --trigger logon   # Fast Startup / 按用户
+
+# 两个平台都可先预览：不写文件、不建任务
+nvoc-autostart install --profile daily --dry-run
+nvoc-autostart run --profile daily --dry-run
+```
+
+两种宿主都调用同一个 supervisor（`nvoc-autostart run`），它负责：
+
+1. 最多等 `--wait-secs`（默认 180 秒）直到 `nvoc-cli get-gpu-list` 有响应，避免把"驱动还没初始化完"误判成"没有 GPU"；
+2. 以**子进程**方式执行 `nvoc-cli profile-apply NAME --skip-missing --require-success`——陈旧 NVML 句柄可能直接 segfault，supervisor 必须活下来把失败落盘；
+3. 在 spawn 之前就把本次尝试写入状态文件，硬崩溃也会留痕。
+
+**多 GPU。** 开机命令永远不传 `--gpu`。`profile-apply` 逐卡展开，每张卡在自己的 UUID 目录里解析 `NAME`，所以同名槽位在不同卡上可以是完全不同的调校。`--skip-missing` 把"这张卡没有该槽"降级为记录一条跳过而不是失败；但**所有**卡都没有该槽仍然是错误。单卡失败不会回滚其他卡，`--require-success` 让任何回滚以非零退出码结束。
+
+**崩溃循环保护。** 每次 `run` 递增 `boots_since_healthy`，只有开机 10 分钟后的 `healthy` 钩子会清零。如果机器在标记触发前反复重启达到 `--max-boots` 次（默认 3），下一次开机就跳过应用并记录原因。超过 24 小时的计数会衰减，偶发的快速重启不会累积。恢复方式：修好 profile 后执行 `nvoc-autostart reset`。
+
+状态与日志：Linux 为 `/var/lib/nvoc/autostart/state.json` + journald（systemd）或 `/var/log/nvoc/autostart.log`（cron）；Windows 为 `%PROGRAMDATA%\nvoc\autostart\state.json` + `%PROGRAMDATA%\nvoc\logs\nvoc-autostart.log`。用 `nvoc-autostart status` 查看，`nvoc-autostart uninstall` 移除。
+
+**注意事项。**
+- 不要给钩子加 `--rebase`：刷 VBIOS 后的身份失配必须停下来等人工处理。
+- 如果 `nvoc-srv` 也在管风扇，开机槽位要用 `profile-save daily --domains ...` 排除 `fan`，否则两个控制器会互相打架。
+- `power` 域默认捕获为百分比，而百分比写入没有回读校验；需要校验时开机槽位优先用 `watts`。
+- Windows 快速启动会把"关机"变成休眠，开机触发器不会触发；这类机器用 `--trigger logon`。
+- 开机时不在位的 eGPU 根本不会被枚举，`--skip-missing` 无能为力（需要设备事件钩子）；休眠/恢复后的重放也不在覆盖范围内。
+
 ### v1 范围外
 
-开机自动应用（srv 集成需崩溃循环保护——类似 xOCD 启动通道的 readiness 握手或 in-progress 标记）、电压轨/锁频 applier、auto-optimizer `vfp-final.csv` → profile 桥。
+电压轨/锁频 applier、auto-optimizer `vfp-final.csv` → profile 桥。

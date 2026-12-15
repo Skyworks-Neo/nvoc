@@ -1,0 +1,20 @@
+[package]
+name = "nvoc-autostart"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+description = "Boot-time overclock profile auto-apply for NVOC (systemd / cron / Task Scheduler)"
+keywords = ["nvidia", "gpu", "overclock", "autostart", "systemd"]
+license = "Apache-2.0"
+
+[[bin]]
+name = "nvoc-autostart"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+nvoc-cli-common = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true, features = ["parsing"] }

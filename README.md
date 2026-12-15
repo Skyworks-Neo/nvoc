@@ -37,6 +37,7 @@ This section is the canonical component inventory for the monorepo. `CONTRIBUTIN
 | NVOC-GUI                               | [gui/](./gui/) | Python GUI frontend for dashboard, autoscan, overclock, V-F curve, fan control, and live CLI output workflows. |
 | NVOC-TUI                               | [tui/](./tui/) | Textual terminal UI frontend for machines where a desktop GUI is unavailable or undesirable. |
 | NVOC-SRV                               | [srv/](./srv/) | Closed-loop GPU control service (fan PID thermal control) with a loopback HTTP control plane; Windows SCM + Linux systemd. |
+| NVOC-AUTOSTART                         | [autostart/](./autostart/) | Boot-time overclock profile auto-apply: systemd oneshot or root `cron @reboot` on Linux, Task Scheduler at boot/logon on Windows; per-GPU UUID slots, readiness wait and crash-loop guard. |
 
 ### Internal libraries and experimental modules
 
@@ -443,6 +444,7 @@ NVOC 是一个 NVIDIA GPU 超频与稳定性工具的 monorepo。核心是 Rust 
 | NVOC-GUI                    | [gui/](./gui/) | Python 图形界面，提供 Dashboard、Autoscan、Overclock、V-F Curve、Fan Control 和实时 CLI 输出。 |
 | NVOC-TUI                    | [tui/](./tui/) | 基于 Textual 的终端界面，适用于没有桌面环境或不适合运行 GUI 的机器。 |
 | NVOC-SRV                    | [srv/](./srv/) | GPU 闭环控制服务（风扇 PID 控温）+ localhost HTTP 控制面；Windows SCM + Linux systemd。 |
+| NVOC-AUTOSTART              | [autostart/](./autostart/) | 开机自动应用超频 profile：Linux 用 systemd oneshot 或 root `cron @reboot`，Windows 用开机/登录计划任务；按 GPU UUID 分槽、就绪等待与崩溃循环保护。 |
 
 ### 内部库与实验模块
 
