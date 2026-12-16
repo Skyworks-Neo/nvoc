@@ -280,9 +280,14 @@ official `nvapi.h`, found and fixed:
   count). The read-only parser and delta locator now cap pstate/clock counts at
   16 and bound each slot inside its 968-byte block, preventing malformed
   headers from reading or writing voltage/next-pstate bytes; added parity test.
-- **VoltPolicies status header default:** `NV_GPU_VOLT_POLICIES_STATUS_HEADER::default()`
-  now stamps the preferred V3 tier (`0x35248`) instead of zero, so direct raw
-  header/`Fn` callers get an accepted default.
+- **VoltPolicies status header default (corrected during follow-up review):**
+  `NV_GPU_VOLT_POLICIES_STATUS_HEADER::default()` stays at stamp 0 rather than
+  stamping V3 (`0x35248`). The header type is only 72 B while the handler sizes
+  output from the stamp (V1 `0x1248` / V2 `0x1B48` / V3 `0x5248` bytes), so an
+  accepted default on a header-only buffer would be overrun when entries are
+  written. Raw callers must pass a full
+  `NV_GPU_VOLT_POLICIES_STATUS_V1/V2/V3::default()` buffer (the safe helper
+  already does).
 - **Wire-layout verification / comment fixes:** 621.01 `GetPCIELtrInfo`
   (`0x1801A0060`) writes wire offsets flags `+4`, `value_a` `+6`, `scale_a`
   `+8`, `value_b` `+10`, `scale_b` `+12` (corrected the decoded-field comments
