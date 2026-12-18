@@ -30,8 +30,14 @@
   `cargo fmt --all -- --check`
 - Lint:
   `cargo clippy --workspace --exclude cli-stressor-rs --all-targets -- -D warnings`
+- vBIOS parser leaf-crate tests:
+  `cargo test --package nvoc-vbios --all-targets`
 - Core tests:
   `cargo test --package nvoc-core --all-targets`
+- `cargo xtask setup` builds pynvoc with the fast `pynvoc-dev` profile
+  (`inherits = "release"`, `opt-level = 1`, `lto = "off"`; artifacts in
+  `target/pynvoc-dev`). Release wheels, CI release builds, and `--py-onefile`
+  continue to use the full `[profile.release]` profile.
 
 ### Compile-time profiling
 

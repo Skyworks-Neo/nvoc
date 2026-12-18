@@ -15,7 +15,7 @@
 //!
 //! 镜像不入库:610.74 取本机 DriverStore,616.92 取 reverse/(untracked);
 //! 缺文件时 skip(不算失败)。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvoc_core::kmd::layout_probe::probe;
 use std::path::Path;

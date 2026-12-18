@@ -113,6 +113,7 @@ jobs:
               - 'uv.lock'
             nvoc_core:
               - 'core/**'
+              - 'vbios/**'
             nvoc_cli:
               - 'cli/**'
               - 'cli-common/**'
@@ -146,6 +147,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache: "true"
+      - run: cargo test --package nvoc-vbios --all-targets
       - run: cargo test --package nvoc-core --all-targets
 
   rust-nvoc-cli:
@@ -295,6 +297,7 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-gnu
           cargo check --package nvoc-cli --package nvoc-auto-optimizer --package cli-stressor-rs --package pynvoc --features cuda12,vulkan --target aarch64-unknown-linux-gnu
+          cargo check --package pynvoc --target aarch64-unknown-linux-gnu
 
   python-tui:
     name: tui (${{ matrix.os }} / py${{ matrix.python-version }})

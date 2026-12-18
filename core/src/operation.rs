@@ -6728,7 +6728,7 @@ impl GpuOperation for SetNvapiI2cWrite {
 
 /// 电压墙定位（按镜像族分派：GB20x → 3x Turing/Ampere/Ada）。
 /// 返回 (镜像内偏移, µV) 写入点列表。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_wall_writes_any_family(
     data: &[u8],
     role: crate::vbios::tables_v3::RailRole,
@@ -6751,6 +6751,11 @@ fn locate_wall_writes_any_family(
 }
 
 /// 电压墙就地应用（按镜像族分派；整镜像车道）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_wall_any_family(
     img: &mut [u8],
     role: crate::vbios::tables_v3::RailRole,
@@ -6758,7 +6763,8 @@ pub(crate) fn patch_wall_any_family(
 ) -> Result<(), Error> {
     if let Ok(gb) = crate::vbios::gb20x::parse_layout(img) {
         return crate::vbios::gb20x::patch_voltage_wall_millivolts(img, &gb, role, millivolts)
-            .map(|_| ());
+            .map(|_| ())
+            .map_err(Error::from);
     }
     let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) else {
         return Err(Error::from(
@@ -6767,10 +6773,17 @@ pub(crate) fn patch_wall_any_family(
     };
     let ctx = crate::vbios::tables_v3::TableContext::new(img, family)
         .map_err(|e| Error::from(format!("volt wall: 3x context ({e})")))?;
-    crate::vbios::tables_v3::patch_voltage_wall_millivolts(img, &ctx, role, millivolts).map(|_| ())
+    crate::vbios::tables_v3::patch_voltage_wall_millivolts(img, &ctx, role, millivolts)
+        .map(|_| ())
+        .map_err(Error::from)
 }
 
 /// 任意 Policies 行的 min/default/max 写面（3x；GB20x 该表几何未审）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_power_policy_override_any_family(
     img: &mut [u8],
     over: &PowerPolicyOverride,
@@ -6790,10 +6803,11 @@ pub(crate) fn patch_power_policy_override_any_family(
     crate::vbios::tables_v3::patch_power_policy_override(
         img, &ctx, over.row, minimum, default, maximum,
     )
+    .map_err(Error::from)
 }
 
 /// fragment 车道：只定位 Policies 行字段，不写。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_power_policy_override_any_family(
     img: &[u8],
     over: &PowerPolicyOverride,
@@ -6813,12 +6827,18 @@ fn locate_power_policy_override_any_family(
     crate::vbios::tables_v3::locate_power_policy_override(
         img, &ctx, over.row, minimum, default, maximum,
     )
+    .map_err(Error::from)
 }
 
 /// CLK_DOMAIN delta range（BIT_C[2] / GV HAL row）的统一返回类型。
 /// 3x（Turing/Ampere/Ada）走 `tables_v3` 的 v0x35/v0x40 表；Pascal
 /// （GP100/P100 v0x10）走 `legacy::find_clock_domain_gate`。GB20x 的
 /// clock-range 写面尚未实装，fail closed。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_vf_offset_range_any_family(
     img: &mut [u8],
     domain: usize,
@@ -6834,7 +6854,8 @@ pub(crate) fn patch_vf_offset_range_any_family(
         let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
         return crate::vbios::tables_v3::patch_clock_range_delta(
             img, &ctx, domain, min_mhz, max_mhz,
-        );
+        )
+        .map_err(Error::from);
     }
     if domain != 0 {
         return Err(Error::from(
@@ -6855,7 +6876,7 @@ pub(crate) fn patch_vf_offset_range_any_family(
 }
 
 /// fragment 车道：只定位，不写（片段由驱动 apply）。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_vf_offset_range_any_family(
     img: &[u8],
     domain: usize,
@@ -6867,7 +6888,8 @@ fn locate_vf_offset_range_any_family(
     }
     if let Some((family, _)) = crate::vbios::tables_v3::detect_family(img) {
         let ctx = crate::vbios::tables_v3::TableContext::new(img, family)?;
-        return crate::vbios::tables_v3::locate_clock_range_delta(img, &ctx, domain);
+        return crate::vbios::tables_v3::locate_clock_range_delta(img, &ctx, domain)
+            .map_err(Error::from);
     }
     if domain != 0 {
         return Err(Error::from(
@@ -6888,7 +6910,7 @@ fn locate_vf_offset_range_any_family(
 }
 
 /// 目标适配器解析结果（instance_id + 描述）。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 pub fn match_nvidia_adapter(target: &GpuTarget<'_>) -> Result<(String, String), Error> {
     let adapters = crate::vbios_override::enumerate_display_adapters()?;
     let nvidia: Vec<_> = adapters.into_iter().filter(|a| a.is_nvidia).collect();
@@ -6928,7 +6950,7 @@ pub fn match_nvidia_adapter(target: &GpuTarget<'_>) -> Result<(String, String), 
 /// Rewrite the romOverride chain from a raw snapshot, then read it back.
 /// Any write failure is returned in the error list rather than swallowed; a
 /// readback mismatch is reported as a failed restore too (G44/F7).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn restore_romoverride_chain_snapshot(
     instance_id: &str,
     previous_fragments: &[Vec<u8>],
@@ -6954,7 +6976,7 @@ fn restore_romoverride_chain_snapshot(
 /// Restore both VBIOS override surfaces (whole-image value + romOverride
 /// chain) from snapshots and verify each readback. Returns every failed
 /// step; an empty vector means the previous registry state is confirmed back.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn restore_vbios_snapshot(
     instance_id: &str,
     previous_override: Option<&[u8]>,
@@ -6981,7 +7003,7 @@ fn restore_vbios_snapshot(
     errs
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn prefix_hex(bytes: &[u8], n: usize) -> String {
     bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
 }
@@ -6999,7 +7021,7 @@ impl GpuOperation for QueryVbiosOverrideStatus {
     }
 
     fn run(&self, _target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "vbios-override"))]
         {
             let adapters = crate::vbios_override::enumerate_display_adapters()?;
             let out = adapters
@@ -7055,7 +7077,7 @@ impl GpuOperation for QueryVbiosOverrideStatus {
                 .collect();
             Ok(out)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "vbios-override")))]
         {
             Err(Error::from(
                 "vbios override is Windows-only (vix loader registry lane)",
@@ -7075,6 +7097,11 @@ pub struct PowerPolicyOverride {
     pub maximum: Option<f64>,
 }
 
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 fn power_policy_override_milli(
     over: &PowerPolicyOverride,
 ) -> (Option<u32>, Option<u32>, Option<u32>) {
@@ -7156,6 +7183,11 @@ pub struct SetVbiosOverride {
 }
 
 /// 温度墙 patch（按镜像族分派：GB20x → 3x；就地写 + 校验修复）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_thermal_temps_any_family(
     img: &mut [u8],
     entry_index: usize,
@@ -7200,6 +7232,11 @@ pub(crate) fn patch_thermal_temps_any_family(
 }
 
 /// 出厂时钟 patch（按镜像族分派；is_clock=false = offsets 表）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_factory_clock_any_family(
     img: &mut [u8],
     is_clock: bool,
@@ -7250,6 +7287,11 @@ pub(crate) fn patch_factory_clock_any_family(
 /// 出厂时钟旗标 patch（按镜像族分派；is_clock=false = offsets 表）。
 /// 旗标字节在值域之前（条目 offset），是 TU106/T10 等卡上该表是否被驱动
 /// 采纳的开关；`--factory-flag` 的通用写入口。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_factory_clock_flag_any_family(
     img: &mut [u8],
     is_clock: bool,
@@ -7273,6 +7315,11 @@ pub(crate) fn patch_factory_clock_flag_any_family(
 }
 
 /// 出厂时钟旗标定位（fragment 车道）——(flag 字节 offset, 旧值)。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 fn locate_factory_clock_flag_any_family(
     image: &[u8],
     is_clock: bool,
@@ -7320,6 +7367,11 @@ fn locate_factory_clock_flag_any_family(
 }
 
 /// 风扇强制最大散热 patch（按镜像族分派：GB20x → 3x）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_fan_force_any_family(
     img: &mut [u8],
     channel: usize,
@@ -7359,6 +7411,11 @@ pub(crate) fn patch_fan_force_any_family(
 }
 
 /// PERF_CF 控制器 target patch（按镜像族分派）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_perf_cf_target_any_family(
     img: &mut [u8],
     controller_index: usize,
@@ -7396,6 +7453,11 @@ pub(crate) fn patch_perf_cf_target_any_family(
 }
 
 /// PERF_CF 策略激活位 patch（按镜像族分派）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_perf_cf_policy_any_family(
     img: &mut [u8],
     policy_index: usize,
@@ -7427,6 +7489,11 @@ pub(crate) fn patch_perf_cf_policy_any_family(
 }
 
 /// Pascal VP profile 上限 patch（就地写 + 校验修复）。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_pascal_profile_any_family(
     img: &mut [u8],
     profile_id: u8,
@@ -7449,6 +7516,11 @@ pub(crate) fn patch_pascal_profile_any_family(
 }
 
 /// Pascal P0 上限 patch——[`patch_pascal_profile_any_family`] 的 0x0F 特化。
+#[cfg(any(
+    test,
+    feature = "linux-vbios",
+    all(windows, feature = "vbios-override")
+))]
 pub(crate) fn patch_pascal_p0_any_family(
     img: &mut [u8],
     limits_mhz: [f64; 3],
@@ -7457,7 +7529,7 @@ pub(crate) fn patch_pascal_p0_any_family(
 }
 
 /// Pascal VP profile 定位（fragment 车道）——返回 (offset, current raw) ×3。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_pascal_profile_any_family(
     image: &[u8],
     profile_id: u8,
@@ -7496,14 +7568,14 @@ fn locate_pascal_profile_any_family(
 }
 
 /// Pascal P0 定位——[`locate_pascal_profile_any_family`] 的 0x0F 特化。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_pascal_p0_any_family(image: &[u8]) -> Result<Vec<(usize, u16)>, Error> {
     locate_pascal_profile_any_family(image, 0x0F)
 }
 
 /// 风扇强制定位（fragment 车道）——(offset, current, new) 混排
 /// （levels 1B / rpms 2B，调用方按值域选字节宽度）。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_fan_force_any_family(
     image: &[u8],
     channel: usize,
@@ -7582,7 +7654,7 @@ fn locate_fan_force_any_family(
 }
 
 /// 温度墙定位（fragment 车道：只定位不改写）——返回 (offset, current) ×3。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_thermal_temps_any_family(
     image: &[u8],
     entry_index: usize,
@@ -7627,7 +7699,7 @@ fn locate_thermal_temps_any_family(
 }
 
 /// 出厂时钟定位（fragment 车道）——返回 (value offset, current kHz)。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 fn locate_factory_clock_any_family(
     image: &[u8],
     is_clock: bool,
@@ -7677,7 +7749,7 @@ impl GpuOperation for SetVbiosOverride {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "vbios-override"))]
         {
             let (instance_id, description) = match_nvidia_adapter(target)?;
             let (image, patched, thermal_patches, factory_clock_patches) = if let Some(bytes) =
@@ -8029,7 +8101,7 @@ impl GpuOperation for SetVbiosOverride {
                 restart_hint,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "vbios-override")))]
         {
             let _ = (
                 target,
@@ -8130,7 +8202,7 @@ impl GpuOperation for SetVbiosDirectPatch {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "vbios-override"))]
         {
             if self.power_peak_mw.is_none()
                 && self.power_minimum_mw.is_none()
@@ -8612,7 +8684,7 @@ impl GpuOperation for SetVbiosDirectPatch {
                 },
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "vbios-override")))]
         {
             let _ = (
                 target,
@@ -8641,7 +8713,7 @@ impl GpuOperation for ClearVbiosOverride {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "vbios-override"))]
         {
             let (instance_id, description) = match_nvidia_adapter(target)?;
             // Clear both surfaces and surface every failure. A failed chain
@@ -8674,7 +8746,7 @@ impl GpuOperation for ClearVbiosOverride {
                 restart_hint: "the removed override keeps running until the next driver init — restart Windows (default mode) or disable/enable the GPU (GSP mode) to fall back to the on-flash VBIOS".to_string(),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "vbios-override")))]
         {
             let _ = target;
             Err(Error::from(

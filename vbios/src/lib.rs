@@ -10,6 +10,9 @@
 //! 指针级表（'M'/'I'/'C'/'d'/'2'/'T'/'U'/'V'）。全部 fail-closed：形状不
 //! 认识就报错或降级，不猜。
 
+mod error;
+pub use error::Error;
+
 pub mod bitsubs;
 pub mod dcb;
 pub mod dcb_ext;

@@ -238,8 +238,10 @@ pub fn rustup_command() -> Command {
     command
 }
 
-/// Builds the shared `uv run … maturin develop --release` command that installs
-/// the pynvoc native extension into the project environment.
+/// Builds the shared `uv run … maturin develop` command that installs the
+/// pynvoc native extension into the project environment. `profile = None`
+/// uses `--release` (release/onefile paths); `Some("pynvoc-dev")` selects the
+/// fast setup profile declared in the root `Cargo.toml`.
 ///
 /// It runs from `nvoc-python`, not the repo root: maturin resolves
 /// `pyproject.toml` from the working directory, and the root manifest is the
@@ -248,13 +250,13 @@ pub fn rustup_command() -> Command {
 ///
 /// `sync_env` controls whether `uv run` performs its implicit environment
 /// sync first. Setup syncs the pynvoc dev environment with pynvoc itself
-/// skipped (`--no-install-package pynvoc`) and passes false so the release
+/// skipped (`--no-install-package pynvoc`) and passes false so the native
 /// compilation happens here, with cargo's `Compiling ...` lines visible,
 /// rather than silently inside uv's PEP 517 build spinner.
 ///
 /// Built on [`uv_command`], which drops a stray `CONDA_PREFIX`; see there for
 /// why the maturin/conda pair is fatal.
-pub fn maturin_develop(root: &Path, sync_env: bool) -> Command {
+pub fn maturin_develop(root: &Path, sync_env: bool, profile: Option<&str>) -> Command {
     let mut command = uv_command();
     command.args([
         "run",
@@ -268,7 +270,14 @@ pub fn maturin_develop(root: &Path, sync_env: bool) -> Command {
     if !sync_env {
         command.arg("--no-sync");
     }
-    command.args(["maturin", "develop", "--release"]);
+    match profile {
+        Some(name) => {
+            command.args(["maturin", "develop", "--profile", name]);
+        }
+        None => {
+            command.args(["maturin", "develop", "--release"]);
+        }
+    }
     command.current_dir(root.join("nvoc-python"));
     command
 }

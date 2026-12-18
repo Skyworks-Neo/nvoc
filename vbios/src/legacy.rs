@@ -688,7 +688,7 @@ pub struct VpLadderPatch {
 /// 可能位于中间的 NPDS 数据镜像（T10 在 0x2AC00 起的镜像里），只修最后
 /// 一个镜像会让驱动加载时该镜像校验失败 → code 43。
 fn repair_first_legacy_checksum(img: &mut [u8]) -> Result<(), Error> {
-    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
+    crate::image_chain::repair_image_checksums(img).map(|_| ())
 }
 
 /// Pascal GP100（P100）ladder-only 变体：把 ladder 中频率 == 当前最大值
@@ -1756,7 +1756,7 @@ pub fn patch_clock_domain_gate(
     let p = plan_clock_domain_gate(img, min_mhz, max_mhz)?;
     img[p.minimum_offset..p.minimum_offset + 2].copy_from_slice(&min_mhz.to_le_bytes());
     img[p.maximum_offset..p.maximum_offset + 2].copy_from_slice(&max_mhz.to_le_bytes());
-    crate::vbios::image_chain::repair_checksum_containing(img, p.minimum_offset)?;
+    crate::image_chain::repair_checksum_containing(img, p.minimum_offset)?;
     Ok(p)
 }
 
@@ -4946,7 +4946,7 @@ mod tests {
         assert_eq!(live_copy[0x4CDFF], 0x03);
         // 整文件指纹：与逐镜像修复的参考输出一致（防止修错镜像/多改字节）。
         assert_eq!(
-            crate::vbios::diff::sha256_hex(&live_copy),
+            crate::diff::sha256_hex(&live_copy),
             "4e6dcb7a0b4a4907a65e16da7c69ea2ca3225e9909d02b487012159623102af3"
         );
 
@@ -5044,9 +5044,9 @@ mod tests {
     /// 而不是裸 `scan_images`：完整 dump 末尾可能有游离 NPDS（T10
     /// `0xf2e00`），其末字节不是校验。
     fn assert_all_image_checksums_zero(img: &[u8]) {
-        let (_, _, issues) = crate::vbios::image_chain::scan_images(img);
+        let (_, _, issues) = crate::image_chain::scan_images(img);
         assert!(issues.is_empty(), "image chain issues: {issues:?}");
-        let images = crate::vbios::image_chain::checksum_images(img);
+        let images = crate::image_chain::checksum_images(img);
         let mut n = 0usize;
         for im in &images {
             let sum = img[im.start..im.end]

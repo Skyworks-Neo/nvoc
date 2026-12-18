@@ -33,6 +33,7 @@ fn safe(plan: &TestPlan) -> Res<()> {
 
     const CARGO_TIERS: &[(&str, &[&str])] = &[
         ("nvoc-core", &["-p", "nvoc-core", "--all-targets"]),
+        ("nvoc-vbios", &["-p", "nvoc-vbios", "--all-targets"]),
         ("nvoc-cli", &["-p", "nvoc-cli", "--all-targets"]),
         ("nvoc-srv", &["-p", "nvoc-srv", "--all-targets"]),
         ("pynvoc", &["-p", "pynvoc", "--no-default-features"]),

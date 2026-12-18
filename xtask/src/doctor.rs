@@ -523,12 +523,12 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
         }
     }
 
-    println!("  [..]   building pynvoc native extension (maturin develop --release)");
+    println!("  [..]   building pynvoc native extension (maturin develop --profile pynvoc-dev)");
     println!(
-        "         cargo compiles nvoc-core/nvapi/pyo3 in release mode; first build is CPU-bound and can take minutes"
+        "         cargo compiles nvoc-core/nvapi/pyo3 with the fast setup profile (opt-level=1, lto=off; target/pynvoc-dev); first build is CPU-bound and can take minutes"
     );
     let started = Instant::now();
-    let mut command = util::maturin_develop(root, false);
+    let mut command = util::maturin_develop(root, false, Some("pynvoc-dev"));
     match util::run_dry(&mut command, args.dry_run) {
         Ok(()) => println!(
             "  [ok]   pynvoc native extension built ({:.1}s)",
@@ -540,7 +540,7 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
                 started.elapsed().as_secs_f64()
             );
             util::warn(&format!(
-                "maturin develop --release failed ({error}); the import check below will report the failure"
+                "maturin develop --profile pynvoc-dev failed ({error}); the import check below will report the failure"
             ));
         }
     }

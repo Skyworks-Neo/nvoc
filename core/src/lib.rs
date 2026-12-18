@@ -1,35 +1,42 @@
 mod conv;
 pub mod dll_path;
+#[cfg(feature = "doctor")]
 pub mod doctor;
+#[cfg(feature = "doctor")]
 pub(crate) mod doctor_matrix;
 mod error;
 mod gpu;
 mod gpu_type;
+#[cfg(feature = "kmd")]
 pub mod kmd;
 /// Linux B′ 车道：GSP vBIOS override 的 conf/firmware/apply/status/reset
 /// （Linux-only；Windows 不编译该模块）。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-vbios"))]
 pub mod linux_vbios;
 
 pub use gpu::nvapi_init_attempted;
 /// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等；
 /// Linux-only，Windows 不编译该模块）。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "module-patch"))]
 pub mod module_patch;
 mod nvapi;
 /// Native deterministic read-only NVAPI compatibility audit (catalog probes,
 /// Xid guard, verdict heuristics, JSON/Markdown reports + baseline diff).
+#[cfg(feature = "nvapi-audit")]
 pub mod nvapi_audit;
 pub mod nvml;
 pub mod operation;
+#[cfg(feature = "profile")]
 pub mod profile;
 pub mod result;
+#[cfg(feature = "rm")]
 pub mod rm;
 pub mod target;
 mod types;
-pub mod vbios;
+pub use nvoc_vbios as vbios;
 /// vix loader 车道（`vbios` REG_BINARY 注册表 override）——Windows-only，
 /// 内容已 cfg 门控。
+#[cfg(feature = "vbios-override")]
 pub mod vbios_override;
 
 pub use self::nvapi::{
@@ -43,6 +50,7 @@ pub use ::nvapi::{
     POWER_COMMAND_ENVELOPE_FLOOR_MW, POWER_COMMAND_ENVELOPE_MULTIPLE, power_command_envelope_max_mw,
 };
 pub use conv::ConvertEnum;
+#[cfg(feature = "doctor")]
 pub use doctor::{
     INTERFACE_VERSION_EX_ID, INTERFACE_VERSION_STRING_ID, NvapiDoctorEntry, NvapiDoctorMatrixEntry,
     NvapiDoctorMatrixSummary, NvapiDoctorReport, NvapiInterfaceClass, nvapi_doctor_report,
@@ -160,5 +168,5 @@ pub fn clear_status_error() {
     ::nvapi::clear_status_error()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vbios-override"))]
 pub use operation::match_nvidia_adapter;

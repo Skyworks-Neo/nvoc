@@ -8,7 +8,7 @@ payload）· 关联：[`linux-vbios-runtime-override-eval.md`](linux-vbios-runti
 ## 0. 已知结论（读我，避免重复踩坑）
 
 1. **Turing 在车道内**。RTX 2080 Ti 的 PCI 设备 ID `0x1E04` / `0x1E07` 在
-   `core/src/vbios/families.rs` 的 615.71.09 产品表里，payload 架构门放行；
+   `vbios/src/families.rs` 的 615.71.09 产品表里，payload 架构门放行；
    620.70.06 源码树含 `turing/` 架构目录与 TU102 引用，open modules 支持
    Turing。Turing 强制 GSP（open modules 无 legacy RM 模式）。
 2. **所有 payload 预检都是 warning，不拦截**（用户裁定：GSP 接受能驱动起来

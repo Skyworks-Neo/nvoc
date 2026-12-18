@@ -24,4 +24,3 @@ dev = [
 [tool.maturin]
 module-name = "pynvoc._native"
 python-source = "python"
-features = ["extension-module"]

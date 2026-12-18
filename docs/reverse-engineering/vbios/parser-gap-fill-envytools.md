@@ -19,13 +19,13 @@ nvoc-core 的 vbios 解析面得出 gap 清单并补齐。三份一手信源：
    NVIDIA `kernel_gsp_fwsec.c` + `kernel_gsp_vbios_tu102.c`）：FWSEC DMEM
    interface / FRTS mapper / 签名槽选择公式。
 
-## 新增模块（core/src/vbios/）
+## 新增模块（vbios/src/）
 
 | 模块 | 内容 | 信源 |
 |---|---|---|
-| [`dcb_ext.rs`](../../../core/src/vbios/dcb_ext.rs) | DCB v3/v4 头指针子表族：I2C 端口表（4.1+=PMGR u32 低 10 位 drive/auxch、0x30/0x40=类型字节）、GPIO 表（v0x10-0x41 全版本位段 + bios.h L282-534 全量 tag 名 + XPIO/XPIODIR）、EXTDEV 外设表（bios.h L643-699 全量类型名：INA3221/INA219/ADT7473/TMP411…）、CONN 表（type/tag + HPD 位图 {12,13,16,17,24,25,26} + DP_EXT {14,15}）、MUX 表（v0x10 四通道） | envytools gpio/i2c/extdev/conn/mux.c + nouveau i2c.c |
-| [`power_p2.rs`](../../../core/src/vbios/power_p2.rs) | BIT 'P' v2 u32 槽位子表：**PowerBudget**（P+0x2C，v0x10/0x20/0x30，cap_entry 即 nvidia-smi 功率墙条目）、**PowerSense**（P+0x28，v0x10/0x20，INA219/3221 mohm+config 载荷位）、**PowerBaseClock**（P+0x38，v0x10/v0x20，boost/turbo/rated_tdp 命名条目）、**Voltage**（P+0x0C，v0x10-0x50 全版本几何）、**VoltMap**（P+0x20）、**ThermalDevices**（P+0x14）、**ThermalCoolers**（P+0x18） | envytools power.c + nvbios.c |
-| [`bitsubs.rs`](../../../core/src/vbios/bitsubs.rs) | BIT 目录全量枚举 + token 级子表：**'M'**（v2 奇数字节偏移 u16 指针 +1/+3/+5/+9/+0xD，group_count u8@+0，TYPE 表 RAM 类型）、**'I'**（NVINIT，**u16 指针阵列**，槽名表）、**'C'**（PLL limits 指针 u16@+8）、**'d'**（DP INFO v0x40-0x42 头+vswing）、**'2'**（i2c script）、'T'/'U'/'V' 的 u16 槽如实携带 | envytools mem.c/info.c/nvbios.c/d.c |
+| [`dcb_ext.rs`](../../../vbios/src/dcb_ext.rs) | DCB v3/v4 头指针子表族：I2C 端口表（4.1+=PMGR u32 低 10 位 drive/auxch、0x30/0x40=类型字节）、GPIO 表（v0x10-0x41 全版本位段 + bios.h L282-534 全量 tag 名 + XPIO/XPIODIR）、EXTDEV 外设表（bios.h L643-699 全量类型名：INA3221/INA219/ADT7473/TMP411…）、CONN 表（type/tag + HPD 位图 {12,13,16,17,24,25,26} + DP_EXT {14,15}）、MUX 表（v0x10 四通道） | envytools gpio/i2c/extdev/conn/mux.c + nouveau i2c.c |
+| [`power_p2.rs`](../../../vbios/src/power_p2.rs) | BIT 'P' v2 u32 槽位子表：**PowerBudget**（P+0x2C，v0x10/0x20/0x30，cap_entry 即 nvidia-smi 功率墙条目）、**PowerSense**（P+0x28，v0x10/0x20，INA219/3221 mohm+config 载荷位）、**PowerBaseClock**（P+0x38，v0x10/v0x20，boost/turbo/rated_tdp 命名条目）、**Voltage**（P+0x0C，v0x10-0x50 全版本几何）、**VoltMap**（P+0x20）、**ThermalDevices**（P+0x14）、**ThermalCoolers**（P+0x18） | envytools power.c + nvbios.c |
+| [`bitsubs.rs`](../../../vbios/src/bitsubs.rs) | BIT 目录全量枚举 + token 级子表：**'M'**（v2 奇数字节偏移 u16 指针 +1/+3/+5/+9/+0xD，group_count u8@+0，TYPE 表 RAM 类型）、**'I'**（NVINIT，**u16 指针阵列**，槽名表）、**'C'**（PLL limits 指针 u16@+8）、**'d'**（DP INFO v0x40-0x42 头+vswing）、**'2'**（i2c script）、'T'/'U'/'V' 的 u16 槽如实携带 | envytools mem.c/info.c/nvbios.c/d.c |
 
 ## 既有模块扩展
 

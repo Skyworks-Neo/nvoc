@@ -16,7 +16,7 @@
 //! ≤520 页(root 8 页 + 指针一跳 512 上限),远低于 BSOD 教训的 2000 页预算。
 //! 前置:PMXDRV 传输在位(\\.\PMXDRV 可连)+ 管理员令牌。
 //! #![ignore]:需要活体环境,显式 --ignored 运行。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvoc_core::kmd::board;
 use nvoc_core::kmd::layout_probe::probe as probe_layout;

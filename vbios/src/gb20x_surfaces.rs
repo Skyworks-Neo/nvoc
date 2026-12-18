@@ -7,8 +7,8 @@
 #![allow(clippy::type_complexity)]
 
 use crate::error::Error;
-use crate::vbios::gb20x::Gb20xLayout;
-use crate::vbios::image_chain::RomImage;
+use crate::gb20x::Gb20xLayout;
+use crate::image_chain::RomImage;
 
 fn u16_at(data: &[u8], a: usize) -> Result<u16, Error> {
     Ok(u16::from(*data.get(a).ok_or("vbios: oob")?)
@@ -340,7 +340,7 @@ pub fn notebook_power_layout(data: &[u8], layout: &Gb20xLayout) -> Result<bool, 
 
 /// 单 rail（NVVDD-only）判定。
 pub fn single_rail(data: &[u8], layout: &Gb20xLayout) -> bool {
-    crate::vbios::gb20x::rail_count(data, layout).unwrap_or(0) == 1
+    crate::gb20x::rail_count(data, layout).unwrap_or(0) == 1
 }
 
 /// 运行时功率限开关槽（笔记本布局 P 头 +22）。
@@ -581,7 +581,7 @@ pub struct ThermalTempPatch {
 
 /// 修复链上每个 PCIR/NPDS 镜像的加性校验（patch 车道共用收尾）。
 fn repair_legacy_image_checksum(img: &mut [u8]) -> Result<(), Error> {
-    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
+    crate::image_chain::repair_image_checksums(img).map(|_| ())
 }
 
 /// GB20x 热策略温度墙写：条目 `entry_index` 的三温度（1/32 ℃ i16 LE，
@@ -815,7 +815,7 @@ pub struct DramPoint {
 
 /// DRAM 点（时钟表 DRAM 行点名；0x03|0x13 旗标、时钟严格升序）。
 pub fn dram_points(data: &[u8], layout: &Gb20xLayout) -> Result<Vec<DramPoint>, Error> {
-    let ranges = crate::vbios::gb20x::clock_ranges(data, layout)?;
+    let ranges = crate::gb20x::clock_ranges(data, layout)?;
     let dram = ranges
         .iter()
         .find(|r| r.domain == "DRAM")
@@ -921,7 +921,7 @@ fn vfe_referrers(
 
 /// GPC 曲线偏移槽（compare MHz 根 + 常量 MHz 偏移槽）。
 pub fn gpc_curve(data: &[u8], layout: &Gb20xLayout) -> Result<GpcCurveSlot, Error> {
-    let ranges = crate::vbios::gb20x::clock_ranges(data, layout)?;
+    let ranges = crate::gb20x::clock_ranges(data, layout)?;
     let gpc = ranges
         .iter()
         .find(|r| r.domain == "GPC")
@@ -1261,7 +1261,7 @@ fn vfe_geometry(data: &[u8], layout: &Gb20xLayout) -> Result<(usize, usize, usiz
 pub fn runtime_hooks(data: &[u8], layout: &Gb20xLayout) -> Result<HookReport, Error> {
     let (vfe_at, variables, equations, count) = vfe_geometry(data, layout)?;
     let rail = p_pointer(layout, data, 0x68)?;
-    let rows = crate::vbios::gb20x::rail_count(data, layout)?;
+    let rows = crate::gb20x::rail_count(data, layout)?;
     let p_size = layout.bit.token(b'P').map(|t| t.size).unwrap_or(0);
     let layout_ok = data[vfe_at..vfe_at + 6] == HOOK_VFE_HEADER[0].0
         && data[vfe_at + 7..vfe_at + 14] == HOOK_VFE_HEADER[0].1
@@ -1496,10 +1496,10 @@ pub fn follow_ov(data: &[u8], layout: &Gb20xLayout) -> Result<Option<FollowOv>, 
         return Ok(None);
     }
     let at = equations + 25 * usize::from(index);
-    let eqv = crate::vbios::gb20x::vfe(data, layout)?;
+    let eqv = crate::gb20x::vfe(data, layout)?;
     let value = eqv
         .equation(index)
-        .and_then(crate::vbios::vfe::constant_equation_uv);
+        .and_then(crate::vfe::constant_equation_uv);
     let Some(value) = value else {
         return Ok(None);
     };
@@ -1509,7 +1509,7 @@ pub fn follow_ov(data: &[u8], layout: &Gb20xLayout) -> Result<Option<FollowOv>, 
     let Some(names) = names else {
         return Ok(None);
     };
-    let rail_rows = crate::vbios::gb20x::rail_count(data, layout)?;
+    let rail_rows = crate::gb20x::rail_count(data, layout)?;
     let own: Vec<usize> = (0..rail_rows)
         .flat_map(|i| [0x0D, 0x0F, 0x11].map(|o| rail + 5 + 65 * i + o))
         .collect();
@@ -1597,7 +1597,7 @@ pub fn patch_fan_force(
         img[off..off + 2].copy_from_slice(&rpm.to_le_bytes());
     }
     // 修复首个 legacy 镜像加性校验。
-    let base = crate::vbios::legacy::find_image_base(img)
+    let base = crate::legacy::find_image_base(img)
         .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
     let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
     let end = (base + size).min(img.len());
@@ -1639,7 +1639,7 @@ pub fn patch_perf_cf_target(
         })?;
     let off = c.offset + 3;
     img[off..off + 4].copy_from_slice(&target_raw.to_le_bytes());
-    let base = crate::vbios::legacy::find_image_base(img)
+    let base = crate::legacy::find_image_base(img)
         .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
     let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
     let end = (base + size).min(img.len());
@@ -1689,7 +1689,7 @@ pub fn patch_perf_cf_policy(
         pol.flags & !0x80
     };
     img[off] = new_flags;
-    let base = crate::vbios::legacy::find_image_base(img)
+    let base = crate::legacy::find_image_base(img)
         .ok_or_else(|| Error::from("vbios: 55 AA base not found for checksum repair"))?;
     let size = (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
     let end = (base + size).min(img.len());
@@ -1715,7 +1715,7 @@ mod tests {
             eprintln!("skip: GB206.rom not present");
             return;
         };
-        let Ok(layout) = crate::vbios::gb20x::parse_layout(&d0) else {
+        let Ok(layout) = crate::gb20x::parse_layout(&d0) else {
             eprintln!("skip: GB206.rom does not parse as GB20x");
             return;
         };
@@ -1765,9 +1765,9 @@ mod tests {
 
         // 链上每个 PCIR/NPDS 镜像的加性校验归零（GB20x 完整 dump 带前缀，
         // 不能拿 base..文件尾的整段和来判）。
-        let (_, _, issues) = crate::vbios::image_chain::scan_images(&img);
+        let (_, _, issues) = crate::image_chain::scan_images(&img);
         assert!(issues.is_empty(), "image chain issues: {issues:?}");
-        let images = crate::vbios::image_chain::checksum_images(&img);
+        let images = crate::image_chain::checksum_images(&img);
         assert!(!images.is_empty());
         for im in &images {
             let sum = img[im.start..im.end]

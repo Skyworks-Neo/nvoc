@@ -12,7 +12,7 @@
 //!   值指纹(mW 值集 + F7 记录 0x3F7 + PowerRoot 同页指纹)→ 存 JSON。
 //! diff:重扫快照 A 的候选页,dword 级 diff,定位 90000→95000 变化页。
 //! read:按 NVOC_POWER_READ_VA 直读 root 对象并解析八字段(L3 身份基线)。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvoc_core::kmd::layout_probe::{NvlddmkmLayout, probe as probe_layout};
 use nvoc_core::kmd::pagewalk::{

@@ -1706,8 +1706,55 @@ pub fn build_module(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vbios::image_chain::testutil::push_image;
     use std::path::PathBuf;
+
+    /// 合成镜像测试助手（原 vbios::image_chain::testutil，拆 leaf crate 后
+    /// 只在 core 内保留最小副本）。
+    fn push_image(
+        buf: &mut Vec<u8>,
+        sig: [u8; 2],
+        image_type: u8,
+        device: u16,
+        last: bool,
+        header_size: u16,
+        npde_last: Option<bool>,
+    ) -> (usize, usize, usize) {
+        debug_assert!(buf.len().is_multiple_of(512));
+        let start = buf.len();
+        let raw = 0x40 + usize::from(header_size) + usize::from(npde_last.is_some()) * 0x10;
+        let size = raw.div_ceil(512) * 512;
+        buf.resize(start + size, 0xFF);
+        buf[start..start + 2].copy_from_slice(&sig);
+        let header = start + 0x40;
+        buf[start + 0x18..start + 0x1A].copy_from_slice(&0x40u16.to_le_bytes());
+        buf[header..header + 4].copy_from_slice(if sig == [0x55, 0xAA] {
+            b"PCIR".as_slice()
+        } else {
+            b"NPDS".as_slice()
+        });
+        buf[header + 4..header + 6].copy_from_slice(&0x10DEu16.to_le_bytes());
+        buf[header + 6..header + 8].copy_from_slice(&device.to_le_bytes());
+        buf[header + 0x0A..header + 0x0C].copy_from_slice(&header_size.to_le_bytes());
+        buf[header + 0x10..header + 0x12].copy_from_slice(&((size / 512) as u16).to_le_bytes());
+        buf[header + 0x14] = image_type;
+        buf[header + 0x15] = if last { 0x80 } else { 0x00 };
+        if let Some(nl) = npde_last {
+            let at = (header + usize::from(header_size) + 0xF) & !0xF;
+            buf[at..at + 4].copy_from_slice(b"NPDE");
+            buf[at + 4..at + 6].copy_from_slice(&0x101u16.to_le_bytes());
+            buf[at + 6..at + 8].copy_from_slice(&0x0Cu16.to_le_bytes());
+            buf[at + 0x0A] = if nl { 0x80 } else { 0x00 };
+        }
+        repair_checksum(buf, start, size);
+        (start, start + size, header)
+    }
+
+    fn repair_checksum(buf: &mut [u8], start: usize, size: usize) {
+        let end = start + size;
+        buf[end - 1] = 0;
+        let sum = buf[start..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        buf[end - 1] = sum.wrapping_neg();
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(

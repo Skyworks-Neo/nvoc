@@ -369,7 +369,7 @@ fn py_onefile(root: &Path) -> Res<()> {
     // into the uv environment before pyinstaller freezes it. Shared with
     // doctor::setup (and release.yml) through util::maturin_develop.
     util::step("pyinstaller prerequisite: pynvoc (maturin develop --release)");
-    let mut maturin = util::maturin_develop(root, true);
+    let mut maturin = util::maturin_develop(root, true, None);
     util::run(&mut maturin)?;
 
     util::step("pyinstaller: onefile GUI + TUI (concurrent)");

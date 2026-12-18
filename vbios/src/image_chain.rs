@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use crate::error::Error;
-use crate::vbios::families::Family;
+use crate::families::Family;
 
 // ── 基础读取助手 ────────────────────────────────────────────────────────
 

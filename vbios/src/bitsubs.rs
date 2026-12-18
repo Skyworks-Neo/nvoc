@@ -9,7 +9,7 @@
 //!    parse_at 同款）；group_count 为 u8@+0（TU106=10）。
 
 use crate::error::Error;
-use crate::vbios::legacy::{bit_entries, find_bit_signature, find_image_base, relocate_ptr};
+use crate::legacy::{bit_entries, find_bit_signature, find_image_base, relocate_ptr};
 
 /// BIT 目录一行（id/ver/len/offset，offset 为镜像相对）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +39,7 @@ pub fn directory(data: &[u8]) -> Result<Vec<BitTokenRow>, Error> {
         .collect())
 }
 
-fn locate(
-    data: &[u8],
-    what: &str,
-) -> Result<(usize, usize, Vec<crate::vbios::legacy::BitEntry>), Error> {
+fn locate(data: &[u8], what: &str) -> Result<(usize, usize, Vec<crate::legacy::BitEntry>), Error> {
     let img = find_image_base(data)
         .ok_or_else(|| Error::from(format!("{what}: 55 AA base not found")))?;
     let sig = find_bit_signature(data, img)
@@ -53,7 +50,7 @@ fn locate(
 
 /// token 数据区绝对偏移（镜像相对 offset + img 基址；token 内指针再走
 /// relocate_ptr）。
-fn token_abs(entries: &[crate::vbios::legacy::BitEntry], img: usize, id: u8) -> Option<usize> {
+fn token_abs(entries: &[crate::legacy::BitEntry], img: usize, id: u8) -> Option<usize> {
     let e = entries.iter().find(|e| e.id == id)?;
     Some(img + usize::from(e.offset))
 }

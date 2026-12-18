@@ -10,7 +10,7 @@ license = "Apache-2.0"
 
 [dependencies]
 clap = { workspace = true }
-nvoc-core = { workspace = true }
+nvoc-core = { workspace = true, features = ["full"] }
 nvoc-cli-common = { workspace = true }
 nvml-wrapper = { workspace = true }
 serde_json = { workspace = true }

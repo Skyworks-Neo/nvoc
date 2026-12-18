@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "core",
+  "vbios",
   "cli-common",
   "cli",
   "auto-optimizer",
@@ -32,8 +33,19 @@ opt-level = 2
 lto = "thin"
 codegen-units = 8
 
+# Fast setup/dev-only profile for pynvoc (cargo xtask setup). It inherits
+# release's panic/codegen-units/incremental settings but trades some runtime
+# optimization for compile time: clean pynvoc builds drop from ~71s to ~59s.
+# Cargo puts these artifacts in target/pynvoc-dev, so target/release and
+# release.yml/PyInstaller keep using the full [profile.release] profile.
+[profile.pynvoc-dev]
+inherits = "release"
+opt-level = 1
+lto = "off"
+
 [workspace.dependencies]
-nvoc-core = { path = "./core" }
+nvoc-core = { path = "./core", default-features = false }
+nvoc-vbios = { path = "./vbios" }
 nvoc-cli-common = { path = "./cli-common" }
 
 anyhow = "*"
@@ -68,19 +80,7 @@ capstone = { version = "0.14", default-features = false, features = [
 ] }
 serde_json = "1.0"
 windows-service = "0.8.0"
-windows-sys = { version = "0.101.0", features = [
-    "Win32",
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_EventLog",
-    "Win32_System_IO",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
-    "Win32_System_Services",
-] }
+windows-sys = { version = "0.101.0" }
 libloading = "0.9"
 # core/src/rm.rs 的 /dev/nvidiactl ioctl 通道（Linux-only）。
 libc = "0.2"

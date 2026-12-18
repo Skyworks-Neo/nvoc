@@ -16,12 +16,12 @@
 use sha2::{Digest, Sha384};
 
 use crate::error::Error;
-use crate::vbios::image_chain::{
+use crate::image_chain::{
     BitDirectory, RomImage, bit_pointer, f32_at, find_bit_directory, image_chains, scan_images,
     u16_at, u32_at,
 };
-use crate::vbios::tables_v3::{ClockRange, RailRole, VminInfo};
-use crate::vbios::vfe::{self, VfeLayout, VfeTable};
+use crate::tables_v3::{ClockRange, RailRole, VminInfo};
+use crate::vfe::{self, VfeLayout, VfeTable};
 
 /// GB20x rail 表头前缀（v0x30，行 0x41；byte 3 = rail 数）。
 const RAIL_HEADER_PREFIX: [u8; 3] = [0x30, 0x05, 0x41];
@@ -290,7 +290,7 @@ pub fn parse_layout(data: &[u8]) -> Result<Gb20xLayout, Error> {
         data,
         &pci,
         &extended,
-        crate::vbios::families::Family::BlackwellGb20x,
+        crate::families::Family::BlackwellGb20x,
     );
     Ok(Gb20xLayout {
         legacy,
@@ -898,8 +898,8 @@ pub fn clock_ranges(data: &[u8], layout: &Gb20xLayout) -> Result<Vec<ClockRange>
             } else {
                 UNKNOWN_DOMAINS[i - names.len()]
             },
-            minimum_mhz: crate::vbios::image_chain::i16_at(data, row + 3)?,
-            maximum_mhz: crate::vbios::image_chain::i16_at(data, row + 5)?,
+            minimum_mhz: crate::image_chain::i16_at(data, row + 3)?,
+            maximum_mhz: crate::image_chain::i16_at(data, row + 5)?,
             minimum_offset: row + 3,
             maximum_offset: row + 5,
             range_stored: true,
@@ -1247,7 +1247,7 @@ pub fn patch_voltage_wall_millivolts(
             img[*off..*off + 4].copy_from_slice(&uv.to_le_bytes());
         }
     }
-    crate::vbios::image_chain::repair_image_checksums(img)?;
+    crate::image_chain::repair_image_checksums(img)?;
     Ok(patches)
 }
 

@@ -292,7 +292,7 @@ impl DcbBlock {
     pub fn primary(data: &[u8]) -> Option<DcbBlock> {
         let blocks = find_dcb_blocks(data);
         let first = blocks.first()?;
-        if let Some(img) = crate::vbios::legacy::find_image_base(data)
+        if let Some(img) = crate::legacy::find_image_base(data)
             && let Some([lo, hi]) = data.get(img + 0x36..img + 0x38)
         {
             let anchored = img + (usize::from(*lo) | usize::from(*hi) << 8);

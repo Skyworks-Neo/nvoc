@@ -12,7 +12,7 @@
 //! envytools 枚举停在 Turing 前不含 0x10/0x30 观测值）：u32 低 10 位 =
 //! drive 线（0x1F=无）+ auxch 线（0x1F=无）。
 
-use crate::vbios::dcb::DcbBlock;
+use crate::dcb::DcbBlock;
 
 /// 主 DCB 块的指针子表族全集（[`parse_all`] 产物）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub struct DcbExtTables {
 /// legacy 镜像相对，经 [`legacy::find_image_base`] 折算为文件偏移。
 pub fn parse_all(data: &[u8]) -> Option<DcbExtTables> {
     let block = DcbBlock::primary(data)?;
-    let img = crate::vbios::legacy::find_image_base(data)?;
+    let img = crate::legacy::find_image_base(data)?;
     let ptrs = header_ptrs(data, &block)?;
     let abs = |rel: u16| -> Option<usize> {
         if rel == 0 {

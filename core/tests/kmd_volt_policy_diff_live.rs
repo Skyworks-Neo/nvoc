@@ -24,7 +24,7 @@
 //! 判读:C/D 臂同款纪律——diff 空 ⇒ 策略对象不在镜像节(转池邻域/指针跳);
 //! 随动字段即 target/current 内核存储;静态 1020000 副本即 vbios 墙补丁候选。
 
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvapi::PhysicalGpu;
 use nvoc_core::kmd::board::{BoardLiveValues, locate_board_window_candidates};

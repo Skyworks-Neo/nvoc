@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
-use crate::vbios::image_chain::scan_images;
+use crate::image_chain::scan_images;
 
 /// 每 run 最多输出的十六进制字节数（run 仍报告完整长度）。
 const MAX_RUN_HEX: usize = 64;
@@ -91,8 +91,8 @@ pub fn image_spans(data: &[u8]) -> Vec<ImageSpan> {
             start: im.start,
             end: im.end,
             kind: match im.kind {
-                crate::vbios::image_chain::ImageKind::Pcir => "PCIR",
-                crate::vbios::image_chain::ImageKind::Npds => "NPDS",
+                crate::image_chain::ImageKind::Pcir => "PCIR",
+                crate::image_chain::ImageKind::Npds => "NPDS",
             },
             image_type: im.image_type,
             checksum_ok: im.end <= data.len()

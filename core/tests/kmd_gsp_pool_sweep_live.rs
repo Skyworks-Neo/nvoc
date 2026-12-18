@@ -25,7 +25,7 @@
 //! ```text
 //! cargo test --release -p nvoc-core --test kmd_gsp_pool_sweep_live -- --ignored --nocapture
 //! ```
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use std::collections::HashMap;
 use std::env;

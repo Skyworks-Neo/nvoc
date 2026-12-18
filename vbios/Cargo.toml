@@ -1,0 +1,13 @@
+[package]
+name = "nvoc-vbios"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+description = "Read-only NVIDIA vBIOS parsing and patching primitives"
+keywords = ["nvidia", "bios", "vbios", "parser"]
+license = "Apache-2.0"
+
+[dependencies]
+serde = { workspace = true }
+sha2 = { workspace = true }

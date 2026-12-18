@@ -88,7 +88,7 @@ idalib 打开 exe 后按戳常量字节搜定位实现区：`C8 0A 02 00`(0x200A
   (sub_1402898B0/BE0,1024B 身份块匹配,不符报 "installed voltage offsets do
   not match this GPU")。
 - **结论**:mVolt+ 的 621.01+ "BIOS override" = **PerfVFE Var/Equ 表改写**——
-  驱动侧 vBIOS 策略镜像(与 core/src/vbios/vfe.rs 的 vBIOS 侧 VFE 脚本同族,
+  驱动侧 vBIOS 策略镜像(与 vbios/src/vfe.rs 的 vBIOS 侧 VFE 脚本同族,
   语义可对照);乘 boost-0% 门与毒签/身份/收敛三重防护。**5060 Ti 抬墙的
   用户态可行道 = Var SetControl(0x79FA23A2/RM 0x2080E0B0)——nvapi-rs 已注册
   ID、读三件套已封装,唯一缺口 = SET 写封装 + mVolt+ 协议(64B 头/毒签/收敛)。**
@@ -467,7 +467,7 @@ vBIOS override 全车道（评估与勘误见
   - `core/src/module_patch.rs`——锚点插入补丁器（EOL 自适应、逐点幂等、
     备份 `.nvoc-vbios-orig/`），锚点对本地 620.70.06 克隆逐行核实，
     集成测试真锚全命中（合成树 + 真 4 文件双测）。
-  - `core/src/vbios/payload.rs`——解析器 Rust 移植 + first-bank 裁切 +
+  - `vbios/src/payload.rs`——解析器 Rust 移植 + first-bank 裁切 +
     FF 尾修剪 + checksum 兜底 + 族门（Pascal/未知拒绝）。真 fixture：
     **TU106 1.rom 328 KB 直接可出 payload；GB206 裁切后仍 1.08 MB 超限**
     → GB20x/Ampere/Ada 需要 vix normalize 的 EFI 丢弃 representation

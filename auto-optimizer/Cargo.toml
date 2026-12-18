@@ -50,4 +50,4 @@ once_cell = "1.21.4"
 cli-stressor-rs = { path = "../cli-stressor-rs", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_EventLog"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_EventLog"] }

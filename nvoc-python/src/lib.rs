@@ -6415,7 +6415,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reset_fan_curve, m)?)?;
     m.add_function(wrap_pyfunction!(reset_core_clocks, m)?)?;
     m.add_function(wrap_pyfunction!(reset_mem_clocks, m)?)?;
-    m.add_function(wrap_pyfunction!(reset_vfp_lock, m)?)?;
     m.add_function(wrap_pyfunction!(reset_all, m)?)?;
     Ok(())
 }

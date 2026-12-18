@@ -9,7 +9,7 @@
 //! pmxdrv.sys 取自 `reverse/xocd/pmxdrv.sys`(xOCD.exe 内嵌资源提取,Intel
 //! 签名,SHA256 B1A8EE1222EEA5F199028D90B9B77C2ACF46D6D84A9E125403B2888C6F681C72);
 //! 不入库(Intel 专有二进制),留在 reverse/ 车道。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvoc_core::kmd::pagewalk::{
     PeFingerprint, discover_root, find_loaded_module, read_virtual, verify_live_header,

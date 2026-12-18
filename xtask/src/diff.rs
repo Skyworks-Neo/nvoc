@@ -32,6 +32,7 @@ impl TestPlan {
             // crate it touched, so it belongs in the full plan too.
             cargo_crates: vec![
                 "nvoc-core",
+                "nvoc-vbios",
                 "nvoc-cli",
                 "nvoc-srv",
                 "pynvoc",
@@ -68,8 +69,8 @@ struct Component {
 const COMPONENTS: &[Component] = &[
     Component {
         name: "nvoc-core",
-        globs: &["core/"],
-        crates: &["nvoc-core"],
+        globs: &["core/", "vbios/"],
+        crates: &["nvoc-core", "nvoc-vbios"],
         pytest: &[],
     },
     Component {

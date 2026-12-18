@@ -19,7 +19,7 @@
 //! 候选 dump(13 region 指针 + 各 region 首 4KB TGP 值共现 + region+40 回调链)。
 //! 预算:发现轮 ≤768 + 扩展域 ≤1024 + dump ≤64,总 ≤1856 < 2000(BSOD 纪律)。
 //! 前置:PMXDRV 传输在位 + 管理员令牌。#cfg(ignore):需活体环境。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use std::collections::HashSet;
 

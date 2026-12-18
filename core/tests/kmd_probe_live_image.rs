@@ -4,7 +4,7 @@
 //! 地面真值来源:idalib 逆向(2026-10-07,F7 签名唯一命中 0x4ED848 →
 //! 生成器 0x4ED6B0;state 链 sub_1401060D0 实证)——与 610.74 数据面零漂移。
 //! 镜像不入库:缺文件时 skip(不算失败)。路径可用 NVOC_PROBE_IMAGE 覆盖。
-#![cfg(windows)]
+#![cfg(all(windows, feature = "kmd"))]
 
 use nvoc_core::kmd::layout_probe::probe;
 use std::path::Path;

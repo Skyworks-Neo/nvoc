@@ -6,7 +6,7 @@
 //!    头注三方一致,防 .sys 被静默调包);
 //! 2. `extract_pmxdrv_sys()` 落盘内容逐字节 == 载荷(写-读回链路完整,
 //!    SCM 装载吃的就是这份磁盘镜像)。
-#![cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#![cfg(all(target_os = "windows", target_arch = "x86_64", feature = "kmd"))]
 
 use nvoc_core::kmd::power::{PMXDRV_SYS, PMXDRV_SYS_SHA256, extract_pmxdrv_sys};
 use sha2::{Digest, Sha256};

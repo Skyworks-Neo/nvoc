@@ -66,7 +66,7 @@ PciIo 映射 BAR0（16MiB）→读：`PMC_BOOT_0`（芯片 ID）、MMU PLM 0x1fa
 ### M2 资产管线 + mock 事务（2–4 天，无 GPU）
 
 - 钉 hash 下载 Turing 驱动源/nvidia-utils 包（沿 gpu-unlock 的 artifacts 清单惯例，本地再生不分发）；
-- Rust 重写 `extract_boot_assets`（ELF 段+BINDATA 抽取）+复用既有 FWSEC V2 描述符解码（`core/src/vbios/legacy.rs`，提交 8353da3）；
+- Rust 重写 `extract_boot_assets`（ELF 段+BINDATA 抽取）+复用既有 FWSEC V2 描述符解码（`vbios/src/legacy.rs`，提交 8353da3）；
 - **host 侧 mock 事务测试**：移植 gpu-unlock `tests/test_unlock_adapter.c` 的行为级假 MMIO 模式（WPR2 仅在模拟 FWSEC 后出现、SS 掩码、FLR 时序、DMA 簿记）到 Rust 单测——此件同时反哺 kmd 车道。
 **验收**：资产逐级 SHA-256 校验通过；mock 下全事务状态机绿（含故障注入路径：marker 不符/HALT 不置位/WPR2 预启/尺寸不符）。
 

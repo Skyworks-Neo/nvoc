@@ -5,13 +5,15 @@
 
 // layout_probe（及其 capstone 依赖）只在 Windows 下编译——探针的
 // 消费场景（nvlddmkm 功耗墙 RE）全部在 Windows 主机上。
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "kmd")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("probe_image is Windows-only (kmd layout_probe is cfg(windows))");
+    eprintln!(
+        "probe_image is Windows-only and needs `--features kmd` (kmd layout_probe is cfg(windows))"
+    );
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "kmd"))]
 fn main() -> std::process::ExitCode {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!("usage: probe_image <nvlddmkm.sys path>");

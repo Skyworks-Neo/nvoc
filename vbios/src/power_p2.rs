@@ -12,7 +12,7 @@
 //! 只报告原始 u16，不做 MHz 换算断言。
 
 use crate::error::Error;
-use crate::vbios::legacy::{bit_entries, find_bit_signature, find_image_base, relocate_ptr};
+use crate::legacy::{bit_entries, find_bit_signature, find_image_base, relocate_ptr};
 
 /// 解析 BIT 'P' 指定槽位：非零 u32 → 重定位后的目标偏移。
 fn slot_target(data: &[u8], slot: usize) -> Result<Option<(u32, usize)>, Error> {
@@ -237,7 +237,7 @@ pub fn patch_power_budget_limits_mw(
         }
     }
     if wrote {
-        crate::vbios::image_chain::repair_image_checksums(img)?;
+        crate::image_chain::repair_image_checksums(img)?;
     }
     Ok(out)
 }
@@ -424,7 +424,7 @@ pub fn patch_power_budget_peak_mw(
     // 修复链上每个 PCIR/NPDS 镜像的加性校验。功率 cap 表在 BIT 'P' 指向
     // 的数据镜像里，可能不是最后一个镜像——旧实现的 +2 u16 长度溢出到
     // 文件尾，只修了最后一个镜像，中间镜像校验坏 = 驱动 code 43。
-    crate::vbios::image_chain::repair_image_checksums(img)?;
+    crate::image_chain::repair_image_checksums(img)?;
     Ok(patched)
 }
 
@@ -994,7 +994,7 @@ mod tests {
         }
 
         // 所在镜像（首个 55 AA，长度 = 头 +2 u16 ×512）加性和 ≡ 0。
-        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
+        let base = crate::legacy::find_image_base(&img).expect("base");
         let size = (usize::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8)) * 512;
         let end = (base + size).min(img.len());
         let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));
@@ -1039,7 +1039,7 @@ mod tests {
                 assert_eq!(b.raw_hex, a.raw_hex, "entry {} must be untouched", b.index);
             }
         }
-        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
+        let base = crate::legacy::find_image_base(&img).expect("base");
         let size = (usize::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8)) * 512;
         let end = (base + size).min(img.len());
         let sum = img[base..end].iter().fold(0u8, |a, &x| a.wrapping_add(x));

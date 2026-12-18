@@ -24,6 +24,15 @@ impl From<::nvapi::hi::NvapiError> for Error {
     }
 }
 
+impl From<nvoc_vbios::Error> for Error {
+    fn from(e: nvoc_vbios::Error) -> Self {
+        match e {
+            nvoc_vbios::Error::Str(s) => Self::Str(s),
+            nvoc_vbios::Error::Custom(s) => Self::Custom(s),
+        }
+    }
+}
+
 impl Error {
     pub fn is_allowable_nvapi_reset_error(&self) -> bool {
         matches!(

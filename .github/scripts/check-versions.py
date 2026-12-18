@@ -17,6 +17,7 @@ import tomllib
 
 CRATES = [
     "core",
+    "vbios",
     "cli-common",
     "cli",
     "auto-optimizer",

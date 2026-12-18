@@ -14,7 +14,7 @@
 //! - **rail 表**（P+0x68）：Ada V20（`20 05 1f 01 00`，行 0x1F）、
 //!   Ampere V20（17B 行，1-2 轨）、Turing 1x（`10 05 0e 01 00`，14B 行）。
 //!   选择器：REL/ALT/OV（u8）+ 评估 VMIN；boot 电压 u32 uV。
-//! - **VFE**（P+0x20）：见 [`crate::vbios::vfe`]。Ada 方程 25B/链接 u16、
+//! - **VFE**（P+0x20）：见 [`crate::vfe`]。Ada 方程 25B/链接 u16、
 //!   Ampere/Turing 24B/链接 u8。
 //! - **时钟**（C+8）：Ada/Ampere GV HAL v0x40（10 行 + 每 rail 3B 子条
 //!   目）、Turing v0x35（10×11B，master 行存偏移 min/max）。
@@ -25,12 +25,12 @@
 //! warning（本模块只读，不写回）。
 
 use crate::error::Error;
-use crate::vbios::families::Family;
-use crate::vbios::image_chain::{
+use crate::families::Family;
+use crate::image_chain::{
     BitDirectory, RomImage, bit_pointer, find_bit_directory, i16_at, image_chains, scan_images,
     u16_at, u32_at,
 };
-use crate::vbios::vfe::{self, VfeLayout, VfeTable};
+use crate::vfe::{self, VfeLayout, VfeTable};
 
 /// 3x 功率策略变体：(version, header_size, entry_size)。
 const ADA_POWER_VARIANTS: [(u8, u8, u8); 3] =
@@ -801,7 +801,7 @@ pub struct RailRoleEquation {
     pub absent: bool,
     pub boot_voltage_uv: u32,
     pub equation_offset: Option<usize>,
-    pub equation_kind: Option<crate::vbios::vfe::OutputKind>,
+    pub equation_kind: Option<crate::vfe::OutputKind>,
     /// 输出钳位 (min, max) µV（电压输出方程才有）。
     pub output_uv: Option<(f32, f32)>,
     /// clamp max 字段绝对偏移。
@@ -862,7 +862,7 @@ pub fn rail_equations(data: &[u8], ctx: &TableContext) -> Result<Vec<RailRoleEqu
                     item.maximum_offset = Some(equation.offset + 7);
                 }
                 item.editable_ceiling = matches!(role, RailRole::Rel | RailRole::Alt)
-                    && kind == crate::vbios::vfe::OutputKind::TemperatureDerated;
+                    && kind == crate::vfe::OutputKind::TemperatureDerated;
             }
             out.push(item);
         }
@@ -878,7 +878,7 @@ pub struct RailLimit {
     /// REL 方程索引。
     pub rel_equation_index: u16,
     pub equation_offset: usize,
-    pub equation_kind: crate::vbios::vfe::OutputKind,
+    pub equation_kind: crate::vfe::OutputKind,
     pub output_minimum_uv: f32,
     pub output_maximum_uv: f32,
     pub maximum_offset: usize,
@@ -1297,7 +1297,7 @@ pub fn patch_clock_range_delta(
     let p = plan_clock_range_delta(img, ctx, domain_index, min_mhz, max_mhz)?;
     img[p.minimum_offset..p.minimum_offset + 2].copy_from_slice(&min_mhz.to_le_bytes());
     img[p.maximum_offset..p.maximum_offset + 2].copy_from_slice(&max_mhz.to_le_bytes());
-    crate::vbios::image_chain::repair_image_checksums(img)?;
+    crate::image_chain::repair_image_checksums(img)?;
     Ok(p)
 }
 
@@ -1578,9 +1578,9 @@ pub fn bank_layout(data: &[u8], ctx: &TableContext, chain_count: usize) -> Optio
 pub fn detect_family(data: &[u8]) -> Option<(Family, bool)> {
     let (pci, _extended, _issues) = scan_images(data);
     let legacy = pci.iter().find(|p| p.is_legacy())?;
-    let versions = crate::vbios::families::scan_bios_versions(data);
+    let versions = crate::families::scan_bios_versions(data);
     let refs: Vec<&str> = versions.iter().map(|s| s.as_str()).collect();
-    if let Some(f) = crate::vbios::families::architecture(legacy.device, &refs).family
+    if let Some(f) = crate::families::architecture(legacy.device, &refs).family
         && f.in_scope()
     {
         return Some((f, false));
@@ -1684,7 +1684,7 @@ pub fn voltage_walls(data: &[u8], ctx: &TableContext) -> Result<Vec<VoltageWall3
                     w.minimum_offset = Some(at + 3);
                     w.maximum_offset = Some(at + 7);
                     w.constant_offset = Some(at + 11);
-                    w.constant_uv = crate::vbios::vfe::constant_equation_uv(equation);
+                    w.constant_uv = crate::vfe::constant_equation_uv(equation);
                     if matches!(equation.kind_raw, 2 | 3)
                         && equation.next.is_none()
                         && let Some((lo, hi)) = equation.clamp
@@ -1767,7 +1767,7 @@ pub fn locate_voltage_wall_writes(
         if !lo.is_finite() || !hi.is_finite() {
             return Err(Error::from("vbios: wall equation clamp is not finite"));
         }
-        let is_constant = crate::vbios::vfe::constant_equation_uv(equation).is_some();
+        let is_constant = crate::vfe::constant_equation_uv(equation).is_some();
         let mut writes = Vec::new();
         if is_constant {
             for off in [at + 3, at + 7, at + 11] {
@@ -1782,7 +1782,7 @@ pub fn locate_voltage_wall_writes(
             role_name: wall_role_name(role),
             writes,
             old_clamp_uv: Some((lo, hi)),
-            old_constant_uv: crate::vbios::vfe::constant_equation_uv(equation),
+            old_constant_uv: crate::vfe::constant_equation_uv(equation),
         });
     }
     if out.is_empty() {
@@ -1931,7 +1931,7 @@ pub struct ThermalTempPatch {
 
 /// 修复链上每个 PCIR/NPDS 镜像的加性校验（patch 车道共用收尾）。
 fn repair_legacy_image_checksum(img: &mut [u8]) -> Result<(), Error> {
-    crate::vbios::image_chain::repair_image_checksums(img).map(|_| ())
+    crate::image_chain::repair_image_checksums(img).map(|_| ())
 }
 
 /// 3x 热策略温度墙写：条目 `entry_index` 的三温度（1/32 ℃ i16 LE，位于
@@ -2613,7 +2613,7 @@ pub fn patch_perf_cf_policy_3x(
 
 #[cfg(test)]
 mod tests {
-    use crate::vbios::image_chain::{f32_at, testutil::*};
+    use crate::image_chain::{f32_at, testutil::*};
 
     use super::*;
 
@@ -2782,14 +2782,11 @@ mod tests {
         assert!((limits[0].output_maximum_uv - 1_200_000.0).abs() < 1.0);
         assert_eq!(
             limits[0].equation_kind,
-            crate::vbios::vfe::OutputKind::TemperatureDerated
+            crate::vfe::OutputKind::TemperatureDerated
         );
         let eqs = rail_equations(&buf, &ctx).unwrap();
         let ov = eqs.iter().find(|e| e.role == RailRole::Ov).unwrap();
-        assert_eq!(
-            ov.equation_kind,
-            Some(crate::vbios::vfe::OutputKind::Constant)
-        );
+        assert_eq!(ov.equation_kind, Some(crate::vfe::OutputKind::Constant));
         let rel = eqs.iter().find(|e| e.role == RailRole::Rel).unwrap();
         assert!(rel.editable_ceiling); // 温度降额 REL 的 clamp max 可抬（本 parser 只读）
         let vmin = rail_vmin(&buf, &ctx).unwrap();
@@ -2851,7 +2848,7 @@ mod tests {
         // 链上每个 PCIR/NPDS 镜像校验归零。
         let (_, _, issues) = scan_images(&img);
         assert!(issues.is_empty(), "image chain issues: {issues:?}");
-        let chain = crate::vbios::image_chain::checksum_images(&img);
+        let chain = crate::image_chain::checksum_images(&img);
         for im in &chain {
             let sum = img[im.start..im.end]
                 .iter()
@@ -3093,7 +3090,7 @@ mod tests {
         }
 
         // 镜像加性校验归零。
-        let base = crate::vbios::legacy::find_image_base(&img).expect("base");
+        let base = crate::legacy::find_image_base(&img).expect("base");
         let size =
             (u32::from(u16::from(img[base + 2]) | u16::from(img[base + 3]) << 8) as usize) * 512;
         let end = (base + size).min(img.len());

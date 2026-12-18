@@ -486,6 +486,8 @@ fn cross_check_arm64_release(root: &std::path::Path) -> Res<()> {
         .args([
             "check",
             "-p",
+            "nvoc-vbios",
+            "-p",
             "nvoc-cli",
             "-p",
             "nvoc-auto-optimizer",

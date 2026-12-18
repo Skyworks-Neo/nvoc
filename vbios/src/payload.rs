@@ -332,7 +332,7 @@ pub fn build_payload(dump: &[u8], expected: Option<(u16, u16)>, transform: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vbios::image_chain::testutil::push_image;
+    use crate::image_chain::testutil::push_image;
 
     /// 双 bank 合成 dump：bank0 = legacy + 数据镜像 + FF 尾填充，bank1 = legacy 副本。
     #[test]

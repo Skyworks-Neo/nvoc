@@ -414,7 +414,12 @@ fn analyze_gb20x(data: &[u8], out: &mut String) -> (bool, String) {
     (ok, out.clone())
 }
 
-fn report(label: &str, r: Result<String, nvoc_core::Error>, out: &mut String, ok: &mut bool) {
+fn report(
+    label: &str,
+    r: Result<String, nvoc_core::vbios::Error>,
+    out: &mut String,
+    ok: &mut bool,
+) {
     match r {
         Ok(s) => {
             let _ = writeln!(out, "  {label}: {s}");

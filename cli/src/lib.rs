@@ -147,6 +147,12 @@ impl From<nvoc_core::Error> for CliError {
     }
 }
 
+impl From<nvoc_core::vbios::Error> for CliError {
+    fn from(value: nvoc_core::vbios::Error) -> Self {
+        Self::new(value.to_string())
+    }
+}
+
 impl From<nvoc_core::nvapi_audit::AuditError> for CliError {
     fn from(value: nvoc_core::nvapi_audit::AuditError) -> Self {
         Self::Exit {
