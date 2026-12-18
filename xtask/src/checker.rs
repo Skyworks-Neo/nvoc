@@ -429,11 +429,11 @@ fn cross_clippy_mirror(root: &std::path::Path) -> Res<()> {
     };
 
     util::step(&format!("clippy: cross-target mirror ({target})"));
-    let installed = util::capture(Command::new("rustup").args(["target", "list", "--installed"]))?
+    let installed = util::capture(util::rustup_command().args(["target", "list", "--installed"]))?
         .lines()
         .any(|line| line.trim() == target);
     if !installed {
-        let mut add = Command::new("rustup");
+        let mut add = util::rustup_command();
         add.args(["target", "add", target]);
         util::run(&mut add)?;
     }
@@ -472,11 +472,11 @@ fn cross_clippy_mirror(root: &std::path::Path) -> Res<()> {
 fn cross_check_arm64_release(root: &std::path::Path) -> Res<()> {
     const TARGET: &str = "aarch64-unknown-linux-gnu";
 
-    let installed = util::capture(Command::new("rustup").args(["target", "list", "--installed"]))?
+    let installed = util::capture(util::rustup_command().args(["target", "list", "--installed"]))?
         .lines()
         .any(|line| line.trim() == TARGET);
     if !installed {
-        let mut add = Command::new("rustup");
+        let mut add = util::rustup_command();
         add.args(["target", "add", TARGET]);
         util::run(&mut add)?;
     }

@@ -1,5 +1,10 @@
 @echo off
 setlocal
+rem Use the Tsinghua (tuna) rustup mirror by default, matching uv's PyPI
+rem mirror; callers can override either endpoint for another mirror.
+if not defined RUSTUP_DIST_SERVER set "RUSTUP_DIST_SERVER=https://mirrors.tuna.tsinghua.edu.cn/rustup"
+if not defined RUSTUP_UPDATE_ROOT set "RUSTUP_UPDATE_ROOT=https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup"
+
 rem nvoc fresh-machine bootstrap: install rustup / uv when missing, verify the
 rem MSVC linker prerequisite, then hand off to `cargo xtask setup`.
 rem Extra arguments are forwarded, e.g.:  setup.cmd --dry-run
@@ -73,6 +78,19 @@ echo [bootstrap] then re-run this script.
 exit /b 1
 
 :check_uv
+rem Track rustup's latest stable channel explicitly: no exact compiler version
+rem is pinned. Reuse/update the stable toolchain installed above and keep the
+rem repo-required minimal components so the first cargo invocation does not
+rem fetch a second, different toolchain.
+where rustup >nul 2>nul
+if errorlevel 1 goto :check_uv_tool
+echo [bootstrap] ensuring latest stable Rust toolchain (minimal + clippy + rustfmt)...
+rustup toolchain install stable --profile minimal --component clippy --component rustfmt --default
+if errorlevel 1 (
+    echo [bootstrap] failed to install/update the latest stable Rust toolchain.
+    exit /b 1
+)
+:check_uv_tool
 where uv >nul 2>nul
 if errorlevel 1 (
     echo [bootstrap] uv not found - installing via winget...

@@ -1027,8 +1027,7 @@ fn classify_error_scoped_and_general_patterns() {
     // Linux-only platform gate refusal on Windows -> UNSUPPORTED/linux-only.
     let vbios_payload = probe("info.get-vbios-payload-status");
     let linux_only_message = "linux vbios lane: Linux-only (GSP override payload + \
-                              kernel-module patch lane; no Windows registry equivalent) — \
-                              set NVOC_LINUX_VBIOS_ROOT to preview against a fake machine tree";
+                              kernel-module patch lane; no Windows registry equivalent)";
     let (verdict, reason) = classify_error(vbios_payload, linux_only_message);
     assert_eq!(verdict, "UNSUPPORTED");
     assert!(reason.starts_with("linux-only:"), "{reason}");

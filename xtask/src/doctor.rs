@@ -28,7 +28,7 @@ pub fn setup(args: &SetupArgs) -> Res<()> {
     let mut problems = 0usize;
     problems += check_git();
     problems += check_submodule(args, &root);
-    let rust = check_rust();
+    let rust = check_rust(&root);
     problems += rust.problems;
     problems += check_native_toolchain(rust.flavor);
 
@@ -45,6 +45,8 @@ pub fn setup(args: &SetupArgs) -> Res<()> {
     probe_cuda_runtime();
     println!("  [info] PyPI index: uv runs default to the Tsinghua (tuna) mirror");
     println!("         (UV_DEFAULT_INDEX already overrides this if it is set).");
+    println!("  [info] Rustup mirror: setup/xtask default to the Tsinghua (tuna) rustup mirror");
+    println!("         (RUSTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT override this if set).");
 
     if problems == 0 {
         println!("\nsetup complete: environment ready.");
@@ -194,10 +196,37 @@ fn rustc_minor_version(release: &str) -> Option<u32> {
     parts.next()?.parse::<u32>().ok()
 }
 
-fn check_rust() -> RustStatus {
+/// Parse the `channel = "..."` field from a `rust-toolchain.toml` body.
+/// Returns None when the file has no recognizable channel line.
+fn parse_toolchain_channel(toml: &str) -> Option<String> {
+    toml.lines().find_map(|line| {
+        let line = line.trim();
+        let value = line
+            .strip_prefix("channel")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
+        let value = value.strip_prefix('"')?.strip_suffix('"')?;
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Channel selected by the repository's `rust-toolchain.toml`; used only for
+/// actionable hints, so a missing/unparseable file falls back to `stable`.
+fn toolchain_channel(root: &Path) -> String {
+    std::fs::read_to_string(root.join("rust-toolchain.toml"))
+        .ok()
+        .and_then(|body| parse_toolchain_channel(&body))
+        .unwrap_or_else(|| "stable".to_owned())
+}
+
+fn check_rust(root: &Path) -> RustStatus {
+    let channel = toolchain_channel(root);
     if !util::have("rustc") {
         println!("  [FAIL] rustc not found");
-        util::hint("install rustup from https://rustup.rs; rust-toolchain.toml pins 1.95.0");
+        util::hint(&format!(
+            "install rustup from https://rustup.rs; rust-toolchain.toml selects the `{channel}` channel"
+        ));
         return RustStatus {
             problems: 1,
             flavor: ToolchainFlavor::Msvc,
@@ -217,11 +246,11 @@ fn check_rust() -> RustStatus {
                     "         (edition 2024 / resolver 3 need rustc >= 1.{MIN_RUSTC_MINOR}; \
                      the manifest will not even parse)"
                 );
-                util::hint(
+                util::hint(&format!(
                     "the system package manager's cargo ignores rust-toolchain.toml; \
-                     install rustup from https://rustup.rs — it reads the pin and \
-                     fetches 1.95.0 on the next cargo invocation",
-                );
+                     install rustup from https://rustup.rs — it reads the `{channel}` channel \
+                     and fetches it on the next cargo invocation"
+                ));
                 return RustStatus {
                     problems: 1,
                     flavor,
@@ -233,17 +262,19 @@ fn check_rust() -> RustStatus {
                     println!("  [ok]   rustc {release} ({host}, gnu-like face)");
                 }
             }
-            if release != "1.95.0" && flavor == ToolchainFlavor::Msvc {
-                util::hint(
-                    "rust-toolchain.toml pins 1.95.0; rustup fetches it on the next cargo invocation",
-                );
-            } else if release != "1.95.0" && flavor == ToolchainFlavor::GnuLike {
-                // A non-rustup toolchain (e.g. msys2's) ignores
-                // rust-toolchain.toml entirely, so the pin cannot auto-apply.
-                util::hint(
-                    "rust-toolchain.toml pins 1.95.0 for the msvc face; this non-rustup toolchain \
-                     ignores that file and follows its package manager (e.g. `pacman -Syu`)",
-                );
+            if channel != "stable" {
+                if release != channel && flavor == ToolchainFlavor::Msvc {
+                    util::hint(&format!(
+                        "rust-toolchain.toml selects `{channel}`; rustup fetches it on the next cargo invocation"
+                    ));
+                } else if release != channel && flavor == ToolchainFlavor::GnuLike {
+                    // A non-rustup toolchain (e.g. msys2's) ignores
+                    // rust-toolchain.toml entirely, so the channel cannot auto-apply.
+                    util::hint(&format!(
+                        "rust-toolchain.toml selects `{channel}` for the msvc face; this non-rustup \
+                         toolchain ignores that file and follows its package manager (e.g. `pacman -Syu`)"
+                    ));
+                }
             }
             RustStatus {
                 problems: 0,
@@ -862,6 +893,28 @@ mod tests {
             super::submodule_problem("U73ff53ab nvapi-rs")
                 .unwrap()
                 .contains("merge conflicts")
+        );
+    }
+
+    #[test]
+    fn toolchain_channel_parses_from_manifest_body() {
+        let body = "[toolchain]\nchannel = \"stable\"\nprofile = \"minimal\"\n";
+        assert_eq!(
+            super::parse_toolchain_channel(body).as_deref(),
+            Some("stable")
+        );
+        let pinned = "[toolchain]\nchannel=\"1.100.1\"\n";
+        assert_eq!(
+            super::parse_toolchain_channel(pinned).as_deref(),
+            Some("1.100.1")
+        );
+        assert_eq!(
+            super::parse_toolchain_channel("[toolchain]\nprofile = \"minimal\""),
+            None
+        );
+        assert_eq!(
+            super::parse_toolchain_channel("[toolchain]\nchannel = \"\""),
+            None
         );
     }
 

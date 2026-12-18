@@ -669,11 +669,11 @@ fn python_opt_int(value: Option<i32>) -> String {
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if !path.is_file() {
+            return false;
+        }
         use std::os::unix::fs::PermissionsExt;
         path.metadata()
             .map(|meta| meta.permissions().mode() & 0o111 != 0)
@@ -681,7 +681,7 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 

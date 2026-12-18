@@ -1,4 +1,5 @@
 //! Read-only GPU integration tests.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //!
 //! Two families of tests live here:
 //!

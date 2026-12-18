@@ -11,7 +11,7 @@ msvc 面（rustup + MSVC Build Tools，CI/release 的出货面）之外，clang6
 - 工具链：clang/LLVM/lld 22.1.8 + rustc/cargo **1.98.1**（MSYS2 Rev1, 2026-08-05），
   host `x86_64-pc-windows-gnullvm`；`clang64/lib/rustlib/` 仅含 gnullvm 一个目标
   ——**没有 msvc 目标的 std，两个构建面互斥，不能在同一工具链内切换目标**
-- 无 rustup：msys2 的 cargo 不读 rust-toolchain.toml，1.95.0 钉版不生效；
+- 无 rustup：msys2 的 cargo 不读 rust-toolchain.toml，`stable` 通道设置不生效；
   1.98.1 ≥ workspace MSRV 1.95（edition 2024 ✓），版本随 `pacman -Syu` 演进
 
 ## 试建结果（`PATH=/c/msys64/clang64/bin:$PATH`，dev profile）
@@ -29,7 +29,7 @@ msvc 面（rustup + MSVC Build Tools，CI/release 的出货面）之外，clang6
 
 ## 工作流注意事项
 
-- **双面切换会互相作废指纹**：cargo 指纹含 rustc 版本串，msvc(1.95.0)/gnullvm(1.98.1)
+- **双面切换会互相作废指纹**：cargo 指纹含 rustc 版本串，msvc(stable)/gnullvm(1.98.1)
   交替构建同一个 `target/debug` 会每次全量重编。偶发用第二面时建议
   `export CARGO_TARGET_DIR=~/nvoc-target-gnullvm` 隔离；固定在 clang64 shell 里干活的
   用户无感。

@@ -702,27 +702,26 @@ fn interpolate_deltas(
 ) -> Result<(), Error> {
     let (p1_idx, p2_idx, p3_idx, p4_idx) = get_key_points_indices(lines)?;
 
-    let p1_d;
-    let p2_d;
-    let p3_d;
-    let p4_d;
-
     let p1_v = parse_col::<u32>(&lines[p1_idx], 0, "voltage")?;
     let p2_v = parse_col::<u32>(&lines[p2_idx], 0, "voltage")?;
     let p3_v = parse_col::<u32>(&lines[p3_idx], 0, "voltage")?;
     let p4_v = parse_col::<u32>(&lines[p4_idx], 0, "voltage")?;
 
-    if maxq_flag {
-        p1_d = parse_col::<i32>(&lines[p1_idx], 2, "delta")? - minimum_delta_step;
-        p2_d = parse_col::<i32>(&lines[p2_idx], 2, "delta")? - minimum_delta_step;
-        p3_d = parse_col::<i32>(&lines[p3_idx], 2, "delta")? - 2 * minimum_delta_step;
-        p4_d = parse_col::<i32>(&lines[p4_idx], 2, "delta")? - 2 * minimum_delta_step;
+    let (p1_d, p2_d, p3_d, p4_d) = if maxq_flag {
+        (
+            parse_col::<i32>(&lines[p1_idx], 2, "delta")? - minimum_delta_step,
+            parse_col::<i32>(&lines[p2_idx], 2, "delta")? - minimum_delta_step,
+            parse_col::<i32>(&lines[p3_idx], 2, "delta")? - 2 * minimum_delta_step,
+            parse_col::<i32>(&lines[p4_idx], 2, "delta")? - 2 * minimum_delta_step,
+        )
     } else {
-        p1_d = parse_col::<i32>(&lines[p1_idx], 2, "delta")?;
-        p2_d = parse_col::<i32>(&lines[p2_idx], 2, "delta")?;
-        p3_d = parse_col::<i32>(&lines[p3_idx], 2, "delta")?;
-        p4_d = parse_col::<i32>(&lines[p4_idx], 2, "delta")?;
-    }
+        (
+            parse_col::<i32>(&lines[p1_idx], 2, "delta")?,
+            parse_col::<i32>(&lines[p2_idx], 2, "delta")?,
+            parse_col::<i32>(&lines[p3_idx], 2, "delta")?,
+            parse_col::<i32>(&lines[p4_idx], 2, "delta")?,
+        )
+    };
 
     for (i, line) in lines.iter_mut().enumerate() {
         let current_v = parse_col::<u32>(line, 0, "voltage")?;

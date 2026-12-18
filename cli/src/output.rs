@@ -624,7 +624,7 @@ pub(super) fn format_power_mode(output: &Value) -> Vec<String> {
     let active = output.get("active").and_then(Value::as_str).unwrap_or("?");
     match supported {
         Some(true) => vec![format!("  Power Mode: {active}")],
-        _ => vec![format!("  Power Mode: N/A (unsupported on this GPU)")],
+        _ => vec!["  Power Mode: N/A (unsupported on this GPU)".to_string()],
     }
 }
 

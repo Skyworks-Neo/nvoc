@@ -143,8 +143,9 @@ sysmem memdesc 并填 `pGspArgs->vbiosOverrideArgs`；整份 patch 199 行含注
 
 ## 7. B′ 实装手册（2026-11-29 第二十三轮，已实装）
 
-nvoc 现在自带 B′ 车道四命令（`cli/src/lib.rs`，run_invocation 短路、平台门
-Linux-only；`NVOC_LINUX_VBIOS_ROOT` 指向假机树可在任意主机 dry-run 预演）：
+nvoc 现在自带 B′ 车道四命令（`cli/src/linux_vbios_lane.rs` 仅 Linux 编译，
+run_invocation 短路；Windows CLI 只保留 Linux-only 拒绝桩；Linux 上
+`NVOC_LINUX_VBIOS_ROOT` 可指向假机树 dry-run 预演）：
 
 | 命令 | 作用 |
 |---|---|

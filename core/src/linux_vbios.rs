@@ -15,8 +15,8 @@
 //!
 //! 可测性：全部文件面操作以 `root` 为界（生产 = `/`），测试传临时根；
 //! shell 出口（rmmod/modprobe/dmesg/modinfo/make/nvidia-smi）为薄包装，
-//! 纯逻辑（重载计划/conf 解析）独立成可测函数。平台门 =
-//! [`platform_supported`]（CLI 层报 Linux-only）。
+//! 纯逻辑（重载计划/conf 解析）独立成可测函数。模块本身仅在 Linux 编译；
+//! CLI 的 Windows 入口只保留 Linux-only 拒绝桩。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use crate::result::VbiosSurfacePatch;
 use crate::vbios::payload::{self, Payload};
 use crate::vbios::tables_v3::RailRole;
 
-/// 本车道需要的运行平台（CLI 层用；单元测试绕过）。
+/// 兼容性查询：本模块仅在 Linux 编译，因此恒为 true。
 pub fn platform_supported() -> bool {
     cfg!(target_os = "linux")
 }

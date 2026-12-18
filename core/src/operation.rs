@@ -43,11 +43,10 @@ pub trait GpuOperation {
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error>;
 }
 
-pub fn run<O: GpuOperation>(
-    target: &GpuTarget<'_>,
-    op: O,
-) -> Result<OperationReport<O::Output>, Error> {
-    let operation = op.kind();
+/// Non-generic preflight shared by every [`run`] monomorphization. Keeping the
+/// wake classification and error-ledger reset here stops ~176 downstream
+/// `GpuOperation` instantiations from duplicating this body in codegen.
+fn prepare_operation(operation: OperationKind, target: &GpuTarget<'_>) {
     // Pre-wake the dGPU before NVAPI write ops. 610+ mobile drivers aggressively
     // enter GC6/GCOFF at idle (5-20s), making NVAPI writes fail with
     // GpuNotPowered (-220). force_gc6_exit independently wakes a GCOFF'd dGPU
@@ -86,6 +85,14 @@ pub fn run<O: GpuOperation>(
     // blaming the write on a display/fan probe that has nothing to do
     // with it.
     ::nvapi::clear_status_error();
+}
+
+pub fn run<O: GpuOperation>(
+    target: &GpuTarget<'_>,
+    op: O,
+) -> Result<OperationReport<O::Output>, Error> {
+    let operation = op.kind();
+    prepare_operation(operation, target);
     let output = op.run(target)?;
     Ok(OperationReport {
         target: target.id,

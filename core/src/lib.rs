@@ -7,11 +7,14 @@ mod gpu;
 mod gpu_type;
 pub mod kmd;
 /// Linux B′ 车道：GSP vBIOS override 的 conf/firmware/apply/status/reset
-/// （runtime 平台门，双 target 可编译）。
+/// （Linux-only；Windows 不编译该模块）。
+#[cfg(target_os = "linux")]
 pub mod linux_vbios;
 
 pub use gpu::nvapi_init_attempted;
-/// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等）。
+/// open-gpu-kernel-modules 的 GSP vBIOS override 补丁器（锚点插入，幂等；
+/// Linux-only，Windows 不编译该模块）。
+#[cfg(target_os = "linux")]
 pub mod module_patch;
 mod nvapi;
 /// Native deterministic read-only NVAPI compatibility audit (catalog probes,

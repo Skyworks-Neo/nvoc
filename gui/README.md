@@ -30,7 +30,7 @@ This project is licensed under the [Apache License 2.0](../LICENSE).
 - Python 3.8+
 - Windows 10/11 (64-bit)
 - Built nvoc-auto-optimizer binary (`../auto-optimizer/target/release/nvoc-auto-optimizer.exe`) for Autoscan and non-quick VFP export workflows
-- Rust toolchain 1.95.0 when installing from source, because `pynvoc` builds the local Rust/Python bindings
+- Rust toolchain `stable` (MSRV 1.95, tracked by `rust-toolchain.toml`) when installing from source, because `pynvoc` builds the local Rust/Python bindings
 - NVIDIA GPU with compatible drivers
 - A Python environment managed by `uv` (recommended) or `venv`/`pip`
 - Python Tk support (`tkinter`). Windows Python installers usually include it;
@@ -235,7 +235,7 @@ gui/
 - Python 3.8+
 - Windows 10/11（64 位）
 - 已构建的 nvoc-auto-optimizer 可执行文件（`../auto-optimizer/target/release/nvoc-auto-optimizer.exe`），用于 Autoscan 和非 quick 的 VFP 导出工作流
-- 从源码安装时需要 Rust 1.95.0 工具链，因为 `pynvoc` 会构建本地 Rust/Python 绑定
+- 从源码安装时需要 Rust `stable`（MSRV 1.95，见 `rust-toolchain.toml`）工具链，因为 `pynvoc` 会构建本地 Rust/Python 绑定
 - 安装了兼容驱动的 NVIDIA GPU
 - 使用 `uv`（推荐）或 `venv`/`pip` 管理的 Python 环境
 - Python Tk 支持（`tkinter`）。Windows Python 安装包通常自带；Linux

@@ -1,4 +1,5 @@
 //! regtab(= fifoctx)活体定位探针(只读,2026-10-08)。
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //!
 //! 591.86 静态定案(nvlddmkm__591.86.sys,regWrite032 = sub_14011FAD0 汇编实证
 //! `mov rbx,[rcx]` 后 `mov r14,[rbx+4280h]`):

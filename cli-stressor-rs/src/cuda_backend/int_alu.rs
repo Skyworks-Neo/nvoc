@@ -359,7 +359,7 @@ impl CudaBackend {
                         &variant_outs[vi][lane],
                         &samples,
                     )?;
-                    for (k, triple) in gathered.chunks_exact(3).enumerate() {
+                    for (k, triple) in gathered.as_chunks::<3>().0.iter().enumerate() {
                         let (a, b, out) = (triple[0] as i32, triple[1] as i32, triple[2] as i32);
                         let expected = intalu_ref_element_terms(a, b, mode, *terms);
                         checked += 1;

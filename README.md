@@ -132,7 +132,9 @@ validated by NVOC's CI.
 
 ### 2 — Install the Rust toolchain (rustup)
 
-The project requires Rust **1.95.0** with the `minimal` profile, `clippy`, and `rustfmt`.
+The project requires Rust **1.95 or newer** with the `minimal` profile, `clippy`, and `rustfmt`;
+`rust-toolchain.toml` tracks the current `stable` channel so rustup reuses the stable
+toolchain installed by the bootstrap scripts.
 
 **Linux:**
 
@@ -140,8 +142,8 @@ The project requires Rust **1.95.0** with the `minimal` profile, `clippy`, and `
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # Choose the default (1) installation, then reload the shell:
 source "$HOME/.cargo/env"
-# The repo's rust-toolchain.toml pins the exact channel; cargo/rustc will
-# auto-install the correct version on first use.
+# The repo's rust-toolchain.toml selects the stable channel; cargo/rustc use
+# the installed stable toolchain (or rustup installs it on first use).
 ```
 
 **Windows:**
@@ -151,14 +153,14 @@ Download and run the installer from [https://rustup.rs](https://rustup.rs), or u
 ```powershell
 winget install Rustlang.Rustup
 # After installation, restart the terminal.
-# rust-toolchain.toml pins the exact channel; cargo/rustc will auto-install
-# the correct version on first use.
+# rust-toolchain.toml selects the stable channel; cargo/rustc use the
+# installed stable toolchain (or rustup installs it on first use).
 ```
 
 Verify:
 
 ```bash
-cargo --version    # should resolve to 1.95.0 via rust-toolchain.toml
+cargo --version    # should resolve to the current stable toolchain via rust-toolchain.toml
 rustc --version
 ```
 
@@ -531,7 +533,9 @@ git submodule update --init
 
 ### 2 — 安装 Rust 工具链（rustup）
 
-项目要求 Rust **1.95.0**，使用 `minimal` 配置文件，包含 `clippy` 和 `rustfmt`。
+项目要求 Rust **1.95 或更新版本**，使用 `minimal` 配置文件，包含 `clippy` 和 `rustfmt`；
+`rust-toolchain.toml` 跟踪当前的 `stable` 通道，因此 rustup 会复用引导脚本安装的 stable
+工具链。
 
 **Linux：**
 
@@ -539,8 +543,8 @@ git submodule update --init
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # 选择默认安装（1），然后重新加载 shell：
 source "$HOME/.cargo/env"
-# 仓库的 rust-toolchain.toml 固定了工具链版本；cargo/rustc 会在首次使用时
-# 自动安装正确版本。
+# 仓库的 rust-toolchain.toml 选择 stable 通道；cargo/rustc 直接使用已安装的
+# stable 工具链（缺失时由 rustup 在首次使用时安装）。
 ```
 
 **Windows：**
@@ -550,14 +554,14 @@ source "$HOME/.cargo/env"
 ```powershell
 winget install Rustlang.Rustup
 # 安装完成后重启终端。
-# rust-toolchain.toml 固定了工具链版本；cargo/rustc 会在首次使用时
-# 自动安装正确版本。
+# rust-toolchain.toml 选择 stable 通道；cargo/rustc 直接使用已安装的
+# stable 工具链（缺失时由 rustup 在首次使用时安装）。
 ```
 
 验证：
 
 ```bash
-cargo --version    # 应通过 rust-toolchain.toml 解析为 1.95.0
+cargo --version    # 应通过 rust-toolchain.toml 解析为当前 stable 工具链
 rustc --version
 ```
 

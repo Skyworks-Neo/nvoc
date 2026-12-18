@@ -2798,11 +2798,13 @@ pub fn decode_memtweak_timing(entry: &[u8], ext_entry_size: u8) -> Option<Memory
     let cfg3 = u32_at(0x0C);
     let reg_overrides = if ext_entry_size >= 12 {
         entry[0x34..]
-            .chunks_exact(12)
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(|c| {
                 (
-                    u32::from_le_bytes(c[0..4].try_into().expect("12B chunk")) & 0x00FF_FFFF,
-                    u32::from_le_bytes(c[4..8].try_into().expect("12B chunk")),
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0x00FF_FFFF,
+                    u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
                 )
             })
             .collect()

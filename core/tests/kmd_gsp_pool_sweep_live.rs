@@ -1,4 +1,5 @@
 //! GSP 模式内核池值扫查(只读决定性探针 v2,2026-10-29)。
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //!
 //! 背景:GSP 固件模式下 Major→PowerRoot 链接读零,且 Major/state 双锚域
 //! (kmd_locate_trace_live)值共现全空 —— VA 可达域找不到活体三元组。本工具

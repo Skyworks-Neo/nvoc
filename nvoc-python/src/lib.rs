@@ -155,7 +155,9 @@ fn parse_edid_hex(raw: &str) -> PyResult<Vec<u8>> {
     }
 
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .enumerate()
         .map(|(pair_index, pair)| {
             let high_index = pair_index * 2;

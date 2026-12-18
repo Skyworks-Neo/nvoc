@@ -3,10 +3,23 @@
 # to `cargo xtask setup`. Extra arguments are forwarded, e.g.:  ./setup.sh --dry-run
 set -euo pipefail
 
+# Use the Tsinghua (tuna) rustup mirror by default, matching uv's PyPI mirror.
+# Callers can override either endpoint for another mirror or the official server.
+export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://mirrors.tuna.tsinghua.edu.cn/rustup}"
+export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup}"
+
 if ! command -v cargo >/dev/null 2>&1; then
     echo "[bootstrap] cargo not found - installing rustup via rustup.rs..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
     export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+# Track rustup's latest stable channel explicitly: no exact compiler version is
+# pinned. Reuse the toolchain installed above instead of letting rust-toolchain.toml
+# trigger a second download, and keep the repo-required components present.
+if command -v rustup >/dev/null 2>&1; then
+    echo "[bootstrap] ensuring latest stable Rust toolchain (minimal + clippy + rustfmt)..."
+    rustup toolchain install stable --profile minimal --component clippy --component rustfmt --default
 fi
 
 if ! command -v uv >/dev/null 2>&1; then

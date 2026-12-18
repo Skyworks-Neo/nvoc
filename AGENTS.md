@@ -20,7 +20,7 @@ NVOC is a Rust/Python monorepo for NVIDIA GPU overclocking and stress tooling. T
 
 ## Coding Style & Naming Conventions
 
-Rust uses edition 2024 and toolchain `1.95.0`; keep `rustfmt` and clippy clean. Python uses Ruff, 4-space indentation, `snake_case` modules/functions, and `PascalCase` classes. Keep Textual widget IDs stable unless updating controllers, tests, and config sync together.
+Rust uses edition 2024 and the `stable` toolchain tracked by `rust-toolchain.toml` (MSRV `1.95` in `Cargo.toml`); keep `rustfmt` and clippy clean. Python uses Ruff, 4-space indentation, `snake_case` modules/functions, and `PascalCase` classes. Keep Textual widget IDs stable unless updating controllers, tests, and config sync together.
 
 ## Testing Guidelines
 

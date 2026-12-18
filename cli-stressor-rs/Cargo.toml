@@ -33,7 +33,7 @@ video = ["dep:libloading"]
 
 [dependencies]
 nvoc-cli-common = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 rand = "0.10"
 rand_distr = "0.6"
 matrixmultiply = "0.3.10"

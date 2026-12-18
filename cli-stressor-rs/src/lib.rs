@@ -1161,12 +1161,11 @@ pub fn fill_random_bytes(buf: &mut [u8], seed: u64) {
             .enumerate()
             .for_each(|(ci, c)| {
                 let mut state = seed.wrapping_add((ci as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let mut words = c.chunks_exact_mut(8);
-                for w in &mut words {
+                let (words, rem) = c.as_chunks_mut::<8>();
+                for w in words {
                     let x = splitmix64(&mut state).to_le_bytes();
                     w.copy_from_slice(&x);
                 }
-                let rem = words.into_remainder();
                 if !rem.is_empty() {
                     let x = splitmix64(&mut state).to_le_bytes();
                     rem.copy_from_slice(&x[..rem.len()]);

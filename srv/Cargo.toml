@@ -18,7 +18,7 @@ path = "src/bin/nvoc_srv_ctl.rs"
 nvoc-core = { workspace = true }
 nvapi = { workspace = true }
 nvml-wrapper = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 ctrlc = { workspace = true }
 flume = { workspace = true }
 log = { workspace = true }
@@ -36,4 +36,4 @@ pwhash = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = { workspace = true }
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

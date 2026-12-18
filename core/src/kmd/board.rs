@@ -200,8 +200,10 @@ pub fn scan_page_for_window(page: &[u8], live: &BoardLiveValues) -> Vec<BoardWin
 
 /// 页内 8 字节对齐内核指针收集(指针展开用)。
 pub fn collect_kernel_pointers(page: &[u8]) -> Vec<u64> {
-    page.chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().expect("8-byte alignment")))
+    page.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
         .filter(|v| is_kernel_pointer(*v))
         .collect()
 }
@@ -368,11 +370,11 @@ pub fn value_cooccurrence_scan<P: PhysicalMemory>(
             let mut values: Vec<(u32, Vec<usize>)> = Vec::new();
             for &v in &targets {
                 let offs: Vec<usize> = page
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .enumerate()
-                    .filter(|(_, c)| {
-                        u32::from_le_bytes((*c).try_into().expect("4-byte alignment")) == v
-                    })
+                    .filter(|(_, c)| u32::from_le_bytes(**c) == v)
                     .map(|(i, _)| i * 4)
                     .collect();
                 if !offs.is_empty() {
@@ -419,11 +421,11 @@ pub fn max_only_scan<P: PhysicalMemory>(
         };
         scanned += 1;
         let offs: Vec<usize> = page
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                u32::from_le_bytes((*c).try_into().expect("4-byte alignment")) == live.max_mw
-            })
+            .filter(|(_, c)| u32::from_le_bytes(**c) == live.max_mw)
             .map(|(i, _)| i * 4)
             .collect();
         if !offs.is_empty() {

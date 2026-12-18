@@ -722,8 +722,8 @@ pub(crate) mod testutil {
         repair_checksum(&mut buf, 0, legacy_size);
         // EFI + 两张 E0 数据镜像。
         let es = push_image(&mut buf, [0x55, 0xAA], 3, 0, false, 0x18, None).0;
-        let (d1s, _d1e, _d1h) = push_image(&mut buf, [b'V', b'N'], 0xE0, 0x2200, false, 0x18, None);
-        let (_d2s, _d2e, _d2h) = push_image(&mut buf, [b'V', b'N'], 0xE0, 0x2200, true, 0x18, None);
+        let (d1s, _d1e, _d1h) = push_image(&mut buf, *b"VN", 0xE0, 0x2200, false, 0x18, None);
+        let (_d2s, _d2e, _d2h) = push_image(&mut buf, *b"VN", 0xE0, 0x2200, true, 0x18, None);
         let (pci, extended, issues) = scan_images(&buf);
         assert!(issues.is_empty(), "{issues:?}");
         let legacy = pci.iter().find(|p| p.start == 0).unwrap().clone();
@@ -826,25 +826,9 @@ mod tests {
         let mut buf = Vec::new();
         push_image(&mut buf, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
         push_image(&mut buf, [0x55, 0xAA], 3, 0x1F08, false, 0x18, None);
-        push_image(
-            &mut buf,
-            [b'V', b'N'],
-            0xE0,
-            0x1F00,
-            false,
-            0x18,
-            Some(false),
-        );
-        push_image(
-            &mut buf,
-            [b'V', b'N'],
-            0xE0,
-            0x1F00,
-            false,
-            0x18,
-            Some(false),
-        );
-        push_image(&mut buf, [b'V', b'N'], 0x70, 0x0000, true, 0x18, None);
+        push_image(&mut buf, *b"VN", 0xE0, 0x1F00, false, 0x18, Some(false));
+        push_image(&mut buf, *b"VN", 0xE0, 0x1F00, false, 0x18, Some(false));
+        push_image(&mut buf, *b"VN", 0x70, 0x0000, true, 0x18, None);
         let (pci, extended, issues) = scan_images(&buf);
         assert!(issues.is_empty(), "{issues:?}");
         let chains = image_chains(&buf, &pci, &extended, Family::Turing).unwrap();
@@ -854,25 +838,9 @@ mod tests {
         // 无 EFI、legacy 直接 last 的 Turing 变体。
         let mut buf2 = Vec::new();
         push_image(&mut buf2, [0x55, 0xAA], 0, 0x1F08, true, 0x18, None);
-        push_image(
-            &mut buf2,
-            [b'V', b'N'],
-            0xE0,
-            0x1F00,
-            false,
-            0x18,
-            Some(false),
-        );
-        push_image(
-            &mut buf2,
-            [b'V', b'N'],
-            0xE0,
-            0x1F00,
-            false,
-            0x18,
-            Some(false),
-        );
-        push_image(&mut buf2, [b'V', b'N'], 0x70, 0x0000, true, 0x18, None);
+        push_image(&mut buf2, *b"VN", 0xE0, 0x1F00, false, 0x18, Some(false));
+        push_image(&mut buf2, *b"VN", 0xE0, 0x1F00, false, 0x18, Some(false));
+        push_image(&mut buf2, *b"VN", 0x70, 0x0000, true, 0x18, None);
         let (pci, extended, issues) = scan_images(&buf2);
         assert!(issues.is_empty(), "{issues:?}");
         let chains = image_chains(&buf2, &pci, &extended, Family::Turing).unwrap();
@@ -891,8 +859,8 @@ mod tests {
         let mut bad = Vec::new();
         push_image(&mut bad, [0x55, 0xAA], 0, 0x2684, false, 0x18, None);
         push_image(&mut bad, [0x55, 0xAA], 3, 0x2684, false, 0x18, None);
-        push_image(&mut bad, [b'V', b'N'], 0xE0, 0x2531, false, 0x18, None);
-        push_image(&mut bad, [b'V', b'N'], 0xE0, 0x2531, true, 0x18, None);
+        push_image(&mut bad, *b"VN", 0xE0, 0x2531, false, 0x18, None);
+        push_image(&mut bad, *b"VN", 0xE0, 0x2531, true, 0x18, None);
         let (pci, extended, _) = scan_images(&bad);
         assert!(image_chains(&bad, &pci, &extended, Family::Ada).is_err());
     }

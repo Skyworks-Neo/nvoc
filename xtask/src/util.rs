@@ -218,6 +218,26 @@ pub fn uv_command() -> Command {
     command
 }
 
+/// The rustup mirror used by setup/xtask automation. Downloads (`rustup target
+/// add`, toolchain installs) route through Tsinghua TUNA by default, matching
+/// the uv PyPI mirror; callers can override either endpoint for another mirror
+/// or the official servers.
+pub const RUSTUP_DIST_SERVER: &str = "https://mirrors.tuna.tsinghua.edu.cn/rustup";
+pub const RUSTUP_UPDATE_ROOT: &str = "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup";
+
+/// Returns a `rustup` command with the TUNA mirror injected unless the caller
+/// already exported `RUSTUP_DIST_SERVER` / `RUSTUP_UPDATE_ROOT`.
+pub fn rustup_command() -> Command {
+    let mut command = Command::new("rustup");
+    if std::env::var_os("RUSTUP_DIST_SERVER").is_none() {
+        command.env("RUSTUP_DIST_SERVER", RUSTUP_DIST_SERVER);
+    }
+    if std::env::var_os("RUSTUP_UPDATE_ROOT").is_none() {
+        command.env("RUSTUP_UPDATE_ROOT", RUSTUP_UPDATE_ROOT);
+    }
+    command
+}
+
 /// Builds the shared `uv run … maturin develop --release` command that installs
 /// the pynvoc native extension into the project environment.
 ///

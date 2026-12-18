@@ -1,4 +1,8 @@
 [toolchain]
-channel = "1.95.0"
+# Track rustup's `stable` channel instead of pinning an old patch release:
+# the bootstrap scripts install rustup with its default stable toolchain, and
+# an exact pin made the first `cargo xtask` invocation download a second,
+# older toolchain. The workspace MSRV remains in `Cargo.toml` (`rust-version`).
+channel = "stable"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

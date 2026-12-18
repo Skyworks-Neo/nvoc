@@ -1,4 +1,5 @@
 //! kmd 电压墙策略对象定位 harness(2026-11-14;50 系电压墙 kmd 内核道第一步)。
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //!
 //! 背景:Blackwell/621 上 melonVolt payload 写用户态被丢(probe C/D/F 臂实锤),
 //! 唯一活车道 = legacy boost %(`ceiling = StandardMax+(BoostMax−StandardMax)·%`,

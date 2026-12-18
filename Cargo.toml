@@ -20,6 +20,11 @@ version = "0.3.1-alpha.1"
 edition = "2024"
 rust-version = "1.95"
 
+[profile.dev]
+# Keep file/line backtraces while cutting debug-info codegen and PDB size
+# roughly in half for the large nvapi/core/CLI dependency graph.
+debug = "line-tables-only"
+
 [profile.release]
 incremental = true
 panic = "abort"
@@ -32,30 +37,23 @@ nvoc-core = { path = "./core" }
 nvoc-cli-common = { path = "./cli-common" }
 
 anyhow = "*"
-async-stream = "0.3"
-chrono = "0.4"
 clap = { version = "4.6", features = [
   "std",
   "help",
   "usage",
-  "error-context",
-  "derive"
+  "error-context"
 ] }
 ctrlc = "3.4"
 pwhash = "1"
-compio = { version = "0.19.1", features = ["runtime", "time"] }
 csv = "1.4.0"
-futures-util = "0.3"
 flume = "0.12.0"
-humantime = "2.3.0"
 log = "0.4"
 log2 = "0.3.0"
 gag = "1.0.0"
 colored = "3.1.1"
 num-traits = "0.2.19"
 nvml-wrapper = "0.13.0"
-nvml-wrapper-sys = "0.10.0"
-nvapi = { path = "./nvapi-rs", features = [
+nvapi = { path = "./nvapi-rs", default-features = false, features = [
   "serde",
 ] }
 quick-error = "2.0.1"
@@ -63,7 +61,11 @@ time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 tiny_http = "0.12"
 toml = "1"
 serde = { version = "1.0", features = ["derive"] }
-capstone = "0.14"
+capstone = { version = "0.14", default-features = false, features = [
+  "full",
+  "std",
+  "arch_x86",
+] }
 serde_json = "1.0"
 windows-service = "0.8.0"
 windows-sys = { version = "0.101.0", features = [
@@ -78,8 +80,6 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Services",
-    "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 libloading = "0.9"
 # core/src/rm.rs 的 /dev/nvidiactl ioctl 通道（Linux-only）。
