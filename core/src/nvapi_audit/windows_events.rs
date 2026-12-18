@@ -194,6 +194,7 @@ pub(crate) fn gpuid_matches(raw: &str, target: u32) -> bool {
 /// Parse one event XML document from the given Windows Event Log channel.
 /// Returns `None` for unrelated providers/log entries (System ID 14 can be
 /// emitted by Wininit, etc.) and malformed XML.
+#[cfg(any(windows, test))]
 pub(crate) fn parse_event_xml(log: &str, xml: &str) -> Option<WindowsGpuEvent> {
     let timestamp_ms = parse_windows_event_time_ms(attribute_value(xml, "SystemTime")?)?;
     let event_id = event_id(xml)?;
@@ -217,6 +218,7 @@ pub(crate) fn parse_event_xml(log: &str, xml: &str) -> Option<WindowsGpuEvent> {
     })
 }
 
+#[cfg(any(windows, test))]
 fn provider_log_matches(log: &str, provider: &str, event_id: u32) -> bool {
     if log.eq_ignore_ascii_case("System") {
         return provider.eq_ignore_ascii_case("nvlddmkm")
@@ -229,6 +231,7 @@ fn provider_log_matches(log: &str, provider: &str, event_id: u32) -> bool {
     provider.eq_ignore_ascii_case("nvlddmkm")
 }
 
+#[cfg(any(windows, test))]
 fn provider_name(xml: &str) -> Option<String> {
     let start = xml.find("<Provider")?;
     let tag_rest = &xml[start..];
@@ -237,6 +240,7 @@ fn provider_name(xml: &str) -> Option<String> {
     attribute_value(tag, "Name").map(|value| value.to_string())
 }
 
+#[cfg(any(windows, test))]
 fn event_id(xml: &str) -> Option<u32> {
     let tag_start = xml.find("<EventID")?;
     let value_start = xml[tag_start..].find('>')? + tag_start + 1;
@@ -244,6 +248,7 @@ fn event_id(xml: &str) -> Option<u32> {
     xml[value_start..value_end].trim().parse().ok()
 }
 
+#[cfg(any(windows, test))]
 fn gpu_id_raw(xml: &str) -> Option<String> {
     let lower = xml.to_ascii_lowercase();
     let marker = lower.find("gpuid:")?;
@@ -258,6 +263,7 @@ fn gpu_id_raw(xml: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn event_detail(xml: &str) -> String {
     let mut parts = Vec::new();
     let mut rest = xml;
@@ -275,6 +281,7 @@ fn event_detail(xml: &str) -> String {
     parts.join(" | ")
 }
 
+#[cfg(any(windows, test))]
 fn decode_xml_entities(text: &str) -> String {
     text.replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -285,6 +292,7 @@ fn decode_xml_entities(text: &str) -> String {
         .replace('\n', " ")
 }
 
+#[cfg(any(windows, test))]
 fn attribute_value<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let value_start = xml.find(name)? + name.len();
     let after_name = xml[value_start..].trim_start();
@@ -298,6 +306,7 @@ fn attribute_value<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     Some(&raw_value[..value_end])
 }
 
+#[cfg(any(windows, test))]
 fn parse_windows_event_time_ms(value: &str) -> Option<i128> {
     let year = parse_digits(value, 0, 4)? as i32;
     expect_byte(value, 4, b'-')?;
@@ -349,6 +358,7 @@ fn parse_windows_event_time_ms(value: &str) -> Option<i128> {
     Some(seconds * 1_000 + millis)
 }
 
+#[cfg(any(windows, test))]
 fn parse_digits(value: &str, start: usize, end: usize) -> Option<u32> {
     let digits = value.get(start..end)?;
     if digits.bytes().all(|ch| ch.is_ascii_digit()) {
@@ -358,10 +368,12 @@ fn parse_digits(value: &str, start: usize, end: usize) -> Option<u32> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn expect_byte(value: &str, index: usize, expected: u8) -> Option<()> {
     (value.as_bytes().get(index).copied()? == expected).then_some(())
 }
 
+#[cfg(any(windows, test))]
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let year = year - i32::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
