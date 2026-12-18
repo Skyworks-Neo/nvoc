@@ -1165,7 +1165,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new(
                         "nvapi-audit",
                         Group::Info,
-                        "Deterministic, read-only NVAPI compatibility audit for one GPU generation: runs a read-only get-gpu-list preflight to resolve the target GPU (-g/--gpu accepts an NVAPI GPU id or index; omitted auto-selects only when exactly one GPU is present, otherwise preflight fails closed with exit 5 and lists candidates), runs the hard-whitelisted catalog of read-only nvoc-cli probes (63 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with Linux kernel-log reset/fault markers or Windows Event Log nvlddmkm TDR/FECS events and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id or index. Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
+                        "Deterministic, read-only NVAPI compatibility audit: runs a read-only get-gpu-list preflight to resolve the target GPU(s) (-g/--gpu accepts an NVAPI GPU id or index; omitted audits the single GPU or, on a multi-GPU host, every enumerated GPU sequentially in ascending GPU-id order with one report pair per card), runs the hard-whitelisted catalog of read-only nvoc-cli probes (63 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with Linux kernel-log reset/fault markers or Windows Event Log nvlddmkm TDR/FECS events and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id or index. Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. -O json prints one report object or an array of per-GPU report objects. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
                     )
                 },
             ),
@@ -3254,8 +3254,9 @@ fn nvapi_audit_timeout(invocation: &Invocation) -> Result<f64, String> {
 
 /// `nvapi-audit` option helper: optional GPU selector from the global
 /// `-g/--gpu` (repeatable globally, but one report covers one GPU). `None`
-/// lets the audit preflight resolve the live inventory (auto only when
-/// exactly one GPU is present; multi-GPU hosts fail closed and require `-g`).
+/// lets the audit preflight enumerate the live inventory and audit every
+/// detected GPU sequentially (one report per GPU; explicit `-g` narrows to
+/// one GPU).
 fn nvapi_audit_gpu(invocation: &Invocation) -> Result<Option<String>, String> {
     match invocation.gpu_specs.as_slice() {
         [] => Ok(None),
@@ -3319,16 +3320,19 @@ fn build_nvapi_audit_options(
 
 /// `nvapi-audit`: deterministic read-only NVAPI compatibility audit. Meta
 /// command — the audit engine runs a read-only `get-gpu-list` preflight to
-/// resolve the target GPU (`-g` omitted auto-selects only a single-GPU host;
-/// multi-GPU hosts fail closed), then spawns the hard-whitelisted read-only
-/// probe catalog against that GPU and writes JSON + Markdown reports.
+/// resolve the target GPU(s) (`-g` omitted enumerates the live inventory and
+/// audits every GPU sequentially with one JSON+Markdown report pair per card;
+/// explicit `-g` narrows to one card), then spawns the hard-whitelisted
+/// read-only probe catalog and writes reports.
 ///
-/// Output: `-O json` prints the report document raw (same schema as the
-/// written JSON file); human prints the summary line + artifact paths.
-/// `--list` prints the read-only probe catalog and non-executed mutating
-/// catalog without touching the GPU. Exit codes follow the runner semantics:
-/// 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 unhealthy GPU,
-/// 5 preflight/fault-guard failure.
+/// Output: `-O json` prints the report document raw for a single GPU (same
+/// schema as the written JSON file), or a JSON array of report documents when
+/// multiple GPUs were audited; human prints a summary line + artifact paths
+/// per GPU. `--list` prints the read-only probe catalog and non-executed
+/// mutating catalog without touching the GPU. Exit codes follow the runner
+/// semantics: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 unhealthy
+/// GPU, 5 preflight/fault-guard failure (multi-GPU runs stop after a failing
+/// card and use its exit code).
 fn render_nvapi_audit_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
     let listing =
         option_bool(invocation, "list", false).map_err(|err| nvapi_audit_usage(err.to_string()))?;
@@ -3349,16 +3353,29 @@ fn render_nvapi_audit_invocation(invocation: &Invocation) -> CliResult<RunOutput
     }
 
     let options = build_nvapi_audit_options(invocation)?;
-    let outcome = nvoc_core::nvapi_audit::run(&options).map_err(CliError::from)?;
+    let batch = nvoc_core::nvapi_audit::run(&options).map_err(CliError::from)?;
     let rendered = match invocation.output {
-        OutputFormat::Json => serde_json::to_string_pretty(&outcome.report).map_err(|err| {
-            nvapi_audit_usage(format!("cannot serialize audit report JSON: {err}"))
-        })?,
-        OutputFormat::Human => outcome.output_lines().join("\n"),
+        OutputFormat::Json => {
+            if batch.outcomes.len() == 1 {
+                serde_json::to_string_pretty(&batch.outcomes[0].report).map_err(|err| {
+                    nvapi_audit_usage(format!("cannot serialize audit report JSON: {err}"))
+                })?
+            } else {
+                let reports: Vec<&nvoc_core::nvapi_audit::AuditReport> = batch
+                    .outcomes
+                    .iter()
+                    .map(|outcome| &outcome.report)
+                    .collect();
+                serde_json::to_string_pretty(&reports).map_err(|err| {
+                    nvapi_audit_usage(format!("cannot serialize audit report JSON: {err}"))
+                })?
+            }
+        }
+        OutputFormat::Human => batch.output_lines().join("\n"),
     };
     Ok(RunOutput {
         rendered,
-        exit_code: outcome.exit_code,
+        exit_code: batch.exit_code(),
     })
 }
 
@@ -13293,6 +13310,8 @@ mod fixer_regression_tests {
             "{help}"
         );
         assert!(help.contains("JSON + Markdown"), "{help}");
+        assert!(help.contains("every enumerated GPU sequentially"), "{help}");
+        assert!(help.contains("array of per-GPU report objects"), "{help}");
         assert!(help.contains("never executed"), "{help}");
         assert!(help.contains("Exit codes: 0 completed"), "{help}");
         // --force is never exposed by the audit subcommand.

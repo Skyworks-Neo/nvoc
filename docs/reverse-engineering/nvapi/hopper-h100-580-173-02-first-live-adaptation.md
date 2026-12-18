@@ -53,9 +53,12 @@ remains the record of the initial (selector-blocked) run.
 
 ## Other first-live adapters
 
-- Audit GPU selector preflight: omitted `-g` auto-selects only a single GPU;
-  two H100s fail closed with the candidate list. Explicit index/id maps to
-  canonical `0x9800`/`0xD800` and binds PCI/UUID/name to the selected device.
+- Audit GPU selector preflight: omitted `-g` enumerates the live inventory and
+  audits every card sequentially in ascending GPU-id order (one report pair
+  per card, `gpu_selector_source=auto-multi`, selected inventory row bound to
+  the card); a failing card stops the batch and supplies the exit code.
+  Explicit index/id maps to canonical `0x9800`/`0xD800` and binds
+  PCI/UUID/name to the selected device.
 - No-ROM-BAR sysfs error is platform-neutral (`no option-ROM` preserved for
   UNSUPPORTED classification).
 - NVML queries preserve root status: `num_fans` fanless `0` is a success with

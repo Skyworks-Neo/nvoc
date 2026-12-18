@@ -15,10 +15,12 @@
 //! * verdicts come only from deterministic heuristics, and the JSON/Markdown
 //!   report schema stays compatible with the Python runner and workflow.
 //!
-//! The public entry points are [`run`] (with [`AuditOptions`] returning
-//! [`AuditOutcome`]), the embedded [`catalog`] / [`mutating_catalog`] accessors,
-//! and [`render_catalog_text`] for a `--list`-style listing. Pure helpers
-//! ([`evaluate_probe`], [`judge_doctor`], [`run_sanity_checks`],
+//! The public entry points are [`run`] (with [`AuditOptions`] returning an
+//! [`AuditBatch`] of per-GPU [`AuditOutcome`]s: an explicit `-g/--gpu` audits
+//! one GPU, while an omitted selector audits every enumerated GPU sequentially
+//! with one report per card), the embedded [`catalog`] / [`mutating_catalog`]
+//! accessors, and [`render_catalog_text`] for a `--list`-style listing. Pure
+//! helpers ([`evaluate_probe`], [`judge_doctor`], [`run_sanity_checks`],
 //! [`compare_with_baseline`], [`render_markdown`], ...) are exported for tests
 //! and CLI reuse.
 
@@ -330,8 +332,8 @@ pub fn build_argv(
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub cli: PathBuf,
-    /// Explicit `-g/--gpu` selector; `None` resolves from the live inventory
-    /// (only when exactly one GPU is present).
+    /// Explicit `-g/--gpu` selector; `None` enumerates the live inventory and
+    /// audits every detected GPU sequentially (one report per GPU).
     pub gpu: Option<String>,
     pub out_dir: PathBuf,
     pub tag: Option<String>,
@@ -604,6 +606,68 @@ pub struct AuditOutcome {
     pub report: AuditReport,
 }
 
+/// One or more per-GPU outcomes produced by a single audit invocation.
+#[derive(Debug, Clone)]
+pub struct AuditBatch {
+    pub outcomes: Vec<AuditOutcome>,
+}
+
+impl AuditBatch {
+    /// Aggregate process exit code: the first non-zero per-GPU exit code, or
+    /// `EXIT_OK` when every audited GPU completed. A preflight/abort report
+    /// still yields one outcome; an empty batch fails closed with
+    /// `EXIT_PREFLIGHT`.
+    pub fn exit_code(&self) -> i32 {
+        if self.outcomes.is_empty() {
+            return EXIT_PREFLIGHT;
+        }
+        self.outcomes
+            .iter()
+            .map(|outcome| outcome.exit_code)
+            .find(|code| *code != EXIT_OK)
+            .unwrap_or(EXIT_OK)
+    }
+
+    /// Human-readable output lines. Single-GPU runs keep the original three
+    /// lines; multi-GPU runs add a per-card `gpu:` header before each block.
+    pub fn output_lines(&self) -> Vec<String> {
+        let multi = self.outcomes.len() > 1;
+        let mut lines = Vec::new();
+        for outcome in &self.outcomes {
+            if multi {
+                let selector = if outcome.report.runner.gpu_selector.is_empty() {
+                    outcome.report.environment.gpu.selector.as_str()
+                } else {
+                    outcome.report.runner.gpu_selector.as_str()
+                };
+                let name = outcome
+                    .report
+                    .environment
+                    .gpu
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("unknown GPU");
+                lines.push(format!("[nvapi-compat] gpu: {selector} ({name})"));
+            }
+            lines.extend(outcome.output_lines());
+        }
+        lines
+    }
+
+    /// Consume a batch expected to contain exactly one outcome.
+    #[cfg(test)]
+    pub(crate) fn into_single(mut self) -> AuditOutcome {
+        assert_eq!(
+            self.outcomes.len(),
+            1,
+            "expected exactly one audit outcome, got {}",
+            self.outcomes.len()
+        );
+        self.outcomes.remove(0)
+    }
+}
+
 impl AuditOutcome {
     /// One-line status summary matching the Python runner's stdout line.
     pub fn summary_line(&self) -> String {
@@ -794,14 +858,14 @@ fn parse_gpu_list_candidates(stdout: &str) -> Result<Vec<RawGpuCandidate>, Strin
     Ok(out)
 }
 
-fn resolve_audit_gpu_selector(
+fn resolve_audit_gpu_selections(
     executor: &dyn ProcessExecutor,
     cli: &Path,
     requested: Option<&str>,
     health: &HealthReport,
     child_env: &process::ChildEnv,
     timeout: Duration,
-) -> Result<ResolvedGpuSelection, PreflightFailure> {
+) -> Result<Vec<ResolvedGpuSelection>, PreflightFailure> {
     let argv = vec![
         cli.to_string_lossy().into_owned(),
         "-O".to_string(),
@@ -873,15 +937,13 @@ fn resolve_audit_gpu_selector(
     candidates.dedup_by_key(|candidate| candidate.gpu_id);
 
     let requested_raw = requested.map(str::trim).map(str::to_string);
-    let (selected_index, source) = match requested_raw.as_deref() {
-        Some("") => {
-            return Err(PreflightFailure::Usage(
-                "-g/--gpu selector must not be empty".to_string(),
-            ));
-        }
+    match requested_raw.as_deref() {
+        Some("") => Err(PreflightFailure::Usage(
+            "-g/--gpu selector must not be empty".to_string(),
+        )),
         Some(raw_selector) => {
             let input = parse_audit_selector(raw_selector)?;
-            if input < 256 {
+            let (index, source) = if input < 256 {
                 let index = input as usize;
                 if index >= candidates.len() {
                     return Err(PreflightFailure::Abort {
@@ -893,17 +955,17 @@ fn resolve_audit_gpu_selector(
                         candidates,
                     });
                 }
-                (index, "explicit-index".to_string())
+                (index, "explicit-index")
             } else if let Some((index, _)) = candidates
                 .iter()
                 .enumerate()
                 .find(|(_, candidate)| u64::from(candidate.gpu_id) == input)
             {
-                (index, "explicit-id".to_string())
+                (index, "explicit-id")
             } else if let Some((index, _)) = candidates.iter().enumerate().find(|(_, candidate)| {
                 u64::from(candidate.gpu_id) == u64::from((input as u32) << 8)
             }) {
-                (index, "explicit-legacy-id".to_string())
+                (index, "explicit-legacy-id")
             } else {
                 return Err(PreflightFailure::Abort {
                     status: "GPU_SELECTOR_MISMATCH",
@@ -914,44 +976,71 @@ fn resolve_audit_gpu_selector(
                     ),
                     candidates,
                 });
-            }
+            };
+            Ok(vec![build_gpu_selection(
+                &candidates,
+                index,
+                requested_raw,
+                source,
+            )])
         }
         None => {
-            if candidates.len() == 1 {
-                (0, "auto-single".to_string())
-            } else {
+            if candidates.is_empty() {
                 return Err(PreflightFailure::Abort {
-                    status: "GPU_SELECTION_REQUIRED",
-                    reason: format!(
-                        "no -g/--gpu specified and {} GPUs found; pass -g <index|id> \
-                         (candidates: {})",
-                        candidates.len(),
-                        describe_candidates(&candidates)
-                    ),
-                    candidates,
+                    status: "GPU_ENUMERATION_FAILED",
+                    reason: "get-gpu-list returned no GPUs".to_string(),
+                    candidates: Vec::new(),
                 });
             }
+            if candidates.len() == 1 {
+                return Ok(vec![build_gpu_selection(
+                    &candidates,
+                    0,
+                    None,
+                    "auto-single",
+                )]);
+            }
+            // Default multi-GPU behavior: audit each enumerated card
+            // sequentially in deterministic GPU-id order, one report per card.
+            Ok((0..candidates.len())
+                .map(|index| build_gpu_selection(&candidates, index, None, "auto-multi"))
+                .collect())
         }
-    };
-    let selected_id = candidates[selected_index].gpu_id;
-    for candidate in &mut candidates {
-        candidate.selected = candidate.gpu_id == selected_id;
     }
-    Ok(ResolvedGpuSelection {
+}
+
+fn build_gpu_selection(
+    candidates: &[GpuCandidate],
+    selected_index: usize,
+    requested: Option<String>,
+    source: &str,
+) -> ResolvedGpuSelection {
+    let selected_id = candidates[selected_index].gpu_id;
+    let marked = candidates
+        .iter()
+        .cloned()
+        .map(|mut candidate| {
+            candidate.selected = candidate.gpu_id == selected_id;
+            candidate
+        })
+        .collect();
+    ResolvedGpuSelection {
         gpu_id: selected_id,
         selector: format!("0x{selected_id:X}"),
-        requested: requested_raw,
-        source,
-        candidates,
-    })
+        requested,
+        source: source.to_string(),
+        candidates: marked,
+    }
 }
 
 /// Run the deterministic read-only audit and write JSON + Markdown reports.
 ///
+/// An omitted `-g/--gpu` audits every enumerated GPU sequentially (one report
+/// pair per card); an explicit selector or single-GPU host yields one outcome.
 /// Returns `Err` for usage/baseline problems (exit code 2, no report); all
 /// completed, aborted (Xid/unhealthy/preflight) runs return `Ok` with the
-/// report, artifact paths, status and process exit code.
-pub fn run(options: &AuditOptions) -> Result<AuditOutcome, AuditError> {
+/// per-GPU reports, artifact paths, statuses and process exit codes.
+pub fn run(options: &AuditOptions) -> Result<AuditBatch, AuditError> {
     let executor = SystemExecutor;
     let windows_events: Option<Arc<dyn windows_events::WindowsGpuEventSource>> = if cfg!(windows) {
         Some(Arc::new(windows_events::SystemWindowsGpuEventSource))
@@ -1106,10 +1195,41 @@ fn finalize_and_write_report(
     })
 }
 
-pub(crate) fn run_with_deps(
+struct PreparedAudit {
+    cli_path: PathBuf,
+    out_dir: PathBuf,
+    families: Option<Vec<String>>,
+    compare_path: Option<PathBuf>,
+    baseline_data: Option<Value>,
+    selected_probes: Vec<&'static ProbeCatalogEntry>,
+    kernel_guard_enabled: bool,
+    auto_disabled_non_linux: bool,
+    auto_disable_note: String,
+    disabled_backend: &'static str,
+    stats: CatalogStats,
+}
+
+#[derive(Clone)]
+struct AuditClock {
+    timestamp: String,
+    local: String,
+    utc: String,
+}
+
+impl AuditClock {
+    fn now() -> Self {
+        Self {
+            timestamp: render::local_timestamp(),
+            local: render::local_now_iso(),
+            utc: render::utc_now_iso(),
+        }
+    }
+}
+
+fn prepare_audit(
     options: &AuditOptions,
     deps: &AuditDeps<'_>,
-) -> Result<AuditOutcome, AuditError> {
+) -> Result<PreparedAudit, AuditError> {
     if !options.timeout_s.is_finite() || options.timeout_s <= 0.0 {
         return Err(AuditError::Usage("--timeout must be positive".to_string()));
     }
@@ -1168,12 +1288,6 @@ pub(crate) fn run_with_deps(
         ))
     })?;
 
-    let timestamp = render::local_timestamp();
-    let started_local = render::local_now_iso();
-    let started_utc = render::utc_now_iso();
-    let (child_env, stripped_env) = make_child_env();
-    let fallback_slug = selector_slug(options.gpu.as_deref());
-    let stats = catalog_stats();
     // Kernel-log Xid guard (`journalctl -k` / `dmesg`) is Linux-only; Windows
     // uses the Event Log (`nvlddmkm` TDR/FECS events). On other non-Linux
     // hosts without a configured Event Log backend, auto-disable with an
@@ -1197,10 +1311,34 @@ pub(crate) fn run_with_deps(
          CLI output is still scanned for Xid/RESET markers",
         std::env::consts::OS
     );
-    let mut report = AuditReport {
+    Ok(PreparedAudit {
+        cli_path,
+        out_dir,
+        families,
+        compare_path,
+        baseline_data,
+        selected_probes,
+        kernel_guard_enabled,
+        auto_disabled_non_linux,
+        auto_disable_note,
+        disabled_backend,
+        stats: catalog_stats(),
+    })
+}
+
+fn build_audit_report(
+    options: &AuditOptions,
+    prep: &PreparedAudit,
+    clock: &AuditClock,
+    stripped_env: &[String],
+    guard_backend: &str,
+    guard_summary: &str,
+) -> AuditReport {
+    let fallback_slug = selector_slug(options.gpu.as_deref());
+    AuditReport {
         schema: SCHEMA_VERSION.to_string(),
-        generated_at: started_local.clone(),
-        generated_at_utc: started_utc.clone(),
+        generated_at: clock.local.clone(),
+        generated_at_utc: clock.utc.clone(),
         tag: options.tag.clone(),
         run_status: "IN_PROGRESS".to_string(),
         abort_reason: None,
@@ -1208,41 +1346,29 @@ pub(crate) fn run_with_deps(
         gpu_slug: fallback_slug.clone(),
         runner: RunnerInfo {
             script: concat!(env!("CARGO_MANIFEST_DIR"), "/src/nvapi_audit.rs").to_string(),
-            cli: render::clean_path_display(&cli_path),
+            cli: render::clean_path_display(&prep.cli_path),
             gpu_selector: options.gpu.clone().unwrap_or_default(),
             requested_gpu_selector: options.gpu.clone(),
             gpu_selector_source: None,
             timeout_s: options.timeout_s,
-            out_dir: render::clean_path_display(&out_dir),
-            only_family: families.clone(),
-            xid_check_enabled: kernel_guard_enabled,
-            xid_guard_backend: if options.no_xid_check {
-                "disabled".to_string()
-            } else if auto_disabled_non_linux {
-                disabled_backend.to_string()
-            } else {
-                "uninitialised".to_string()
-            },
-            xid_guard_summary: if options.no_xid_check {
-                "disabled (--no-xid-check)".to_string()
-            } else if auto_disabled_non_linux {
-                auto_disable_note.clone()
-            } else {
-                "pending".to_string()
-            },
-            env_vars_stripped: stripped_env,
+            out_dir: render::clean_path_display(&prep.out_dir),
+            only_family: prep.families.clone(),
+            xid_check_enabled: prep.kernel_guard_enabled,
+            xid_guard_backend: guard_backend.to_string(),
+            xid_guard_summary: guard_summary.to_string(),
+            env_vars_stripped: stripped_env.to_vec(),
             never_pass_flags: FORBIDDEN_FLAGS
                 .iter()
                 .map(|flag| (*flag).to_string())
                 .collect(),
             skip_identity: options.skip_identity,
-            read_only_whitelist_commands: stats.probe_command_count,
-            mutating_commands_catalogued: stats.mutating_command_count,
+            read_only_whitelist_commands: prep.stats.probe_command_count,
+            mutating_commands_catalogued: prep.stats.mutating_command_count,
             catalog_notes_basis: CATALOG_NOTES_BASIS.to_string(),
         },
         environment: EnvironmentInfo {
-            date: started_local,
-            date_utc: started_utc,
+            date: clock.local.clone(),
+            date_utc: clock.utc.clone(),
             hostname: render::hostname(),
             uname: render::uname_string(),
             platform: render::platform_string(),
@@ -1267,11 +1393,110 @@ pub(crate) fn run_with_deps(
         compare: None,
         json_path: String::new(),
         md_path: String::new(),
+    }
+}
+
+fn populate_health_fields(
+    report: &mut AuditReport,
+    health: &HealthReport,
+    selector: &str,
+    slug: &str,
+) {
+    report.environment.nvidia_smi = Some(NvidiaSmiReport {
+        health: health.clone(),
+        devices: health.devices.clone(),
+    });
+    let first_device =
+        render::selected_health_device(health, selector).or_else(|| health.devices.first());
+    report.environment.driver_version = first_device
+        .and_then(|device| device.get("driver_version"))
+        .cloned();
+    report.environment.gpu = EnvironmentGpu {
+        selector: selector.to_string(),
+        slug: slug.to_string(),
+        gpu_id: None,
+        name: first_device.and_then(|device| device.get("name")).cloned(),
+        codename: None,
+        arch: None,
+        bios_version: None,
+        gpu_type: None,
+        system_type: None,
+        driver_version: first_device
+            .and_then(|device| device.get("driver_version"))
+            .cloned(),
+        pci_bus_id: first_device
+            .and_then(|device| device.get("pci_bus_id"))
+            .cloned(),
+        uuid: first_device.and_then(|device| device.get("uuid")).cloned(),
     };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_audit_report(
+    options: &AuditOptions,
+    prep: &PreparedAudit,
+    clock: &AuditClock,
+    report: &mut AuditReport,
+    guard_backend: &str,
+    status: &str,
+    reason: Option<String>,
+    code: i32,
+) -> Result<AuditOutcome, AuditError> {
+    report.run_status = status.to_string();
+    report.abort_reason = reason;
+    report.exit_code = code;
+    report.runner.xid_guard_backend = guard_backend.to_string();
+    finalize_and_write_report(
+        report,
+        &options.tag,
+        &clock.timestamp,
+        &prep.out_dir,
+        &prep.selected_probes,
+        prep.baseline_data.as_ref().map(|data| {
+            (
+                data,
+                prep.compare_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("")),
+            )
+        }),
+    )
+}
+
+pub(crate) fn run_with_deps(
+    options: &AuditOptions,
+    deps: &AuditDeps<'_>,
+) -> Result<AuditBatch, AuditError> {
+    let prep = prepare_audit(options, deps)?;
+    let (child_env, stripped_env) = make_child_env();
+    let clock = AuditClock::now();
+
+    let initial_backend = if options.no_xid_check {
+        "disabled"
+    } else if prep.auto_disabled_non_linux {
+        prep.disabled_backend
+    } else {
+        "uninitialised"
+    };
+    let initial_summary = if options.no_xid_check {
+        "disabled (--no-xid-check)".to_string()
+    } else if prep.auto_disabled_non_linux {
+        prep.auto_disable_note.clone()
+    } else {
+        "pending".to_string()
+    };
+    let mut report = build_audit_report(
+        options,
+        &prep,
+        &clock,
+        &stripped_env,
+        initial_backend,
+        &initial_summary,
+    );
 
     let scan_env: ChildEnv = std::env::vars_os().collect();
     let mut guard = XidGuard::with_binaries(
-        kernel_guard_enabled,
+        prep.kernel_guard_enabled,
         deps.journalctl.clone(),
         deps.dmesg.clone(),
         scan_env,
@@ -1280,33 +1505,8 @@ pub(crate) fn run_with_deps(
     // Fail closed (match all GPUs) until preflight resolves a canonical id.
     guard.set_target_gpu_id(None);
     if !guard.enabled {
-        guard.backend = disabled_backend.to_string();
+        guard.backend = prep.disabled_backend.to_string();
     }
-
-    let emit = |report: &mut AuditReport,
-                guard_backend: &str,
-                status: &str,
-                reason: Option<String>,
-                code: i32|
-     -> Result<AuditOutcome, AuditError> {
-        report.run_status = status.to_string();
-        report.abort_reason = reason;
-        report.exit_code = code;
-        report.runner.xid_guard_backend = guard_backend.to_string();
-        finalize_and_write_report(
-            report,
-            &options.tag,
-            &timestamp,
-            &out_dir,
-            &selected_probes,
-            baseline_data.as_ref().map(|data| {
-                (
-                    data,
-                    compare_path.as_deref().unwrap_or_else(|| Path::new("")),
-                )
-            }),
-        )
-    };
 
     if guard.enabled {
         match guard.initialize(deps.executor) {
@@ -1343,13 +1543,19 @@ pub(crate) fn run_with_deps(
                         "baseline kernel log contains Xid / PMU has halted / \
                          RESET_REQUIRED; refusing to probe until investigated"
                     };
-                    return emit(
+                    let outcome = emit_audit_report(
+                        options,
+                        &prep,
+                        &clock,
                         &mut report,
                         &backend,
                         "ABORTED_XID",
                         Some(reason.to_string()),
                         EXIT_ABORTED_XID,
-                    );
+                    )?;
+                    return Ok(AuditBatch {
+                        outcomes: vec![outcome],
+                    });
                 }
                 report.runner.xid_guard_summary = format!("{}: baseline clean", guard.backend);
             }
@@ -1358,72 +1564,64 @@ pub(crate) fn run_with_deps(
                 report.runner.xid_guard_backend = guard.backend.clone();
                 report.runner.xid_guard_summary = format!("unavailable: {err}");
                 let backend = guard.backend.clone();
-                return emit(
+                let outcome = emit_audit_report(
+                    options,
+                    &prep,
+                    &clock,
                     &mut report,
                     &backend,
                     "XID_GUARD_UNAVAILABLE",
                     Some(err),
                     EXIT_PREFLIGHT,
-                );
+                )?;
+                return Ok(AuditBatch {
+                    outcomes: vec![outcome],
+                });
             }
         }
     } else if options.no_xid_check {
         report.runner.xid_guard_summary =
             "disabled (--no-xid-check; CLI output still scanned for Xid/RESET markers)".to_string();
-    } else if auto_disabled_non_linux {
-        report.runner.xid_guard_summary = auto_disable_note.clone();
+    } else if prep.auto_disabled_non_linux {
+        report.runner.xid_guard_summary = prep.auto_disable_note.clone();
     }
 
     let preflight_start = render::epoch_seconds_now();
-    let health = check_gpu_health(deps.executor, &child_env);
-    report.environment.nvidia_smi = Some(NvidiaSmiReport {
-        health: health.clone(),
-        devices: health.devices.clone(),
-    });
-    let first_device = health.devices.first();
-    let first_driver = first_device
-        .and_then(|device| device.get("driver_version"))
-        .cloned();
-    report.environment.driver_version = first_driver.clone();
-    report.environment.gpu = EnvironmentGpu {
-        selector: options.gpu.clone().unwrap_or_default(),
-        slug: fallback_slug.clone(),
-        gpu_id: None,
-        name: first_device.and_then(|device| device.get("name")).cloned(),
-        codename: None,
-        arch: None,
-        bios_version: None,
-        gpu_type: None,
-        system_type: None,
-        driver_version: first_device
-            .and_then(|device| device.get("driver_version"))
-            .cloned(),
-        pci_bus_id: first_device
-            .and_then(|device| device.get("pci_bus_id"))
-            .cloned(),
-        uuid: first_device.and_then(|device| device.get("uuid")).cloned(),
-    };
+    let mut health = check_gpu_health(deps.executor, &child_env);
+    let fallback_slug = selector_slug(options.gpu.as_deref());
+    populate_health_fields(
+        &mut report,
+        &health,
+        options.gpu.as_deref().unwrap_or(""),
+        &fallback_slug,
+    );
     if !health.ok {
         let backend = guard.backend.clone();
-        return emit(
+        let outcome = emit_audit_report(
+            options,
+            &prep,
+            &clock,
             &mut report,
             &backend,
             "GPU_UNHEALTHY",
             Some(health.reason.clone()),
             EXIT_GPU_UNHEALTHY,
-        );
+        )?;
+        return Ok(AuditBatch {
+            outcomes: vec![outcome],
+        });
     }
 
     let probe_timeout = Duration::from_secs_f64(options.timeout_s);
-    let resolved_gpu = match resolve_audit_gpu_selector(
+    let selections = match resolve_audit_gpu_selections(
         deps.executor,
-        &cli_path,
+        &prep.cli_path,
         options.gpu.as_deref(),
         &health,
         &child_env,
         probe_timeout,
     ) {
-        Ok(resolved) => resolved,
+        Ok(selections) => selections,
         Err(PreflightFailure::Usage(message)) => return Err(AuditError::Usage(message)),
         Err(PreflightFailure::Abort {
             status,
@@ -1433,9 +1631,92 @@ pub(crate) fn run_with_deps(
             report.runner.requested_gpu_selector = options.gpu.clone();
             report.environment.gpu_inventory = candidates;
             let backend = guard.backend.clone();
-            return emit(&mut report, &backend, status, Some(reason), EXIT_PREFLIGHT);
+            let outcome = emit_audit_report(
+                options,
+                &prep,
+                &clock,
+                &mut report,
+                &backend,
+                status,
+                Some(reason),
+                EXIT_PREFLIGHT,
+            )?;
+            return Ok(AuditBatch {
+                outcomes: vec![outcome],
+            });
         }
     };
+    let guard_initial_backend = report.runner.xid_guard_backend.clone();
+    let guard_initial_summary = report.runner.xid_guard_summary.clone();
+    let mut first_report = Some(report);
+
+    let mut outcomes = Vec::new();
+    for (index, selection) in selections.iter().enumerate() {
+        let card_clock = if index == 0 {
+            clock.clone()
+        } else {
+            AuditClock::now()
+        };
+        let card_preflight_start = if index == 0 {
+            preflight_start
+        } else {
+            render::epoch_seconds_now()
+        };
+        let mut card_report = if index == 0 {
+            first_report
+                .take()
+                .expect("first selection consumes the preflight report")
+        } else {
+            let mut fresh = build_audit_report(
+                options,
+                &prep,
+                &card_clock,
+                &stripped_env,
+                &guard_initial_backend,
+                &guard_initial_summary,
+            );
+            populate_health_fields(
+                &mut fresh,
+                &health,
+                &selection.selector,
+                &selector_slug(Some(&selection.selector)),
+            );
+            fresh
+        };
+        let outcome = run_selected_card(
+            options,
+            &prep,
+            deps,
+            &child_env,
+            &mut guard,
+            &mut health,
+            selection,
+            &mut card_report,
+            &card_clock,
+            card_preflight_start,
+        )?;
+        let stop = outcome.exit_code != EXIT_OK;
+        outcomes.push(outcome);
+        if stop {
+            break;
+        }
+    }
+    Ok(AuditBatch { outcomes })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_selected_card(
+    options: &AuditOptions,
+    prep: &PreparedAudit,
+    deps: &AuditDeps<'_>,
+    child_env: &process::ChildEnv,
+    guard: &mut XidGuard,
+    health: &mut HealthReport,
+    resolved_gpu: &ResolvedGpuSelection,
+    report: &mut AuditReport,
+    clock: &AuditClock,
+    preflight_start: f64,
+) -> Result<AuditOutcome, AuditError> {
     let resolved_selector = resolved_gpu.selector.clone();
     let resolved_id = resolved_gpu.gpu_id;
     let resolved_fallback_slug = selector_slug(Some(&resolved_selector));
@@ -1474,8 +1755,11 @@ pub(crate) fn run_with_deps(
                         hits.len()
                     );
                     let backend = guard.backend.clone();
-                    return emit(
-                        &mut report,
+                    return emit_audit_report(
+                        options,
+                        prep,
+                        clock,
+                        report,
                         &backend,
                         "ABORTED_XID",
                         Some(
@@ -1491,8 +1775,11 @@ pub(crate) fn run_with_deps(
                     report.runner.xid_guard_summary =
                         format!("{}: baseline rescan failed: {}", guard.backend, err);
                     let backend = guard.backend.clone();
-                    return emit(
-                        &mut report,
+                    return emit_audit_report(
+                        options,
+                        prep,
+                        clock,
+                        report,
                         &backend,
                         "XID_GUARD_FAILED",
                         Some(err),
@@ -1505,10 +1792,10 @@ pub(crate) fn run_with_deps(
 
     let identity = render::capture_identity(
         deps.executor,
-        &cli_path,
+        &prep.cli_path,
         &resolved_selector,
-        &child_env,
-        &health,
+        child_env,
+        health,
         options.skip_identity,
     );
     let info_output = identity
@@ -1522,7 +1809,12 @@ pub(crate) fn run_with_deps(
         render::slugify_gpu(info_output, &resolved_selector)
     };
     report.gpu_slug = slug.clone();
-    let gpu_summary = render::build_gpu_summary(&identity, &health, &resolved_selector, &slug);
+    let gpu_summary = render::build_gpu_summary(&identity, health, &resolved_selector, &slug);
+    let first_driver = health
+        .devices
+        .first()
+        .and_then(|device| device.get("driver_version"))
+        .cloned();
     report.environment.captured_at = Some(identity.captured_at.clone());
     report.environment.captured_at_utc = Some(identity.captured_at_utc.clone());
     report.environment.hostname = identity.hostname.clone();
@@ -1550,8 +1842,11 @@ pub(crate) fn run_with_deps(
                 report.runner.xid_guard_summary =
                     format!("{}: preflight scan failed: {}", guard.backend, err);
                 let backend = guard.backend.clone();
-                return emit(
-                    &mut report,
+                return emit_audit_report(
+                    options,
+                    prep,
+                    clock,
+                    report,
                     &backend,
                     "XID_GUARD_FAILED",
                     Some(err),
@@ -1588,8 +1883,11 @@ pub(crate) fn run_with_deps(
                     "Xid / PMU has halted / RESET_REQUIRED detected during \
                      identity/preflight"
                 };
-                return emit(
-                    &mut report,
+                return emit_audit_report(
+                    options,
+                    prep,
+                    clock,
+                    report,
                     &backend,
                     "ABORTED_XID",
                     Some(reason.to_string()),
@@ -1600,7 +1898,8 @@ pub(crate) fn run_with_deps(
         }
     }
 
-    let need_fixtures = selected_probes
+    let need_fixtures = prep
+        .selected_probes
         .iter()
         .any(|probe| probe.args.iter().any(|arg| arg.starts_with("{fixture_")));
     let mut fixtures: HashMap<String, String> = HashMap::new();
@@ -1627,7 +1926,7 @@ pub(crate) fn run_with_deps(
     let mut abort_reason: Option<String> = None;
     let mut abort_code = EXIT_OK;
     let timeout = Duration::from_secs_f64(options.timeout_s);
-    for probe in &selected_probes {
+    for probe in &prep.selected_probes {
         if aborted {
             results.push(make_not_run_record(
                 probe,
@@ -1668,7 +1967,7 @@ pub(crate) fn run_with_deps(
                 backend: Some(if guard.enabled {
                     guard.backend.clone()
                 } else {
-                    disabled_backend.to_string()
+                    prep.disabled_backend.to_string()
                 }),
                 hits: Vec::new(),
                 error: None,
@@ -1678,21 +1977,27 @@ pub(crate) fn run_with_deps(
         }
         if let Err(err) = assert_probe_allowed(probe, &resolved_args) {
             let backend = guard.backend.clone();
-            return emit(
-                &mut report,
+            return emit_audit_report(
+                options,
+                prep,
+                clock,
+                report,
                 &backend,
                 "SAFETY_REFUSAL",
                 Some(err.0),
                 EXIT_USAGE,
             );
         }
-        let cli_text = cli_path.to_string_lossy().into_owned();
+        let cli_text = prep.cli_path.to_string_lossy().into_owned();
         let argv = match build_argv(&cli_text, &resolved_selector, probe, &resolved_args) {
             Ok(argv) => argv,
             Err(err) => {
                 let backend = guard.backend.clone();
-                return emit(
-                    &mut report,
+                return emit_audit_report(
+                    options,
+                    prep,
+                    clock,
+                    report,
                     &backend,
                     "SAFETY_REFUSAL",
                     Some(err.0),
@@ -1701,7 +2006,7 @@ pub(crate) fn run_with_deps(
             }
         };
         let probe_start = render::epoch_seconds_now();
-        let rr = deps.executor.run(&argv, timeout, &child_env);
+        let rr = deps.executor.run(&argv, timeout, child_env);
         if probe.command == "get-display-list" {
             // Feed the real connected display ID to the later `get-edid` probe
             // on platforms where enumeration works (Windows). A successful
@@ -1735,7 +2040,7 @@ pub(crate) fn run_with_deps(
             backend: Some(if guard.enabled {
                 guard.backend.clone()
             } else {
-                disabled_backend.to_string()
+                prep.disabled_backend.to_string()
             }),
             hits: combined_hits.clone(),
             error: None,
@@ -1838,7 +2143,16 @@ pub(crate) fn run_with_deps(
     report.probes = results;
     if let Some(status) = abort_status {
         let backend = guard.backend.clone();
-        return emit(&mut report, &backend, &status, abort_reason, abort_code);
+        return emit_audit_report(
+            options,
+            prep,
+            clock,
+            report,
+            &backend,
+            &status,
+            abort_reason,
+            abort_code,
+        );
     }
 
     if guard.enabled {
@@ -1852,8 +2166,11 @@ pub(crate) fn run_with_deps(
                 } else {
                     format!("final kernel log scan failed: {err}")
                 };
-                return emit(
-                    &mut report,
+                return emit_audit_report(
+                    options,
+                    prep,
+                    clock,
+                    report,
                     &backend,
                     "XID_GUARD_FAILED",
                     Some(reason),
@@ -1886,8 +2203,11 @@ pub(crate) fn run_with_deps(
                     "Xid / PMU has halted / RESET_REQUIRED detected in final \
                      kernel log scan"
                 };
-                return emit(
-                    &mut report,
+                return emit_audit_report(
+                    options,
+                    prep,
+                    clock,
+                    report,
                     &backend,
                     "ABORTED_XID",
                     Some(reason.to_string()),
@@ -1898,19 +2218,32 @@ pub(crate) fn run_with_deps(
         }
     }
 
-    let post_health = check_gpu_health(deps.executor, &child_env);
+    let post_health = check_gpu_health(deps.executor, child_env);
     let post_reason = post_health.reason.clone();
     report.environment.post_run_health = Some(post_health.clone());
     if !post_health.ok {
         let backend = guard.backend.clone();
-        return emit(
-            &mut report,
+        return emit_audit_report(
+            options,
+            prep,
+            clock,
+            report,
             &backend,
             "GPU_UNHEALTHY_AFTER",
             Some(post_reason),
             EXIT_GPU_UNHEALTHY,
         );
     }
+    *health = post_health;
     let backend = guard.backend.clone();
-    emit(&mut report, &backend, "COMPLETED", None, EXIT_OK)
+    emit_audit_report(
+        options,
+        prep,
+        clock,
+        report,
+        &backend,
+        "COMPLETED",
+        None,
+        EXIT_OK,
+    )
 }

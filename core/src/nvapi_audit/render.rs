@@ -775,7 +775,7 @@ fn opt_i32_value(value: Option<i32>) -> Value {
 /// Select the `nvidia-smi` row matching the resolved NVAPI GPU id (derived
 /// from `pci_bus_id` with domain awareness). Only a single-device host may
 /// fall back to its sole row when the selector does not map.
-fn selected_health_device<'a>(
+pub(crate) fn selected_health_device<'a>(
     health: &'a HealthReport,
     gpu_selector: &str,
 ) -> Option<&'a BTreeMap<String, String>> {

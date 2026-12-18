@@ -2128,7 +2128,9 @@ fn run_uses_windows_event_log_guard_for_clean_run() {
         dmesg: None,
         windows_events: Some(Arc::new(source.clone())),
     };
-    let outcome = run_with_deps(&options, &deps).expect("clean windows guard run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("clean windows guard run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.run_status, "COMPLETED");
     let report = &outcome.report;
@@ -2180,7 +2182,9 @@ fn run_windows_event_log_guard_aborts_on_probe_tdr() {
         dmesg: None,
         windows_events: Some(Arc::new(source)),
     };
-    let outcome = run_with_deps(&options, &deps).expect("windows event abort report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("windows event abort report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     let report = &outcome.report;
@@ -2255,7 +2259,9 @@ fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
         dmesg: None,
         windows_events: Some(Arc::new(source)),
     };
-    let outcome = run_with_deps(&options, &deps).expect("windows index baseline abort report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("windows index baseline abort report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     let report = &outcome.report;
@@ -2293,7 +2299,9 @@ fn run_windows_event_log_guard_aborts_on_baseline_tdr() {
         dmesg: None,
         windows_events: Some(Arc::new(source)),
     };
-    let outcome = run_with_deps(&options, &deps).expect("windows baseline abort report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("windows baseline abort report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     let report = &outcome.report;
@@ -2967,7 +2975,7 @@ fn h100_info_output(gpu_id: u32) -> Value {
         "bios_version": "96.00.74.00.01",
         "gpu_type": "Discrete",
         "system_type": "Server",
-        "uuid": "GPU-2222",
+        "uuid": if gpu_id == 0x9800 { "GPU-1111" } else { "GPU-2222" },
     })
 }
 
@@ -3092,7 +3100,9 @@ fn run_completed_writes_json_markdown_and_compatible_schema() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("completed run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("completed run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.run_status, "COMPLETED");
     assert!(outcome.abort_reason.is_none());
@@ -3356,7 +3366,9 @@ fn run_resolves_get_edid_display_id_from_display_list() {
         }
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("info run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("info run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(
         edid_args.lock().unwrap().as_slice(),
@@ -3397,7 +3409,9 @@ fn run_skips_edid_when_display_list_succeeds_empty() {
         }
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("info run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("info run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert!(
         !commands.lock().unwrap().iter().any(|c| c == "get-edid"),
@@ -3456,7 +3470,9 @@ fn run_keeps_edid_fallback_when_display_list_is_unavailable() {
         }
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("info run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("info run")
+        .into_single();
     assert_eq!(
         edid_args.lock().unwrap().as_slice(),
         [DEFAULT_EDID_DISPLAY_ID.to_string()]
@@ -3493,7 +3509,9 @@ fn run_skip_identity_uses_selector_slug_and_skips_identity_calls() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("skip identity run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("skip identity run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.report.gpu_slug, "gpu-0xf0100");
     assert_eq!(outcome.report.probes.len(), 3);
@@ -3524,11 +3542,11 @@ fn run_skip_identity_uses_selector_slug_and_skips_identity_calls() {
 }
 
 #[test]
-fn run_auto_selector_fails_closed_on_two_h100_gpus_without_spawning_probes() {
+fn run_auto_selector_audits_all_h100_gpus_sequentially() {
     let dir = TestDir::new("run-two-h100-auto");
-    let mut options = meta_options(dir.path(), None);
+    let mut options = meta_options(dir.path(), Some("h100"));
     options.gpu = None;
-    let cli_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cli_calls_clone = Arc::clone(&cli_calls);
     let exec = FakeExecutor::new(move |argv, _env| {
         let first = argv.first().map(String::as_str).unwrap_or("");
@@ -3538,46 +3556,191 @@ fn run_auto_selector_fails_closed_on_two_h100_gpus_without_spawning_probes() {
         if first.ends_with("journalctl") {
             return cmd_result("clean\n", 0, "");
         }
-        cli_calls_clone
-            .lock()
-            .unwrap()
-            .push(command_of(argv).to_string());
-        if command_of(argv) == "get-gpu-list" {
-            return two_h100_gpu_list();
+        cli_calls_clone.lock().unwrap().push(argv.to_vec());
+        match command_of(argv) {
+            "get-gpu-list" => two_h100_gpu_list(),
+            "get-info" => {
+                let gpu_id = gpu_arg(argv)
+                    .and_then(|raw| raw.strip_prefix("0x"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .unwrap_or(0);
+                ok_envelope(h100_info_output(gpu_id))
+            }
+            _ => fake_cli_reply(argv),
         }
-        panic!("preflight failure must not spawn probe/identity command: {argv:?}");
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("selection-required report");
-    assert_eq!(outcome.exit_code, EXIT_PREFLIGHT);
-    assert_eq!(outcome.run_status, "GPU_SELECTION_REQUIRED");
-    let reason = outcome.abort_reason.as_deref().unwrap();
-    assert!(reason.contains("no -g/--gpu specified"), "{reason}");
-    assert!(reason.contains("0x9800"), "{reason}");
-    assert!(reason.contains("0xD800"), "{reason}");
-    assert_eq!(cli_calls.lock().unwrap().as_slice(), ["get-gpu-list"]);
-    assert_eq!(outcome.report.probes.len(), 3);
-    assert!(
-        outcome
-            .report
-            .probes
-            .iter()
-            .all(|record| record.verdict == "NOT_RUN")
+    let batch = run_with_deps(&options, &deps).expect("multi-GPU auto run");
+    assert_eq!(batch.outcomes.len(), 2);
+    assert_eq!(batch.exit_code(), EXIT_OK);
+
+    let expected = [
+        (0x9800u32, "0x9800", "00000000:98:00.0", "GPU-1111", 0usize),
+        (0xD800u32, "0xD800", "00000000:D8:00.0", "GPU-2222", 1usize),
+    ];
+    let mut json_paths = Vec::new();
+    for (outcome, (gpu_id, selector, pci, uuid, selected_idx)) in
+        batch.outcomes.iter().zip(expected)
+    {
+        assert_eq!(outcome.exit_code, EXIT_OK);
+        assert_eq!(outcome.run_status, "COMPLETED");
+        assert!(outcome.abort_reason.is_none());
+        let report = &outcome.report;
+        assert_eq!(report.runner.gpu_selector, selector);
+        assert_eq!(report.runner.requested_gpu_selector, None);
+        assert_eq!(
+            report.runner.gpu_selector_source.as_deref(),
+            Some("auto-multi")
+        );
+        assert_eq!(
+            report.runner.xid_guard_summary,
+            "journalctl: baseline clean"
+        );
+        assert_eq!(report.environment.gpu.selector, selector);
+        assert_eq!(report.environment.gpu.gpu_id.as_deref(), Some(selector));
+        assert_eq!(report.environment.gpu.pci_bus_id.as_deref(), Some(pci));
+        assert_eq!(report.environment.gpu.uuid.as_deref(), Some(uuid));
+        assert_eq!(
+            report.environment.gpu.name.as_deref(),
+            Some("NVIDIA H100 80GB HBM3")
+        );
+        assert_eq!(
+            report.gpu_slug,
+            format!("nvidia-h100-80gb-hbm3-gh100-{}", selector.to_lowercase())
+        );
+        assert_eq!(report.probes.len(), 3);
+        assert!(report.probes.iter().all(|record| record.verdict == "OK"));
+        assert_eq!(report.summary.executed, 3);
+        assert_eq!(report.summary.verdict_counts.ok, 3);
+        let inventory = &report.environment.gpu_inventory;
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(
+            inventory
+                .iter()
+                .filter(|candidate| candidate.selected)
+                .count(),
+            1
+        );
+        assert!(inventory[selected_idx].selected);
+        assert_eq!(inventory[selected_idx].gpu_id, gpu_id);
+        assert_eq!(inventory[selected_idx].gpu_id_hex, selector);
+        assert!(outcome.json_path.is_file());
+        assert!(outcome.md_path.is_file());
+        let file_name = outcome.json_path.file_name().unwrap().to_string_lossy();
+        assert!(
+            file_name.starts_with(&format!(
+                "nvapi-compat-nvidia-h100-80gb-hbm3-gh100-{}-h100-",
+                selector.to_lowercase()
+            )),
+            "{file_name}"
+        );
+        json_paths.push(outcome.json_path.clone());
+        let markdown = std::fs::read_to_string(&outcome.md_path).unwrap();
+        assert!(markdown.contains(&format!("| NVAPI GPU id | {selector} |")));
+    }
+    assert_ne!(json_paths[0], json_paths[1]);
+
+    let lines = batch.output_lines();
+    assert_eq!(lines.len(), 8);
+    assert_eq!(
+        lines[0],
+        "[nvapi-compat] gpu: 0x9800 (NVIDIA H100 80GB HBM3)"
     );
-    assert_eq!(outcome.report.summary.executed, 0);
-    assert_eq!(outcome.report.summary.not_run, 3);
-    assert_eq!(outcome.report.runner.requested_gpu_selector, None);
-    assert_eq!(outcome.report.runner.gpu_selector_source, None);
-    let inventory = &outcome.report.environment.gpu_inventory;
-    assert_eq!(inventory.len(), 2);
-    assert_eq!(inventory[0].gpu_id, 0x9800);
-    assert_eq!(inventory[0].gpu_id_hex, "0x9800");
-    assert_eq!(inventory[0].pci_bus_id.as_deref(), Some("00000000:98:00.0"));
-    assert_eq!(inventory[0].uuid.as_deref(), Some("GPU-1111"));
-    assert_eq!(inventory[1].gpu_id, 0xD800);
-    assert_eq!(inventory[1].pci_bus_id.as_deref(), Some("00000000:D8:00.0"));
-    assert_eq!(inventory[1].uuid.as_deref(), Some("GPU-2222"));
-    assert!(inventory.iter().all(|candidate| !candidate.selected));
+    assert_eq!(
+        lines[1],
+        "[nvapi-compat] status=COMPLETED probes=3/3 OK=3 UNSUPPORTED=0 ERROR=0 \
+         TIMEOUT=0 EMPTY=0 SUSPICIOUS=0 ABORTED_XID=0 NOT_RUN=0"
+    );
+    assert_eq!(
+        lines[4],
+        "[nvapi-compat] gpu: 0xD800 (NVIDIA H100 80GB HBM3)"
+    );
+    assert!(lines[5].starts_with("[nvapi-compat] status=COMPLETED probes=3/3 OK=3"));
+
+    let calls = cli_calls.lock().unwrap().clone();
+    let commands: Vec<String> = calls
+        .iter()
+        .map(|argv| command_of(argv).to_string())
+        .collect();
+    assert_eq!(commands.first().map(String::as_str), Some("get-gpu-list"));
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| command.as_str() == "get-gpu-list")
+            .count(),
+        1
+    );
+    let info_gpus: Vec<&str> = calls
+        .iter()
+        .filter(|argv| command_of(argv) == "get-info")
+        .filter_map(|argv| gpu_arg(argv))
+        .collect();
+    assert_eq!(info_gpus, ["0x9800", "0xD800"]);
+    assert!(calls.iter().all(|argv| {
+        !argv
+            .iter()
+            .any(|arg| arg == "--force" || arg.starts_with("--force="))
+    }));
+}
+
+#[test]
+fn run_auto_multi_stops_after_first_card_xid_abort() {
+    let dir = TestDir::new("run-two-h100-auto-xid");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = None;
+    let since_calls = Arc::new(AtomicUsize::new(0));
+    let since_calls_clone = Arc::clone(&since_calls);
+    let cli_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls_clone = Arc::clone(&cli_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return two_h100_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            if argv.iter().any(|arg| arg == "--since") {
+                let call = since_calls_clone.fetch_add(1, Ordering::SeqCst);
+                if call == 1 {
+                    return cmd_result(
+                        "NVRM: Xid (PCI:0000:98:00): 62, pid=123, name=nvoc-cli\n",
+                        0,
+                        "",
+                    );
+                }
+            }
+            return cmd_result("clean\n", 0, "");
+        }
+        cli_calls_clone.lock().unwrap().push(argv.to_vec());
+        match command_of(argv) {
+            "get-gpu-list" => two_h100_gpu_list(),
+            "get-info" => {
+                let gpu_id = gpu_arg(argv)
+                    .and_then(|raw| raw.strip_prefix("0x"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .unwrap_or(0);
+                ok_envelope(h100_info_output(gpu_id))
+            }
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let batch = run_with_deps(&options, &deps).expect("multi-GPU xid abort");
+    assert_eq!(batch.outcomes.len(), 1);
+    assert_eq!(batch.exit_code(), EXIT_ABORTED_XID);
+    let outcome = &batch.outcomes[0];
+    assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
+    assert_eq!(outcome.run_status, "ABORTED_XID");
+    assert_eq!(outcome.report.runner.gpu_selector, "0x9800");
+    assert_eq!(outcome.report.probes[0].verdict, "ABORTED_XID");
+    assert_eq!(outcome.report.probes[1].verdict, "NOT_RUN");
+    let calls = cli_calls.lock().unwrap().clone();
+    let info_gpus: Vec<&str> = calls
+        .iter()
+        .filter(|argv| command_of(argv) == "get-info")
+        .filter_map(|argv| gpu_arg(argv))
+        .collect();
+    assert_eq!(info_gpus, ["0x9800"]);
+    assert!(calls.iter().all(|argv| gpu_arg(argv) != Some("0xD800")));
 }
 
 #[test]
@@ -3606,7 +3769,9 @@ fn run_explicit_index_selects_second_h100_and_binds_identity_inventory() {
         }
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("indexed H100 run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("indexed H100 run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.run_status, "COMPLETED");
     let report = &outcome.report;
@@ -3665,7 +3830,9 @@ fn run_explicit_selector_mismatch_aborts_without_probing() {
         panic!("selector mismatch must not spawn probe/identity command: {argv:?}");
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("mismatch report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("mismatch report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_PREFLIGHT);
     assert_eq!(outcome.run_status, "GPU_SELECTOR_MISMATCH");
     let reason = outcome.abort_reason.as_deref().unwrap();
@@ -3705,7 +3872,9 @@ fn run_auto_selector_accepts_single_gpu_inventory() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("single-GPU auto run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("single-GPU auto run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.report.runner.gpu_selector, "0xF0100");
     assert_eq!(outcome.report.runner.requested_gpu_selector, None);
@@ -3740,7 +3909,9 @@ fn run_with_compare_writes_diff_section_and_summary() {
     });
     let options_a = meta_options(dir_a.path(), Some("base"));
     let deps_a = deps_with_journal(&normal_exec, true);
-    let outcome_a = run_with_deps(&options_a, &deps_a).expect("baseline run");
+    let outcome_a = run_with_deps(&options_a, &deps_a)
+        .expect("baseline run")
+        .into_single();
     assert_eq!(outcome_a.exit_code, 0);
 
     let mut baseline_value = serde_json::to_value(&outcome_a.report).unwrap();
@@ -3765,7 +3936,9 @@ fn run_with_compare_writes_diff_section_and_summary() {
     let mut options_b = meta_options(dir_b.path(), Some("next"));
     options_b.compare = Some(baseline_path.clone());
     let deps_b = deps_with_journal(&normal_exec, true);
-    let outcome_b = run_with_deps(&options_b, &deps_b).expect("compare run");
+    let outcome_b = run_with_deps(&options_b, &deps_b)
+        .expect("compare run")
+        .into_single();
     assert_eq!(outcome_b.exit_code, 0);
     let comparison = outcome_b.report.compare.as_ref().expect("compare block");
     assert_eq!(comparison.baseline.path, clean_path_display(&baseline_path));
@@ -3824,7 +3997,9 @@ fn run_aborts_on_kernel_xid_after_probe() {
         }
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("xid abort report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("xid abort report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_ABORTED_XID);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     assert_eq!(outcome.exit_code, 3);
@@ -3904,7 +4079,9 @@ fn run_scans_cli_output_for_xid_when_kernel_guard_disabled() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, true);
-    let outcome = run_with_deps(&options, &deps).expect("cli xid abort");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("cli xid abort")
+        .into_single();
     assert_eq!(outcome.exit_code, 3);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     let record = &outcome.report.probes[0];
@@ -3944,7 +4121,9 @@ fn run_reports_unhealthy_gpu_and_guard_unavailable() {
         }
     });
     let deps = deps_with_journal(&exec, false);
-    let outcome = run_with_deps(&options, &deps).expect("unhealthy report");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("unhealthy report")
+        .into_single();
     assert_eq!(outcome.exit_code, EXIT_GPU_UNHEALTHY);
     assert_eq!(outcome.run_status, "GPU_UNHEALTHY");
     assert_eq!(
@@ -3973,7 +4152,9 @@ fn run_reports_unhealthy_gpu_and_guard_unavailable() {
         let panic_exec =
             FakeExecutor::new(|_argv, _env| panic!("no process should run without guard"));
         let deps2 = deps_with_journal(&panic_exec, false);
-        let outcome2 = run_with_deps(&options2, &deps2).expect("guard unavailable report");
+        let outcome2 = run_with_deps(&options2, &deps2)
+            .expect("guard unavailable report")
+            .into_single();
         assert_eq!(outcome2.exit_code, EXIT_PREFLIGHT);
         assert_eq!(outcome2.run_status, "XID_GUARD_UNAVAILABLE");
         let reason = outcome2.abort_reason.as_deref().unwrap();
@@ -4028,7 +4209,9 @@ fn run_auto_disables_kernel_xid_guard_on_non_linux_with_note() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, false);
-    let outcome = run_with_deps(&options, &deps).expect("auto-disabled guard run");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("auto-disabled guard run")
+        .into_single();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.run_status, "COMPLETED");
     let report = &outcome.report;
@@ -4106,7 +4289,9 @@ fn run_auto_disabled_guard_still_scans_cli_output_for_xid() {
         fake_cli_reply(argv)
     });
     let deps = deps_with_journal(&exec, false);
-    let outcome = run_with_deps(&options, &deps).expect("auto-disabled cli xid abort");
+    let outcome = run_with_deps(&options, &deps)
+        .expect("auto-disabled cli xid abort")
+        .into_single();
     assert_eq!(outcome.exit_code, 3);
     assert_eq!(outcome.run_status, "ABORTED_XID");
     let record = &outcome.report.probes[0];

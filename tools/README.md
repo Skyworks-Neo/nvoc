@@ -57,10 +57,14 @@ cargo build --release -p nvoc-cli
 
 Options (global `-g/--gpu`, `-O/--output`, `--nvapi`, `--nvml` are accepted;
 `nvapi-audit` is a meta command like `doctor`/`list` and ignores the backend
-choice; `-g/--gpu` selects the target GPU as an NVAPI GPU id or index, and
-omitting it resolves the live `get-gpu-list` inventory — auto-selecting only
-when exactly one GPU is present, and failing closed with exit 5 plus the
-candidate list on multi-GPU hosts):
+choice; `-g/--gpu` restricts the audit to one target GPU as an NVAPI GPU id or
+index, while omitting it enumerates the live `get-gpu-list` inventory and
+audits every detected GPU sequentially in ascending GPU-id order — one JSON +
+Markdown report pair per card (each report carries
+`runner.gpu_selector_source=auto-multi` and marks its own row in
+`environment.gpu_inventory[].selected`). Multi-GPU runs stop after the first
+non-zero per-GPU result, skip the remaining cards, and return that failing
+card's exit code):
 
 - `--out-dir DIR` — output directory (default `./nvapi-compat-audit`).
 - `--tag TAG` — optional tag included in report filenames.
@@ -98,9 +102,12 @@ as `UNSUPPORTED` (`linux-only`), and `get-edid` resolves the connected display
 id from `get-display-list` dynamically (Linux fallback `0x00010001`).
 `nvoc-cli nvapi-audit` spawns itself via `std::env::current_exe()` for each
 probe (works for debug and release binaries; recorded as `runner.cli` in the
-report). `-O json` prints the raw report JSON document (not the per-GPU
-`Execution` envelope), matching the written JSON file; human output prints the
-summary line + artifact paths.
+report). For a single-GPU run, `-O json` prints the raw report JSON document
+(not the per-GPU `Execution` envelope), matching the written JSON file; when
+the default multi-GPU auto mode audits more than one card it prints a JSON
+array of per-GPU report documents. Human output prints the summary line +
+artifact paths per audited GPU, with a `[nvapi-compat] gpu:` header line
+before each card's block on multi-GPU runs.
 
 Outputs are written to `--out-dir`:
 
@@ -108,7 +115,9 @@ Outputs are written to `--out-dir`:
 - `nvapi-compat-<gpu-slug>-<tag-if-given>-<timestamp>.md`
 
 `<gpu-slug>` is derived from `get-info` name/codename plus the GPU selector
-(e.g. `nvidia-gb10-gb20b-0xf0100`).
+(e.g. `nvidia-gb10-gb20b-0xf0100`). In multi-GPU auto mode each card gets its
+own timestamped JSON + Markdown pair (the selector component keeps filenames
+distinct), and `--tag` applies to every card's pair.
 
 ### Catalog
 
