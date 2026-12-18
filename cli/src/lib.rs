@@ -3062,6 +3062,8 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                 "all_resolved_note": all_resolved_note,
                 "all_expected_resolved": report.all_expected_resolved(),
                 "matrix_drift": report.matrix_drift(),
+                "matrix_baseline": summary.matrix_baseline.id(),
+                "baseline_status": summary.matrix_baseline.status(),
                 "missing": report.missing(),
                 "expected_missing": report.expected_missing(),
                 "entries": entries,
@@ -3138,8 +3140,8 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                  degraded missing {}; legacy 580 extras {}/{}",
                 s.matrix_baseline.id(),
                 s.matrix_baseline.status(),
-                s.baseline_resolved,
                 s.baseline_expected,
+                s.baseline_resolved,
                 s.newer_surface_missing.len(),
                 if s.degraded_missing.is_empty() {
                     "none".to_string()

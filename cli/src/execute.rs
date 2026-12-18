@@ -5825,27 +5825,51 @@ pub(super) fn exec_get_private_freq_domain_status(
         }
     }
     nvoc_core::clear_status_error();
-    // Only invoke the legacy per-domain V1/V2 counter fallback
-    // wrapper when direct yielded nothing (unsupported on this GPU).
+    // Only invoke the legacy per-domain V1/V2 counter fallback wrapper when
+    // direct yielded nothing (unsupported on this GPU) AND the architecture
+    // guard permits the counter MEASURE family. GB10/SoC, Hopper/GH100 and
+    // unknown/unreadable architectures must return the same explicit
+    // `source:"blocked"` refusal as the positional path — never call the
+    // batch wrapper or report a generic "returned none" reason.
+    let mut counter_blocked_reason: Option<String> = None;
     let freqs = if direct_freqs.is_empty() && !domains.is_empty() {
-        run(
-            target,
-            QueryNvapiClkDomainFreqsBatch {
-                domains: domains.clone(),
-            },
-        )?
-        .output
+        let counter_blocked = run(target, QueryNvapiCounterMeasureBlocked)
+            .map(|r| r.output)
+            .unwrap_or(true);
+        if counter_blocked {
+            nvoc_core::clear_status_error();
+            let arch = run(target, QueryNvapiArchInfo)
+                .ok()
+                .map(|r| format!("{:?}", r.output.arch))
+                .unwrap_or_else(|| "unreadable architecture".to_string());
+            counter_blocked_reason = Some(format!(
+                "direct MEASURE_FREQ (0x527FC458, RM 0x20809006) returned no frequency for any \
+                 domain and the counter-based MEASURE_FREQ batch/per-domain fallback \
+                 (0xFB8F61EC, RM 0x20809018) is intentionally blocked on {arch} (GB10/SoC PMU \
+                 halt hazard, unverified Hopper/GH100, or unknown/unreadable architecture); \
+                 refusing the counter read"
+            ));
+            None
+        } else {
+            run(
+                target,
+                QueryNvapiClkDomainFreqsBatch {
+                    domains: domains.clone(),
+                },
+            )?
+            .output
+        }
     } else {
         None
     };
     // Legal-frequency enumeration (FreqsEnum 0x40BDDB36, RM 0x2080901a,
     // MHz): ≤7 points = pstate-bin table; ≥8 points = full legal range.
-    // Selector sweeps are unverified on Hopper/GH100 (first-live H100; the
-    // 580 shim handler 0x37af0 does not validate selectors) and unknown or
-    // unreadable architectures, so fail closed by default. The legacy
-    // 0..=9 sweep only runs on architectures with prior live coverage;
-    // NVOC_FREQ_ENUM_SWEEP is the explicit bisection opt-in (and raises the
-    // ceiling to at most 31).
+    // Selector sweeps are unverified on GB10/SoC, Hopper/GH100 (first-live
+    // H100; the 580 shim handler 0x37af0 does not validate selectors) and
+    // unknown or unreadable architectures, so fail closed by default. The
+    // legacy 0..=9 sweep only runs on architectures with prior live coverage;
+    // NVOC_FREQ_ENUM_SWEEP=<max> / NVOC_ALLOW_FREQS_ENUM=1 are the explicit
+    // bisection opt-ins (sweep ceiling at most 31).
     let override_max = std::env::var("NVOC_FREQ_ENUM_SWEEP")
         .ok()
         .and_then(|raw| raw.parse::<u8>().ok());
@@ -5858,8 +5882,9 @@ pub(super) fn exec_get_private_freq_domain_status(
         None => {
             freq_ranges_note = Some(
                 "FreqsEnum sweep (0x40BDDB36, RM 0x2080901a) skipped: architecture gate is \
-                 fail-closed for unverified Hopper/GH100, unknown or unreadable architectures; \
-                 set NVOC_FREQ_ENUM_SWEEP for an explicit bisection opt-in"
+                 fail-closed for GB10/SoC, unverified Hopper/GH100, unknown or unreadable \
+                 architectures; set NVOC_FREQ_ENUM_SWEEP=<max> or NVOC_ALLOW_FREQS_ENUM=1 \
+                 for an explicit bisection opt-in"
                     .to_string(),
             );
             Vec::new()
@@ -5933,48 +5958,59 @@ pub(super) fn exec_get_private_freq_domain_status(
             .iter()
             .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
             .collect();
-        match freqs {
-            Some(fs) => {
-                // readability census: requested domains that don't
-                // come back were skipped by the per-domain fallback
-                // (the driver refuses their measure — e.g. Pascal
-                // gpc/xbar)
-                let returned: Vec<u32> = fs.iter().map(|f| f.domain as u32).collect();
-                let skipped: Vec<String> = domains
-                    .iter()
-                    .filter(|b| !returned.contains(b))
-                    .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
-                    .collect();
-                if fs.is_empty() || skipped.len() == domains.len() {
-                    json!({
-                        "supported": false,
-                        "freqs": [],
-                        "skipped_unreadable": skipped,
-                        "freq_ranges": freq_ranges,
-                        "reason": "MEASURE_FREQ returned no frequencies: direct \
-                                   MEASURE_FREQ yielded none and the counter-based \
-                                   batch/per-domain reads returned none",
-                    })
-                } else {
-                    json!({
-                        "freqs": fs.iter().map(|f| json!({
-                            "domain_bit": f.domain as u32,
-                            "domain": format!("{:?}", f.domain),
-                            "freq_mhz": (f.freq_mhz * 1000.0).round() / 1000.0,
-                        })).collect::<Vec<_>>(),
-                        "skipped_unreadable": skipped,
-                        "freq_ranges": freq_ranges,
-                    })
-                }
-            }
-            None => json!({
+        if let Some(reason) = counter_blocked_reason {
+            json!({
                 "supported": false,
                 "freqs": [],
                 "skipped_unreadable": skipped_all,
                 "freq_ranges": freq_ranges,
-                "reason": "MEASURE_FREQ returned no frequencies: direct MEASURE_FREQ \
-                           yielded none and the counter batch returned no result",
-            }),
+                "source": "blocked",
+                "reason": reason,
+            })
+        } else {
+            match freqs {
+                Some(fs) => {
+                    // readability census: requested domains that don't
+                    // come back were skipped by the per-domain fallback
+                    // (the driver refuses their measure — e.g. Pascal
+                    // gpc/xbar)
+                    let returned: Vec<u32> = fs.iter().map(|f| f.domain as u32).collect();
+                    let skipped: Vec<String> = domains
+                        .iter()
+                        .filter(|b| !returned.contains(b))
+                        .map(|b| format!("{}(bit {b})", parse_clk_domain_name(*b)))
+                        .collect();
+                    if fs.is_empty() || skipped.len() == domains.len() {
+                        json!({
+                            "supported": false,
+                            "freqs": [],
+                            "skipped_unreadable": skipped,
+                            "freq_ranges": freq_ranges,
+                            "reason": "MEASURE_FREQ returned no frequencies: direct \
+                                       MEASURE_FREQ yielded none and the counter-based \
+                                       batch/per-domain reads returned none",
+                        })
+                    } else {
+                        json!({
+                            "freqs": fs.iter().map(|f| json!({
+                                "domain_bit": f.domain as u32,
+                                "domain": format!("{:?}", f.domain),
+                                "freq_mhz": (f.freq_mhz * 1000.0).round() / 1000.0,
+                            })).collect::<Vec<_>>(),
+                            "skipped_unreadable": skipped,
+                            "freq_ranges": freq_ranges,
+                        })
+                    }
+                }
+                None => json!({
+                    "supported": false,
+                    "freqs": [],
+                    "skipped_unreadable": skipped_all,
+                    "freq_ranges": freq_ranges,
+                    "reason": "MEASURE_FREQ returned no frequencies: direct MEASURE_FREQ \
+                               yielded none and the counter batch returned no result",
+                }),
+            }
         }
     };
     if let Some(note) = freq_ranges_note

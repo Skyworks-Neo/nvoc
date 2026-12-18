@@ -1,10 +1,6 @@
-use super::conv::{nvml_pstate_to_index, nvml_pstate_to_str};
 use super::error::Error;
 use super::gpu_type::{GpuType, fetch_gpu_type};
-use super::nvml::{
-    build_supported_pstate_list, collect_outside_requested_range, find_pstate_entry,
-    get_nvml_pstate_info,
-};
+use super::nvml::{build_pstate_lock_plan, get_nvml_pstate_info};
 use super::result::PstateBaseVoltage;
 use super::types::{NvapiLockedVoltageTarget, VfpResetDomain};
 use ::nvapi::hi::{
@@ -621,6 +617,23 @@ pub fn set_vfp_frequency_lock(
     upper: Kilohertz,
     lower: Option<Kilohertz>,
 ) -> Result<(), Error> {
+    if upper.0 == 0 {
+        return Err(Error::from(
+            "VFP frequency lock upper bound must be non-zero",
+        ));
+    }
+    if let Some(lower) = lower {
+        if lower.0 == 0 {
+            return Err(Error::from(
+                "VFP frequency lock lower bound must be non-zero",
+            ));
+        }
+        if lower.0 > upper.0 {
+            return Err(Error::from(
+                "VFP frequency lock lower bound must not exceed upper bound",
+            ));
+        }
+    }
     match lower {
         None => {
             gpu.set_vfp_lock(domain, Some(upper))?;
@@ -725,10 +738,6 @@ pub fn parse_nvapi_locked_voltage_target(raw: &str) -> Result<NvapiLockedVoltage
 
 const NVAPI_PSTATE_LOCK_MARGIN_MHZ: u32 = 50;
 
-fn nvapi_ranges_overlap(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> bool {
-    a_min <= b_max && b_min <= a_max
-}
-
 pub fn set_nvapi_pstate_lock(
     nvml: &nvml_wrapper::Nvml,
     gpu: &Gpu,
@@ -737,95 +746,28 @@ pub fn set_nvapi_pstate_lock(
     second_pstate: nvml_wrapper::enum_wrappers::device::PerformanceState,
 ) -> Result<(String, u32, u32, Option<String>), Error> {
     let pstates = get_nvml_pstate_info(nvml, gpu_id)?;
-
-    let first_index = nvml_pstate_to_index(first_pstate)?;
-    let second_index = nvml_pstate_to_index(second_pstate)?;
-    let (high_perf_pstate, low_perf_pstate, min_index, max_index) = if first_index <= second_index {
-        (first_pstate, second_pstate, first_index, second_index)
-    } else {
-        (second_pstate, first_pstate, second_index, first_index)
-    };
-
-    let range_label = if min_index == max_index {
-        nvml_pstate_to_str(high_perf_pstate).to_string()
-    } else {
-        format!(
-            "{}-{}",
-            nvml_pstate_to_str(high_perf_pstate),
-            nvml_pstate_to_str(low_perf_pstate)
-        )
-    };
-
-    let supported_list = build_supported_pstate_list(&pstates);
-    let high_perf_entry = find_pstate_entry(&pstates, high_perf_pstate, gpu_id, &supported_list)?;
-    let low_perf_entry = find_pstate_entry(&pstates, low_perf_pstate, gpu_id, &supported_list)?;
-
-    let min_target_mem_clock_mhz = low_perf_entry.min_memory_mhz;
-    let max_target_mem_clock_mhz = high_perf_entry.max_memory_mhz;
-    if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
-        return Err(Error::Custom(format!(
-            "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
-             (unified-memory / GB10 SoC or NVML memory reporting N/A) — refusing to derive a \
-             spurious 0-{margin} MHz memory lock; use an explicit locked-memory-clock window instead",
-            margin = NVAPI_PSTATE_LOCK_MARGIN_MHZ
-        )));
-    }
-    if max_target_mem_clock_mhz == 0 || max_target_mem_clock_mhz < min_target_mem_clock_mhz {
-        return Err(Error::Custom(format!(
-            "memory P-State clock range for {range_label} on GPU {gpu_id} is invalid \
-             (min={min_target_mem_clock_mhz} MHz, max={max_target_mem_clock_mhz} MHz) — refusing to derive a memory lock"
-        )));
-    }
-    let min_lock_mhz = min_target_mem_clock_mhz.saturating_sub(NVAPI_PSTATE_LOCK_MARGIN_MHZ);
-    let max_lock_mhz = max_target_mem_clock_mhz.saturating_add(NVAPI_PSTATE_LOCK_MARGIN_MHZ);
-
-    let overlapping_pstates = pstates
-        .iter()
-        .filter(|range| {
-            nvapi_ranges_overlap(
-                range.min_memory_mhz,
-                range.max_memory_mhz,
-                min_lock_mhz,
-                max_lock_mhz,
-            )
-        })
-        .map(|range| {
-            (
-                nvml_pstate_to_index(range.pstate),
-                nvml_pstate_to_str(range.pstate),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let outside_requested_range =
-        collect_outside_requested_range(&overlapping_pstates, min_index, max_index);
-
-    // A window that also admits P-States outside the requested range is NOT
-    // a hard error: identical memory clocks across P-States (e.g. a VBIOS
-    // edit pinning P2 to P0's clocks) make the ranges inseparable by design
-    // — locking the window anyway is exactly what the user asked for. Warn
-    // (returned as the 4th output element for CLI/GUI/TUI to surface) and
-    // apply.
-    let warning = if outside_requested_range.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{} maps to memory lock window {}-{} MHz, which also overlaps NVML P-States outside the requested range: {} — applying anyway (the window cannot exclude them; use --locked-mem-clocks for a manual NVAPI range if exclusion is required).",
-            range_label,
-            min_lock_mhz,
-            max_lock_mhz,
-            outside_requested_range.join(", "),
-        ))
-    };
+    let plan = build_pstate_lock_plan(
+        &pstates,
+        first_pstate,
+        second_pstate,
+        gpu_id,
+        NVAPI_PSTATE_LOCK_MARGIN_MHZ,
+        "--locked-mem-clocks",
+    )?;
 
     set_vfp_frequency_lock(
         gpu,
         ClockDomain::Memory,
-        Kilohertz(max_lock_mhz.saturating_mul(1000)),
-        Some(Kilohertz(min_lock_mhz.saturating_mul(1000))),
+        Kilohertz(plan.max_lock_mhz.saturating_mul(1000)),
+        Some(Kilohertz(plan.min_lock_mhz.saturating_mul(1000))),
     )?;
 
-    Ok((range_label, min_lock_mhz, max_lock_mhz, warning))
+    Ok((
+        plan.range_label,
+        plan.min_lock_mhz,
+        plan.max_lock_mhz,
+        plan.warning,
+    ))
 }
 
 pub fn lock_vfp(gpus: &[&Gpu], request: VfpLockRequest, feedback_flag: bool) -> Result<(), Error> {

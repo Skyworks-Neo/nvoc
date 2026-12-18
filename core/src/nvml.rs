@@ -35,23 +35,46 @@ fn nvml_error_is_capability_refusal(err: &NvmlError) -> bool {
             | NvmlError::FunctionNotFound
             | NvmlError::FailedToLoadSymbol(_)
             | NvmlError::VgpuEccNotSupported
-            | NvmlError::InvalidArg
     )
+}
+
+/// Read-only queries retain the historical driver behavior where some NVML
+/// versions answer unsupported queries with `InvalidArg`. Writes and raw
+/// calls do NOT treat `InvalidArg` as a capability refusal — there it is a
+/// caller/argument bug and must remain a hard error.
+fn nvml_error_is_query_capability_refusal(err: &NvmlError) -> bool {
+    nvml_error_is_capability_refusal(err) || matches!(err, NvmlError::InvalidArg)
 }
 
 fn format_nvml_error_text(context: &str, err: &NvmlError) -> String {
     format!("{context}: {err:?} ({err})")
 }
 
-/// Map an NVML error to the core error type. Capability refusals become
-/// `Error::Unsupported` so callers can report a structured `supported:false`
-/// refusal; all other failures remain hard errors with the root variant.
-fn format_nvml_error(context: &str, err: &NvmlError) -> Error {
-    if nvml_error_is_capability_refusal(err) {
+fn format_nvml_error_with(context: &str, err: &NvmlError, invalid_arg_is_refusal: bool) -> Error {
+    let refusal = if invalid_arg_is_refusal {
+        nvml_error_is_query_capability_refusal(err)
+    } else {
+        nvml_error_is_capability_refusal(err)
+    };
+    if refusal {
         Error::Unsupported(format_nvml_error_text(context, err))
     } else {
         Error::Custom(format_nvml_error_text(context, err))
     }
+}
+
+/// Map an NVML error to the core error type without treating `InvalidArg` as
+/// a capability refusal. Capability refusals become `Error::Unsupported` so
+/// callers can report a structured `supported:false` refusal; all other
+/// failures remain hard errors with the root variant.
+fn format_nvml_error(context: &str, err: &NvmlError) -> Error {
+    format_nvml_error_with(context, err, false)
+}
+
+/// Query-path variant that also maps `InvalidArg` to `Error::Unsupported`
+/// for legacy drivers that reject unsupported read-only queries that way.
+fn format_nvml_query_error(context: &str, err: &NvmlError) -> Error {
+    format_nvml_error_with(context, err, true)
 }
 
 struct RawNvmlLibrary(libloading::Library);
@@ -61,6 +84,13 @@ unsafe impl Send for RawNvmlLibrary {}
 unsafe impl Sync for RawNvmlLibrary {}
 
 fn raw_nvml_library_path() -> PathBuf {
+    // Prefer the exact library path that `init_nvml` successfully loaded so
+    // raw symbol calls reuse the same module/handle identity (Windows loads
+    // modules by resolved path; a different search path could open a second
+    // DLL whose device handles are invalid).
+    if let Some(loaded) = crate::dll_path::loaded_nvml_path() {
+        return loaded;
+    }
     if let Some(value) = std::env::var_os(crate::dll_path::NVML_PATH_ENV) {
         let path = PathBuf::from(value);
         if !path.as_os_str().is_empty() {
@@ -95,20 +125,20 @@ fn raw_nvml_library() -> Option<&'static libloading::Library> {
     .map(|raw| &raw.0)
 }
 
-fn raw_clocks_event_reasons(device: *mut c_void) -> Result<u64, Error> {
+fn raw_nvml_throttle_mask(
+    device: *mut c_void,
+    symbol: &[u8],
+    symbol_name: &str,
+) -> Result<u64, Error> {
     let lib = raw_nvml_library().ok_or_else(|| {
         Error::Unsupported(format!(
-            "nvmlDeviceGetCurrentClocksEventReasons: raw NVML library {} could not be loaded",
+            "{symbol_name}: raw NVML library {} could not be loaded",
             raw_nvml_library_path().display()
         ))
     })?;
-    type EventReasonsFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
-    let sym: libloading::Symbol<EventReasonsFn> =
-        unsafe { lib.get(b"nvmlDeviceGetCurrentClocksEventReasons\0") }.map_err(|e| {
-            Error::Unsupported(format!(
-                "nvmlDeviceGetCurrentClocksEventReasons symbol unavailable: {e}"
-            ))
-        })?;
+    type ThrottleReasonsFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
+    let sym: libloading::Symbol<ThrottleReasonsFn> = unsafe { lib.get(symbol) }
+        .map_err(|e| Error::Unsupported(format!("{symbol_name} symbol unavailable: {e}")))?;
     let mut mask: u64 = 0;
     // SAFETY: `device` is the live handle owned by the caller's `Nvml`;
     // `mask` points to a valid stack u64.
@@ -117,11 +147,24 @@ fn raw_clocks_event_reasons(device: *mut c_void) -> Result<u64, Error> {
         Ok(mask)
     } else {
         let err = NvmlError::from(rc);
-        Err(format_nvml_error(
-            "nvmlDeviceGetCurrentClocksEventReasons failed",
-            &err,
-        ))
+        Err(format_nvml_error(&format!("{symbol_name} failed"), &err))
     }
+}
+
+fn raw_clocks_event_reasons(device: *mut c_void) -> Result<u64, Error> {
+    raw_nvml_throttle_mask(
+        device,
+        b"nvmlDeviceGetCurrentClocksEventReasons\0",
+        "nvmlDeviceGetCurrentClocksEventReasons",
+    )
+}
+
+fn raw_clocks_throttle_reasons(device: *mut c_void) -> Result<u64, Error> {
+    raw_nvml_throttle_mask(
+        device,
+        b"nvmlDeviceGetCurrentClocksThrottleReasons\0",
+        "nvmlDeviceGetCurrentClocksThrottleReasons",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +389,7 @@ pub fn query_nvml_auto_boost(nvml: &Nvml, gpu_id: u32) -> Result<(bool, bool), E
     let device = find_nvml_device_err(nvml, gpu_id)?;
     let info = device
         .auto_boosted_clocks_enabled()
-        .map_err(|e| format_nvml_error("NVML Query Auto Boost Error", &e))?;
+        .map_err(|e| format_nvml_query_error("NVML Query Auto Boost Error", &e))?;
     Ok((info.is_enabled, info.is_enabled_default))
 }
 
@@ -373,7 +416,7 @@ pub fn query_nvml_api_restriction(nvml: &Nvml, gpu_id: u32, api_type: Api) -> Re
     let device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .is_api_restricted(api_type)
-        .map_err(|e| format_nvml_error("NVML Query API Restriction Error", &e))
+        .map_err(|e| format_nvml_query_error("NVML Query API Restriction Error", &e))
 }
 
 pub fn set_nvml_power_limit(nvml: &Nvml, gpu_id: u32, limit_w: u32) -> Result<(), Error> {
@@ -512,11 +555,9 @@ pub fn get_nvml_temperature_thresholds(
     )
 }
 
-/// Legacy 9-bit NVML clocks-event-reason mask.
-const THROTTLE_REASON_LEGACY_MASK: u64 = 0x1FF;
 /// Full modern NVML clocks-event-reason mask, including Board Limit (0x200)
 /// and Reliability (0x400) defined by current NVML headers.
-const THROTTLE_REASON_EVENT_MASK: u64 = 0x7FF;
+const THROTTLE_REASON_MASK: u64 = 0x7FF;
 const THROTTLE_REASON_NAMES: [(&str, u64); 11] = [
     ("GPU Idle", 0x001),
     ("App Clock Setting", 0x002),
@@ -542,37 +583,26 @@ pub struct NvmlThrottleReport {
 
 fn decode_throttle_reasons(
     active_mask: u64,
-    include_extended: bool,
     source: &'static str,
     fallback_reason: Option<String>,
 ) -> NvmlThrottleReport {
-    let known_mask = if include_extended {
-        THROTTLE_REASON_EVENT_MASK
-    } else {
-        THROTTLE_REASON_LEGACY_MASK
-    };
-    let reason_count = if include_extended {
-        THROTTLE_REASON_NAMES.len()
-    } else {
-        9
-    };
     NvmlThrottleReport {
         active_mask,
         source,
-        unknown_active_bits: active_mask & !known_mask,
+        unknown_active_bits: active_mask & !THROTTLE_REASON_MASK,
         fallback_reason,
         reasons: THROTTLE_REASON_NAMES
             .iter()
-            .take(reason_count)
             .map(|(name, flag)| (*name, active_mask & flag != 0))
             .collect(),
     }
 }
 
 /// Read the full clocks-event-reason bitmask. Prefer the modern
-/// `nvmlDeviceGetCurrentClocksEventReasons` symbol (which exposes all 11
-/// bits, including Board Limit and Reliability) and fall back to the legacy
-/// 9-bit `nvmlDeviceGetCurrentClocksThrottleReasons` on older libraries.
+/// `nvmlDeviceGetCurrentClocksEventReasons` symbol and fall back to the raw
+/// `nvmlDeviceGetCurrentClocksThrottleReasons` u64 symbol on older libraries.
+/// Both calls read the raw 64-bit mask so no active bit is silently truncated
+/// by nvml-wrapper's 9-bit `ThrottleReasons` bitflags type.
 pub fn get_nvml_throttle_reasons(nvml: &Nvml, gpu_id: u32) -> Result<NvmlThrottleReport, Error> {
     let device = find_nvml_device_err(nvml, gpu_id)?;
     // SAFETY: live NVML device handle from this `Nvml`.
@@ -581,7 +611,6 @@ pub fn get_nvml_throttle_reasons(nvml: &Nvml, gpu_id: u32) -> Result<NvmlThrottl
         Ok(mask) => {
             return Ok(decode_throttle_reasons(
                 mask,
-                true,
                 "nvmlDeviceGetCurrentClocksEventReasons",
                 None,
             ));
@@ -589,29 +618,22 @@ pub fn get_nvml_throttle_reasons(nvml: &Nvml, gpu_id: u32) -> Result<NvmlThrottl
         Err(err) => err,
     };
 
-    match device.current_throttle_reasons() {
-        Ok(flags) => Ok(decode_throttle_reasons(
-            flags.bits(),
-            false,
+    match raw_clocks_throttle_reasons(handle) {
+        Ok(mask) => Ok(decode_throttle_reasons(
+            mask,
             "nvmlDeviceGetCurrentClocksThrottleReasons",
             Some(event_err.to_string()),
         )),
-        Err(legacy_err) => {
-            let legacy = format_nvml_error(
-                "nvmlDeviceGetCurrentClocksThrottleReasons failed",
-                &legacy_err,
-            );
-            match (&event_err, &legacy) {
-                (Error::Unsupported(_), Error::Unsupported(_)) => Err(Error::Unsupported(format!(
-                    "NVML clocks event reasons unavailable: {event_err}; legacy fallback: {legacy}"
-                ))),
-                (Error::Unsupported(_), _) => Err(legacy),
-                (_, Error::Unsupported(_)) => Err(event_err),
-                _ => Err(Error::Custom(format!(
-                    "NVML clocks event reasons failed: {event_err}; legacy fallback: {legacy}"
-                ))),
-            }
-        }
+        Err(legacy) => match (&event_err, &legacy) {
+            (Error::Unsupported(_), Error::Unsupported(_)) => Err(Error::Unsupported(format!(
+                "NVML clocks event reasons unavailable: {event_err}; legacy fallback: {legacy}"
+            ))),
+            (Error::Unsupported(_), _) => Err(legacy),
+            (_, Error::Unsupported(_)) => Err(event_err),
+            _ => Err(Error::Custom(format!(
+                "NVML clocks event reasons failed: {event_err}; legacy fallback: {legacy}"
+            ))),
+        },
     }
 }
 
@@ -672,7 +694,7 @@ fn query_pstate_clock_range(
 ) -> Result<(bool, u32, u32, Option<String>), Error> {
     match device.min_max_clock_of_pstate(clock, pstate) {
         Ok((min, max)) => Ok((true, min, max, None)),
-        Err(err) if nvml_error_is_capability_refusal(&err) => Ok((
+        Err(err) if nvml_error_is_query_capability_refusal(&err) => Ok((
             false,
             0,
             0,
@@ -681,7 +703,7 @@ fn query_pstate_clock_range(
                 &err,
             )),
         )),
-        Err(err) => Err(format_nvml_error(
+        Err(err) => Err(format_nvml_query_error(
             &format!("NVML P-State {domain} clock range for GPU {gpu_id}"),
             &err,
         )),
@@ -691,7 +713,7 @@ fn query_pstate_clock_range(
 pub fn get_nvml_pstate_info(nvml: &Nvml, gpu_id: u32) -> Result<Vec<NvmlPStateClockRange>, Error> {
     let device = find_nvml_device_err(nvml, gpu_id)?;
     let pstates = device.supported_performance_states().map_err(|err| {
-        format_nvml_error(
+        format_nvml_query_error(
             &format!("NVML supported_performance_states for GPU {gpu_id}"),
             &err,
         )
@@ -737,7 +759,7 @@ pub fn get_nvml_supported_applications_clocks(
 ) -> Result<Vec<(u32, Vec<u32>)>, Error> {
     let device = find_nvml_device_err(nvml, gpu_id)?;
     let mem_clocks = device.supported_memory_clocks().map_err(|err| {
-        format_nvml_error(
+        format_nvml_query_error(
             &format!("NVML supported_memory_clocks for GPU {gpu_id}"),
             &err,
         )
@@ -745,7 +767,7 @@ pub fn get_nvml_supported_applications_clocks(
     let mut supported = Vec::with_capacity(mem_clocks.len());
     for mc in mem_clocks {
         let gfx_clocks = device.supported_graphics_clocks(mc).map_err(|err| {
-            format_nvml_error(
+            format_nvml_query_error(
                 &format!("NVML supported_graphics_clocks({mc} MHz) for GPU {gpu_id}"),
                 &err,
             )
@@ -797,7 +819,7 @@ pub fn get_nvml_num_fans(nvml: &Nvml, gpu_id: u32) -> Result<u32, Error> {
                     return Ok(1);
                 }
             }
-            Err(format_nvml_error(
+            Err(format_nvml_query_error(
                 &format!("NVML num_fans for GPU {gpu_id}"),
                 &num_err,
             ))
@@ -812,26 +834,10 @@ pub fn get_nvml_num_fans(nvml: &Nvml, gpu_id: u32) -> Result<u32, Error> {
 /// OUR reference, but re-opening per call is wasted work.
 #[cfg(windows)]
 fn v1_fan_speed(device: *mut std::ffi::c_void) -> Option<u32> {
-    use std::sync::OnceLock;
-
-    struct RawLib(libloading::Library);
-    unsafe impl Send for RawLib {}
-    unsafe impl Sync for RawLib {}
-
-    static LIB: OnceLock<Option<RawLib>> = OnceLock::new();
-    let lib = LIB
-        .get_or_init(|| {
-            // SAFETY: Library::new only loads a DLL (same-path loads reuse the
-            // module nvml-wrapper already loaded).
-            crate::dll_path::resolved_nvml_path()
-                .and_then(|path| unsafe { libloading::Library::new(path) }.ok())
-                .map(RawLib)
-        })
-        .as_ref()?;
-
+    let lib = raw_nvml_library()?;
     type FanSpeedFn = unsafe extern "C" fn(device: *mut std::ffi::c_void, speed: *mut u32) -> i32;
     let sym: libloading::Symbol<FanSpeedFn> =
-        unsafe { lib.0.get(b"nvmlDeviceGetFanSpeed\0") }.ok()?;
+        unsafe { lib.get(b"nvmlDeviceGetFanSpeed\0") }.ok()?;
     let mut speed: u32 = 0;
     let rc = unsafe { sym(device, &mut speed) };
     if rc == 0 { Some(speed) } else { None }
@@ -924,36 +930,22 @@ pub fn set_default_fan_speed(nvml: &Nvml, gpu_id: u32, fan_idx: u32) -> Result<(
 /// refresh 重建不出活的 NVML 实例。恢复必须先显式 nvmlShutdown 复位
 /// 进程级 NVML 状态,再重新 init 重枚举。
 ///
-/// 实现走 raw 符号(libloading 直调 nvmlShutdown):旧 Nvml 实例的 Arc
-/// 快照可能仍被并发轮询持有拿不到所有权;Windows 对同路径重复加载复用
-/// 同一模块,这里新开的 Library 句柄就是 nvml-wrapper 已加载的那个实例。
-/// shutdown 后旧实例的全部调用返回 Uninitialized —— 调用方必须紧跟重新
-/// init 并重建 inventory 缓存。
+/// 实现走共享 raw 库缓存(libloading 直调 nvmlShutdown):旧 Nvml 实例的
+/// Arc 快照可能仍被并发轮询持有拿不到所有权；raw 库路径复用
+/// [`init_nvml`](crate::dll_path::init_nvml) 成功加载的目录/文件，
+/// Windows 上保证与 nvml-wrapper 是同一模块实例。shutdown 后旧实例的
+/// 全部调用返回 Uninitialized —— 调用方必须紧跟重新 init 并重建 inventory 缓存。
 ///
-/// 库不可达/符号缺失 → `Ok`(进程本就没有可复位的 NVML 状态,让随后的
-/// init 报真实错误);shutdown 调用本身返回非零 → `Err`。
+/// 库不可达/符号缺失 → `Err`（保留根因）；shutdown 调用本身返回非零 → `Err`。
 pub fn force_nvml_shutdown() -> Result<(), Error> {
-    use std::sync::OnceLock;
-
-    struct RawLib(libloading::Library);
-    unsafe impl Send for RawLib {}
-    unsafe impl Sync for RawLib {}
-
-    // 进程生命周期缓存(与 v1_fan_speed 同一模式):同路径重复加载复用
-    // 同一模块,缓存只省重复解析,不改变语义。
-    static LIB: OnceLock<Option<RawLib>> = OnceLock::new();
-    let lib = LIB
-        .get_or_init(|| {
-            crate::dll_path::resolved_nvml_path()
-                .and_then(|path| unsafe { libloading::Library::new(path) }.ok())
-                .map(RawLib)
-        })
-        .as_ref()
-        .ok_or_else(|| {
-            Error::Custom("nvmlShutdown recovery: nvml.dll not resolvable".to_string())
-        })?;
+    let lib = raw_nvml_library().ok_or_else(|| {
+        Error::Custom(format!(
+            "nvmlShutdown recovery: NVML library {} could not be loaded",
+            raw_nvml_library_path().display()
+        ))
+    })?;
     let sym: libloading::Symbol<unsafe extern "C" fn() -> i32> =
-        unsafe { lib.0.get(b"nvmlShutdown\0") }
+        unsafe { lib.get(b"nvmlShutdown\0") }
             .map_err(|e| Error::Custom(format!("nvmlShutdown symbol lookup failed: {e}")))?;
     let rc = unsafe { sym() };
     if rc == 0 {
@@ -971,6 +963,175 @@ const NVML_PSTATE_LOCK_MARGIN_MHZ: u32 = 50;
 
 fn nvml_ranges_overlap(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> bool {
     a_min <= b_max && b_min <= a_max
+}
+
+fn pstate_memory_clock_available(range: &NvmlPStateClockRange) -> bool {
+    range.memory_clock_supported && range.memory_clock_error.is_none()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NvmlPstateLockPlan {
+    pub(crate) range_label: String,
+    pub(crate) min_lock_mhz: u32,
+    pub(crate) max_lock_mhz: u32,
+    pub(crate) warning: Option<String>,
+}
+
+/// Derive a memory-clock lock window from two P-State endpoints.
+///
+/// Both endpoints must report a supported memory clock domain and a positive
+/// range. Unsupported rows come back from NVML as `(false, 0, 0, Some(err))`
+/// on unified-memory/server parts, so a mixed supported/unsupported pair must
+/// never silently turn into a `0..max+margin` lock window. Overlap warnings
+/// also ignore unsupported or zero-valued rows because they carry no real
+/// memory-clock bounds.
+pub(crate) fn build_pstate_lock_plan(
+    pstates: &[NvmlPStateClockRange],
+    first_pstate: PerformanceState,
+    second_pstate: PerformanceState,
+    gpu_id: u32,
+    margin_mhz: u32,
+    manual_hint: &str,
+) -> Result<NvmlPstateLockPlan, Error> {
+    let first_index = nvml_pstate_to_index(first_pstate)?;
+    let second_index = nvml_pstate_to_index(second_pstate)?;
+    let (high_perf_pstate, low_perf_pstate, min_index, max_index) = if first_index <= second_index {
+        (first_pstate, second_pstate, first_index, second_index)
+    } else {
+        (second_pstate, first_pstate, second_index, first_index)
+    };
+
+    let range_label = if min_index == max_index {
+        nvml_pstate_to_str(high_perf_pstate).to_string()
+    } else {
+        format!(
+            "{}-{}",
+            nvml_pstate_to_str(high_perf_pstate),
+            nvml_pstate_to_str(low_perf_pstate)
+        )
+    };
+
+    let supported_list = build_supported_pstate_list(pstates);
+    let high_perf_entry = find_pstate_entry(pstates, high_perf_pstate, gpu_id, &supported_list)?;
+    let low_perf_entry = find_pstate_entry(pstates, low_perf_pstate, gpu_id, &supported_list)?;
+
+    if !pstate_memory_clock_available(high_perf_entry)
+        || !pstate_memory_clock_available(low_perf_entry)
+    {
+        return Err(Error::Custom(format!(
+            concat!(
+                "memory P-State clock range for {range_label} on GPU {gpu_id} is unavailable on an endpoint ",
+                "(high {}: supported={}, error={}; low {}: supported={}, error={}) — refusing to derive ",
+                "a memory lock from unsupported memory clock data; use an explicit {manual_hint} range instead"
+            ),
+            nvml_pstate_to_str(high_perf_pstate),
+            high_perf_entry.memory_clock_supported,
+            high_perf_entry
+                .memory_clock_error
+                .as_deref()
+                .unwrap_or("none"),
+            nvml_pstate_to_str(low_perf_pstate),
+            low_perf_entry.memory_clock_supported,
+            low_perf_entry
+                .memory_clock_error
+                .as_deref()
+                .unwrap_or("none"),
+            range_label = range_label,
+            gpu_id = gpu_id,
+            manual_hint = manual_hint,
+        )));
+    }
+
+    let min_target_mem_clock_mhz = low_perf_entry.min_memory_mhz;
+    let max_target_mem_clock_mhz = high_perf_entry.max_memory_mhz;
+    if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
+        return Err(Error::Custom(format!(
+            concat!(
+                "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} ",
+                "(unified-memory / GB10 SoC or NVML memory reporting N/A) — refusing to derive a ",
+                "spurious 0-{margin} MHz memory lock; use an explicit {manual_hint} range instead"
+            ),
+            range_label = range_label,
+            gpu_id = gpu_id,
+            margin = margin_mhz,
+            manual_hint = manual_hint
+        )));
+    }
+    if min_target_mem_clock_mhz == 0
+        || max_target_mem_clock_mhz == 0
+        || max_target_mem_clock_mhz < min_target_mem_clock_mhz
+    {
+        return Err(Error::Custom(format!(
+            concat!(
+                "memory P-State clock range for {range_label} on GPU {gpu_id} is invalid ",
+                "(min={min_target_mem_clock_mhz} MHz, max={max_target_mem_clock_mhz} MHz) — refusing ",
+                "to derive a memory lock"
+            ),
+            range_label = range_label,
+            gpu_id = gpu_id,
+            min_target_mem_clock_mhz = min_target_mem_clock_mhz,
+            max_target_mem_clock_mhz = max_target_mem_clock_mhz,
+        )));
+    }
+
+    let min_lock_mhz = min_target_mem_clock_mhz.saturating_sub(margin_mhz);
+    let max_lock_mhz = max_target_mem_clock_mhz.saturating_add(margin_mhz);
+    if min_lock_mhz == 0 {
+        return Err(Error::Custom(format!(
+            concat!(
+                "memory P-State clock range for {range_label} on GPU {gpu_id} derives a zero lower ",
+                "lock bound (min={min_target_mem_clock_mhz} MHz, margin={margin_mhz} MHz) — refusing ",
+                "to derive a memory lock"
+            ),
+            range_label = range_label,
+            gpu_id = gpu_id,
+            min_target_mem_clock_mhz = min_target_mem_clock_mhz,
+            margin_mhz = margin_mhz,
+        )));
+    }
+
+    let overlapping_pstates = pstates
+        .iter()
+        .filter(|range| {
+            pstate_memory_clock_available(range)
+                && range.min_memory_mhz != 0
+                && range.max_memory_mhz != 0
+                && nvml_ranges_overlap(
+                    range.min_memory_mhz,
+                    range.max_memory_mhz,
+                    min_lock_mhz,
+                    max_lock_mhz,
+                )
+        })
+        .map(|range| {
+            (
+                nvml_pstate_to_index(range.pstate),
+                nvml_pstate_to_str(range.pstate),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let outside_requested_range =
+        collect_outside_requested_range(&overlapping_pstates, min_index, max_index);
+
+    let warning = if outside_requested_range.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{} maps to memory lock window {}-{} MHz, which also overlaps NVML P-States outside the requested range: {} — applying anyway (the window cannot exclude them; use {manual_hint} for a manual range if exclusion is required).",
+            range_label,
+            min_lock_mhz,
+            max_lock_mhz,
+            outside_requested_range.join(", "),
+        ))
+    };
+
+    Ok(NvmlPstateLockPlan {
+        range_label,
+        min_lock_mhz,
+        max_lock_mhz,
+        warning,
+    })
 }
 
 pub(crate) fn build_supported_pstate_list(pstates: &[NvmlPStateClockRange]) -> String {
@@ -1034,85 +1195,21 @@ pub fn set_nvml_pstate_lock(
     second_pstate: PerformanceState,
 ) -> Result<(String, u32, u32, Option<String>), Error> {
     let pstates = get_nvml_pstate_info(nvml, gpu_id)?;
-
-    let first_index = nvml_pstate_to_index(first_pstate)?;
-    let second_index = nvml_pstate_to_index(second_pstate)?;
-    let (high_perf_pstate, low_perf_pstate, min_index, max_index) = if first_index <= second_index {
-        (first_pstate, second_pstate, first_index, second_index)
-    } else {
-        (second_pstate, first_pstate, second_index, first_index)
-    };
-    let range_label = if min_index == max_index {
-        nvml_pstate_to_str(high_perf_pstate).to_string()
-    } else {
-        format!(
-            "{}-{}",
-            nvml_pstate_to_str(high_perf_pstate),
-            nvml_pstate_to_str(low_perf_pstate)
-        )
-    };
-    let supported_list = build_supported_pstate_list(&pstates);
-    let high_perf_entry = find_pstate_entry(&pstates, high_perf_pstate, gpu_id, &supported_list)?;
-    let low_perf_entry = find_pstate_entry(&pstates, low_perf_pstate, gpu_id, &supported_list)?;
-
-    let min_target_mem_clock_mhz = low_perf_entry.min_memory_mhz;
-    let max_target_mem_clock_mhz = high_perf_entry.max_memory_mhz;
-    if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
-        return Err(Error::Custom(format!(
-            "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
-             (unified-memory / GB10 SoC or NVML memory reporting N/A) — refusing to derive a \
-             spurious 0-{margin} MHz memory lock; use an explicit locked-memory-clock window instead",
-            margin = NVML_PSTATE_LOCK_MARGIN_MHZ
-        )));
-    }
-    if max_target_mem_clock_mhz == 0 || max_target_mem_clock_mhz < min_target_mem_clock_mhz {
-        return Err(Error::Custom(format!(
-            "memory P-State clock range for {range_label} on GPU {gpu_id} is invalid \
-             (min={min_target_mem_clock_mhz} MHz, max={max_target_mem_clock_mhz} MHz) — refusing to derive a memory lock"
-        )));
-    }
-    let min_lock_mhz = min_target_mem_clock_mhz.saturating_sub(NVML_PSTATE_LOCK_MARGIN_MHZ);
-    let max_lock_mhz = max_target_mem_clock_mhz.saturating_add(NVML_PSTATE_LOCK_MARGIN_MHZ);
-
-    let overlapping_pstates = pstates
-        .iter()
-        .filter(|range| {
-            nvml_ranges_overlap(
-                range.min_memory_mhz,
-                range.max_memory_mhz,
-                min_lock_mhz,
-                max_lock_mhz,
-            )
-        })
-        .map(|range| {
-            (
-                nvml_pstate_to_index(range.pstate),
-                nvml_pstate_to_str(range.pstate),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let outside_requested_range =
-        collect_outside_requested_range(&overlapping_pstates, min_index, max_index);
-
-    // Mirror the NVAPI variant's policy: overlapping P-States outside the
-    // requested range (identical memory clocks after a VBIOS edit) are a
-    // warning, not an error — the window cannot exclude them by construction,
-    // so lock anyway and surface the caveat via the 4th output element.
-    let warning = if outside_requested_range.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{} maps to memory lock window {}-{} MHz, which also overlaps NVML P-States outside the requested range: {} — applying anyway (the window cannot exclude them; use --nvml-locked-mem-clocks for a manual range if exclusion is required).",
-            range_label,
-            min_lock_mhz,
-            max_lock_mhz,
-            outside_requested_range.join(", "),
-        ))
-    };
-
-    set_nvml_mem_locked_clocks(nvml, gpu_id, min_lock_mhz, max_lock_mhz)?;
-    Ok((range_label, min_lock_mhz, max_lock_mhz, warning))
+    let plan = build_pstate_lock_plan(
+        &pstates,
+        first_pstate,
+        second_pstate,
+        gpu_id,
+        NVML_PSTATE_LOCK_MARGIN_MHZ,
+        "--nvml-locked-mem-clocks",
+    )?;
+    set_nvml_mem_locked_clocks(nvml, gpu_id, plan.min_lock_mhz, plan.max_lock_mhz)?;
+    Ok((
+        plan.range_label,
+        plan.min_lock_mhz,
+        plan.max_lock_mhz,
+        plan.warning,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,7 +1294,6 @@ mod tests {
     fn decode_throttle_reasons_event_mask_exposes_board_limit_and_reliability() {
         let report = decode_throttle_reasons(
             0x400 | 0x004,
-            true,
             "nvmlDeviceGetCurrentClocksEventReasons",
             None,
         );
@@ -1209,18 +1305,158 @@ mod tests {
         assert!(report.reasons.contains(&("SW Power Cap", true)));
         assert!(report.reasons.contains(&("GPU Idle", false)));
 
-        let unknown = decode_throttle_reasons(0x800 | 0x4, true, "event", None);
+        let unknown = decode_throttle_reasons(0x800 | 0x4, "event", None);
         assert_eq!(unknown.unknown_active_bits, 0x800);
 
+        // The raw legacy u64 symbol preserves Board Limit / Reliability and
+        // unknown bits instead of losing them through nvml-wrapper's 9-bit
+        // ThrottleReasons bitflags.
         let legacy = decode_throttle_reasons(
             0x400 | 0x2,
-            false,
             "nvmlDeviceGetCurrentClocksThrottleReasons",
             Some("event fallback".to_string()),
         );
-        assert_eq!(legacy.reasons.len(), 9);
-        assert_eq!(legacy.unknown_active_bits, 0x400);
+        assert_eq!(legacy.reasons.len(), 11);
+        assert_eq!(legacy.unknown_active_bits, 0);
+        assert!(legacy.reasons.contains(&("Reliability", true)));
         assert!(legacy.reasons.contains(&("App Clock Setting", true)));
+    }
+
+    fn pstate_row(
+        pstate: PerformanceState,
+        min_memory_mhz: u32,
+        max_memory_mhz: u32,
+        memory_clock_supported: bool,
+    ) -> NvmlPStateClockRange {
+        NvmlPStateClockRange {
+            pstate,
+            min_core_mhz: 0,
+            max_core_mhz: 0,
+            min_memory_mhz,
+            max_memory_mhz,
+            core_clock_supported: true,
+            memory_clock_supported,
+            core_clock_error: None,
+            memory_clock_error: (!memory_clock_supported)
+                .then(|| "NotSupported (memory clock unavailable)".to_string()),
+        }
+    }
+
+    #[test]
+    fn pstate_lock_plan_rejects_unsupported_endpoint() {
+        // Low-perf endpoint reports NVML's unsupported 0/0 row while the
+        // high-perf endpoint has a valid range; must not derive 0..max+margin.
+        let rows = [
+            pstate_row(PerformanceState::Zero, 1000, 1000, true),
+            pstate_row(PerformanceState::Two, 0, 0, false),
+            pstate_row(PerformanceState::Three, 0, 0, true),
+        ];
+        let err = build_pstate_lock_plan(
+            &rows,
+            PerformanceState::Zero,
+            PerformanceState::Two,
+            0,
+            50,
+            "--locked-mem-clocks",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unavailable on an endpoint"), "{msg}");
+        assert!(msg.contains("P2"), "{msg}");
+        assert!(msg.contains("--locked-mem-clocks"), "{msg}");
+    }
+
+    #[test]
+    fn pstate_lock_plan_rejects_zero_or_inverted_ranges() {
+        let zero = [
+            pstate_row(PerformanceState::Zero, 0, 0, true),
+            pstate_row(PerformanceState::Two, 0, 0, true),
+        ];
+        assert!(
+            build_pstate_lock_plan(
+                &zero,
+                PerformanceState::Zero,
+                PerformanceState::Two,
+                0,
+                50,
+                "--nvml-locked-mem-clocks",
+            )
+            .is_err()
+        );
+        let zero_low = [
+            pstate_row(PerformanceState::Zero, 1000, 1000, true),
+            pstate_row(PerformanceState::Two, 0, 500, true),
+        ];
+        let err = build_pstate_lock_plan(
+            &zero_low,
+            PerformanceState::Zero,
+            PerformanceState::Two,
+            0,
+            50,
+            "--nvml-locked-mem-clocks",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
+        let inverted = [
+            pstate_row(PerformanceState::Zero, 1000, 200, true),
+            pstate_row(PerformanceState::Two, 300, 300, true),
+        ];
+        let err = build_pstate_lock_plan(
+            &inverted,
+            PerformanceState::Zero,
+            PerformanceState::Two,
+            0,
+            50,
+            "--nvml-locked-mem-clocks",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
+    }
+
+    #[test]
+    fn pstate_lock_plan_ignores_unsupported_rows_for_overlap_and_uses_valid_window() {
+        let rows = [
+            pstate_row(PerformanceState::Zero, 1000, 1000, true),
+            pstate_row(PerformanceState::One, 0, 0, false),
+            pstate_row(PerformanceState::Two, 600, 600, true),
+            pstate_row(PerformanceState::Three, 300, 300, true),
+        ];
+        let plan = build_pstate_lock_plan(
+            &rows,
+            PerformanceState::Zero,
+            PerformanceState::Two,
+            0,
+            50,
+            "--nvml-locked-mem-clocks",
+        )
+        .unwrap();
+        assert_eq!(plan.range_label, "P0-P2");
+        assert_eq!(plan.min_lock_mhz, 550);
+        assert_eq!(plan.max_lock_mhz, 1050);
+        // P3 (300) is outside the requested range and does not overlap; P1
+        // is unsupported and must not appear in the warning.
+        assert!(plan.warning.is_none(), "{:?}", plan.warning);
+
+        // A supported out-of-range row does still produce a warning, while
+        // the unsupported row stays excluded.
+        let rows2 = [
+            pstate_row(PerformanceState::Zero, 1000, 1000, true),
+            pstate_row(PerformanceState::One, 0, 0, false),
+            pstate_row(PerformanceState::Two, 600, 600, true),
+            pstate_row(PerformanceState::Three, 900, 900, true),
+        ];
+        let plan2 = build_pstate_lock_plan(
+            &rows2,
+            PerformanceState::Zero,
+            PerformanceState::Two,
+            0,
+            50,
+            "--nvml-locked-mem-clocks",
+        )
+        .unwrap();
+        let warning = plan2.warning.expect("overlap warning");
+        assert!(warning.contains("P3"), "{warning}");
+        assert!(!warning.contains("P1"), "{warning}");
     }
 
     #[test]
@@ -1241,5 +1477,11 @@ mod tests {
         let err = format_nvml_error("NVML probe", &NvmlError::GpuLost);
         assert!(matches!(err, Error::Custom(_)));
         assert!(!err.to_string().starts_with("not supported"));
+        // InvalidArg is a hard error for generic/write paths (caller bug),
+        // but legacy read-only queries may still map it to Unsupported.
+        let err = format_nvml_error("NVML Set Auto Boost Error", &NvmlError::InvalidArg);
+        assert!(matches!(err, Error::Custom(_)));
+        let err = format_nvml_query_error("NVML Query Auto Boost Error", &NvmlError::InvalidArg);
+        assert!(matches!(err, Error::Unsupported(_)));
     }
 }

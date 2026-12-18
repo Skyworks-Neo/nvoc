@@ -2251,6 +2251,36 @@ fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
         if first.ends_with("journalctl") || first.ends_with("dmesg") {
             panic!("Windows Event Log backend must not spawn journalctl/dmesg");
         }
+        if command_of(argv) == "get-gpu-list" {
+            let payload = json!({
+                "backend": "nvapi",
+                "ok": true,
+                "results": [
+                    {
+                        "ok": true,
+                        "gpu_id": 0x100,
+                        "output": {
+                            "gpu_id": 0x100,
+                            "gpu_id_hex": "0x100",
+                            "name": "NVIDIA GPU0",
+                            "uuid": "GPU-0",
+                        },
+                    },
+                    {
+                        "ok": true,
+                        "gpu_id": 0x200,
+                        "output": {
+                            "gpu_id": 0x200,
+                            "gpu_id_hex": "0x200",
+                            "name": "NVIDIA GPU1",
+                            "uuid": "GPU-1",
+                        },
+                    },
+                ],
+                "warnings": [],
+            });
+            return cmd_result(&payload.to_string(), 0, "");
+        }
         fake_cli_reply(argv)
     });
     let deps = super::AuditDeps {
@@ -2273,6 +2303,96 @@ fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
     assert_eq!(report.xid_events.len(), 1);
     assert_eq!(report.xid_events[0].phase, "baseline");
     assert!(report.xid_events[0].line.contains("GPUID=200"));
+    // Early baseline abort carries the selected card's identity, not health[0].
+    assert_eq!(report.environment.gpu.selector, "0x200");
+    assert_eq!(report.environment.gpu.name.as_deref(), Some("NVIDIA GPU1"));
+    assert_eq!(
+        report.environment.gpu.pci_bus_id.as_deref(),
+        Some("00000000:02:00.0")
+    );
+    assert_eq!(report.environment.gpu.uuid.as_deref(), Some("GPU-1"));
+}
+
+#[test]
+fn run_windows_event_log_guard_ignores_other_gpu_event_for_index_selector() {
+    let dir = TestDir::new("run-win-event-index-other");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = Some("1".to_string());
+    let source = FakeWindowsEvents::new(vec![windows_gpu_event(
+        153,
+        Some("100"),
+        super::windows_events::current_unix_millis(),
+        "Restarting TDR occurred on GPUID:100",
+    )]);
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+                return cmd_result(
+                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1
+                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2",
+                    0,
+                    "",
+                );
+            }
+            return cmd_result("NVIDIA-SMI 621.40", 0, "");
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("Windows Event Log backend must not spawn journalctl/dmesg");
+        }
+        if command_of(argv) == "get-gpu-list" {
+            let payload = json!({
+                "backend": "nvapi",
+                "ok": true,
+                "results": [
+                    {
+                        "ok": true,
+                        "gpu_id": 0x200,
+                        "output": {
+                            "gpu_id": 0x200,
+                            "gpu_id_hex": "0x200",
+                            "name": "NVIDIA GPU1",
+                            "uuid": "GPU-1",
+                        },
+                    },
+                    {
+                        "ok": true,
+                        "gpu_id": 0x100,
+                        "output": {
+                            "gpu_id": 0x100,
+                            "gpu_id_hex": "0x100",
+                            "name": "NVIDIA GPU0",
+                            "uuid": "GPU-0",
+                        },
+                    },
+                ],
+                "warnings": [],
+            });
+            return cmd_result(&payload.to_string(), 0, "");
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source)),
+    };
+    let outcome = run_with_deps(&options, &deps)
+        .expect("windows index clean report")
+        .into_single();
+    assert_eq!(
+        outcome.run_status, "COMPLETED",
+        "{:?}",
+        outcome.report.abort_reason
+    );
+    let report = &outcome.report;
+    assert_eq!(report.runner.gpu_selector, "0x200");
+    assert_eq!(
+        report.runner.xid_guard_summary,
+        "windows_event_log: baseline clean"
+    );
+    assert!(report.xid_events.is_empty());
 }
 
 #[test]
@@ -2822,6 +2942,7 @@ fn slug_fixtures_versions_and_time_helpers() {
 // ---------------------------------------------------------------------------
 
 fn ok_envelope(output: Value) -> RunResult {
+    let gpu_id = output.get("gpu_id").and_then(Value::as_u64).unwrap_or(1);
     let payload = json!({
         "backend": "nvapi",
         "function": "test",
@@ -2829,7 +2950,7 @@ fn ok_envelope(output: Value) -> RunResult {
         "results": [{
             "backend": "nvapi",
             "error": null,
-            "gpu_id": 1,
+            "gpu_id": gpu_id,
             "ok": true,
             "output": output,
         }],
@@ -4836,4 +4957,134 @@ fn sanity_exempts_self_disclosed_rail_mismatch_and_probed_i2c_scan() {
         measured.iter().any(|c| c.contains("unbounded sentinel")),
         "{measured:?}"
     );
+}
+
+#[test]
+fn preflight_parser_fails_closed_on_partial_or_malformed_enumeration() {
+    let top_failed = json!({
+        "ok": false,
+        "error": {"message": "NVAPI unavailable"},
+        "results": [{"ok": true, "gpu_id": 0x100, "output": {"gpu_id": 0x100}}],
+    });
+    let err = parse_gpu_list_candidates(&top_failed.to_string()).unwrap_err();
+    assert!(err.contains("ok=true"), "{err}");
+    assert!(err.contains("NVAPI unavailable"), "{err}");
+
+    let partial = json!({
+        "ok": true,
+        "results": [
+            {"ok": true, "gpu_id": 0x100, "output": {"gpu_id": 0x100}},
+            {"ok": false, "error": "gpu lost", "gpu_id": 0x200},
+        ],
+    });
+    let err = parse_gpu_list_candidates(&partial.to_string()).unwrap_err();
+    assert!(err.contains("partial/invalid"), "{err}");
+    assert!(err.contains("results[1]"), "{err}");
+    assert!(err.contains("gpu lost"), "{err}");
+
+    let mismatch = json!({
+        "ok": true,
+        "results": [{
+            "ok": true,
+            "gpu_id": 0x100,
+            "output": {"gpu_id": 0x200},
+        }],
+    });
+    let err = parse_gpu_list_candidates(&mismatch.to_string()).unwrap_err();
+    assert!(err.contains("gpu_id mismatch"), "{err}");
+
+    let duplicate = json!({
+        "ok": true,
+        "results": [
+            {"ok": true, "gpu_id": 0x100, "output": {"gpu_id": 0x100}},
+            {"ok": true, "gpu_id": 0x100, "output": {"gpu_id": 0x100}},
+        ],
+    });
+    let err = parse_gpu_list_candidates(&duplicate.to_string()).unwrap_err();
+    assert!(err.contains("duplicate gpu_id"), "{err}");
+
+    let missing_id = json!({
+        "ok": true,
+        "results": [{"ok": true, "output": {"name": "GPU"}}],
+    });
+    let err = parse_gpu_list_candidates(&missing_id.to_string()).unwrap_err();
+    assert!(err.contains("missing gpu_id"), "{err}");
+}
+
+#[test]
+fn run_auto_selector_rejects_inconsistent_health_and_nvapi_inventory() {
+    let dir = TestDir::new("run-inventory-mismatch");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = None;
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            return cmd_result("clean\n", 0, "");
+        }
+        if command_of(argv) == "get-gpu-list" {
+            return two_h100_gpu_list();
+        }
+        panic!("inventory mismatch must abort before probes: {argv:?}");
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps)
+        .expect("inventory mismatch report")
+        .into_single();
+    assert_eq!(outcome.exit_code, EXIT_PREFLIGHT);
+    assert_eq!(outcome.run_status, "GPU_ENUMERATION_FAILED");
+    let reason = outcome.abort_reason.as_deref().unwrap();
+    assert!(reason.contains("does not match nvidia-smi"), "{reason}");
+    assert!(reason.contains("0xF0100"), "{reason}");
+    assert!(
+        reason.contains("0x9800") && reason.contains("0xD800"),
+        "{reason}"
+    );
+    assert!(
+        outcome
+            .report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+}
+
+#[test]
+fn audit_selector_rejects_values_over_u32_max() {
+    let err = parse_audit_selector("0x100000F01").unwrap_err();
+    assert!(matches!(err, PreflightFailure::Usage(ref msg) if msg.contains("out of range")));
+    assert_eq!(parse_audit_selector("0xF0100").unwrap(), 0xF0100);
+    assert_eq!(parse_audit_selector("256").unwrap(), 256);
+}
+
+#[test]
+fn judge_doctor_rejects_unverified_matrix_baseline_even_if_status_matched() {
+    let payload = json!({
+        "all_resolved": false,
+        "interface_version": "r580_00 (driver 580.65.06)",
+        "load_error": null,
+        "platform": "linux",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "matrix_baseline": "unmatched",
+        "baseline_status": "matched",
+        "matrix_summary": {
+            "matrix_baseline": "unmatched",
+            "baseline_status": "matched",
+            "baseline_expected": 0,
+            "baseline_resolved": 0,
+            "unexpected_missing": [],
+            "unexpected_present": [],
+        },
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true}
+        ],
+    });
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&payload));
+    assert_eq!(verdict, "SUSPICIOUS", "{reason}");
+    assert!(reason.contains("matrix_baseline=unmatched"), "{reason}");
 }

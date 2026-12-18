@@ -105,9 +105,11 @@ pub fn is_absent_on_linux_580(id: u32) -> bool {
 /// Driver-version baseline selected for matrix expectations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DoctorBaseline {
-    /// Linux 580.* — 580.173.02 static QI reference surface.
+    /// Linux 580.173.02 — exact static QI reference surface (other 580.x
+    /// patch levels are unmatched and fail closed).
     Linux580,
-    /// Linux 620.* — 620.73.04 generated matrix baseline.
+    /// Linux 620.73.04 — exact generated matrix baseline (other 620.x patch
+    /// levels are unmatched and fail closed).
     Linux620,
     /// Linux 610.* — recognized driver generation but no per-ID manifest in
     /// this repository; informational only, fail closed.
@@ -153,17 +155,15 @@ impl DoctorBaseline {
     }
 }
 
-fn parse_driver_major(version: &str) -> Option<u32> {
-    let first = version.trim().split('.').next()?.trim();
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    first.parse().ok()
-}
-
 /// Select the matrix baseline from the host platform and resolved driver
 /// version. `build_branch` is accepted for diagnostics but intentionally not
 /// consulted: e.g. driver 580.173.02 reports branch `r582_69`.
+///
+/// The 580/620 baselines are exact-version manifests: a different patch
+/// level within the same major (e.g. `580.65.06`) does not match the
+/// `linux-580.173.02` manifest and fails closed as `unmatched` rather than
+/// borrowing another release's per-ID expectations. Linux 610.x is reported as
+/// `unverified` (recognized generation, no manifest).
 pub fn baseline_for(
     platform: DoctorPlatform,
     driver_version: Option<&str>,
@@ -172,10 +172,10 @@ pub fn baseline_for(
     if !platform.is_linux() {
         return DoctorBaseline::Windows;
     }
-    match driver_version.and_then(parse_driver_major) {
-        Some(580) => DoctorBaseline::Linux580,
-        Some(620) => DoctorBaseline::Linux620,
-        Some(610) => DoctorBaseline::Linux610Unverified,
+    match driver_version.map(str::trim) {
+        Some("580.173.02") => DoctorBaseline::Linux580,
+        Some("620.73.04") => DoctorBaseline::Linux620,
+        Some(version) if version.starts_with("610.") => DoctorBaseline::Linux610Unverified,
         _ => DoctorBaseline::Unmatched,
     }
 }
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_selection_uses_driver_major_not_branch() {
+    fn baseline_selection_matches_exact_manifest_version_not_branch() {
         assert_eq!(
             baseline_for(DoctorPlatform::Linux, Some("580.173.02"), Some("r582_69")),
             DoctorBaseline::Linux580
@@ -220,6 +220,16 @@ mod tests {
         assert_eq!(
             baseline_for(DoctorPlatform::Linux, Some("620.73.04"), Some("r621_20")),
             DoctorBaseline::Linux620
+        );
+        // Same major but a different patch level must not borrow the pinned
+        // per-ID manifest; it fails closed as unmatched.
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("580.65.06"), Some("r580_00")),
+            DoctorBaseline::Unmatched
+        );
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("620.73.05"), Some("r621_20")),
+            DoctorBaseline::Unmatched
         );
         assert_eq!(
             baseline_for(DoctorPlatform::Linux, Some("610.74.01"), Some("r611_20")),

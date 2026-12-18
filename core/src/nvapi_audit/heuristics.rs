@@ -650,7 +650,20 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
                     .and_then(|matrix| matrix.get("baseline_status"))
                     .and_then(Value::as_str)
             })
-            .is_some_and(|status| status != "matched");
+            .is_some_and(|status| status != "matched")
+            || summary
+                .matrix_baseline
+                .as_deref()
+                .or_else(|| {
+                    summary
+                        .matrix_summary
+                        .as_ref()
+                        .and_then(|matrix| matrix.get("matrix_baseline"))
+                        .and_then(Value::as_str)
+                })
+                .is_some_and(|id| {
+                    !matches!(id, "linux-580.173.02" | "linux-620.73.04" | "windows")
+                });
         if !load_error_present
             && version_present
             && !matrix_drift
@@ -707,6 +720,20 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
     }
     if let Some(matrix_drift) = summary.matrix_drift {
         parts.push(format!("matrix_drift={matrix_drift}"));
+    }
+    if let Some(id) = summary
+        .matrix_baseline
+        .as_deref()
+        .or_else(|| {
+            summary
+                .matrix_summary
+                .as_ref()
+                .and_then(|matrix| matrix.get("matrix_baseline"))
+                .and_then(Value::as_str)
+        })
+        .filter(|id| !matches!(*id, "linux-580.173.02" | "linux-620.73.04" | "windows"))
+    {
+        parts.push(format!("matrix_baseline={id}"));
     }
     if let Some(status) = summary
         .baseline_status

@@ -2,7 +2,6 @@ use super::Error;
 use super::target::gpu_id_from_nvml_device;
 use ::nvapi::hi::Gpu;
 use nvml_wrapper::Nvml;
-use std::str::FromStr;
 
 /// GPU selection specification, independent of command dispatch.
 pub struct GpuSelector(Option<Vec<String>>);
@@ -41,12 +40,20 @@ fn parse_gpu_id(raw: &str) -> Result<usize, Error> {
         )));
     }
 
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        usize::from_str_radix(hex, 16)
-            .map_err(|_| Error::Custom(format!("invalid hex GPU id {:?}", raw)))
+    let value = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| Error::Custom(format!("invalid hex GPU id {:?}", raw)))?
     } else {
-        usize::from_str(raw).map_err(|_| Error::Custom(format!("invalid decimal GPU id {:?}", raw)))
+        raw.parse::<u64>()
+            .map_err(|_| Error::Custom(format!("invalid decimal GPU id {:?}", raw)))?
+    };
+    if value > u64::from(u32::MAX) {
+        return Err(Error::Custom(format!(
+            "GPU id {:?} is out of range (must fit in u32; larger selectors would alias after truncation)",
+            raw
+        )));
     }
+    Ok(value as usize)
 }
 
 use std::sync::Once;
@@ -142,8 +149,12 @@ pub fn select_gpu_ids(gpu_ids: &[u32], selector: &GpuSelector) -> Result<Vec<u32
                     continue;
                 }
 
-                let legacy = (input as u32) << 8;
-                if let Some(&id) = gpu_ids.iter().find(|&&id| id == legacy) {
+                let legacy = input
+                    .checked_mul(256)
+                    .and_then(|value| u32::try_from(value).ok());
+                if let Some(legacy) = legacy
+                    && let Some(&id) = gpu_ids.iter().find(|&&id| id == legacy)
+                {
                     selected.push(id);
                     continue;
                 }
@@ -162,5 +173,28 @@ pub fn select_gpu_ids(gpu_ids: &[u32], selector: &GpuSelector) -> Result<Vec<u32
         Err(Error::DeviceNotFound)
     } else {
         Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_rejects_u64_overflow_and_legacy_alias() {
+        let ids = [0xF0100];
+        let overflow = GpuSelector::from_specs(["0x100000F01".to_string()]);
+        let err = select_gpu_ids(&ids, &overflow).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        let exact = GpuSelector::from_specs(["0xF0100".to_string()]);
+        assert_eq!(select_gpu_ids(&ids, &exact).unwrap(), vec![0xF0100]);
+
+        // A legacy value whose *256 would overflow u32 must not alias.
+        let legacy_alias = GpuSelector::from_specs(["0x1000000".to_string()]);
+        assert!(select_gpu_ids(&ids, &legacy_alias).is_err());
+        // Index selector still works.
+        let index = GpuSelector::from_specs(["0".to_string()]);
+        assert_eq!(select_gpu_ids(&ids, &index).unwrap(), vec![0xF0100]);
     }
 }

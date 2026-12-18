@@ -126,9 +126,11 @@ pub(crate) fn parse_pci_bus_gpu_id(pci_bus_id: &str) -> Option<u32> {
 /// Values below 256 are NVML indices (matching `core::select_gpu_ids`) and
 /// address the corresponding health row; values >= 256 are NVAPI GPU ids and
 /// match a row whose PCI bus derives the same id. If the selector cannot be
-/// mapped to one device (multiple rows and no exact id match), return `None`
-/// so the guard matches every GPU (fail-closed) instead of silently guarding
-/// GPU 0.
+/// mapped to one device, return `None` so callers fail closed instead of
+/// silently guarding GPU 0. The production audit path binds the canonical
+/// preflight GPU id directly; this helper is retained (and tested) as the
+/// selector/PCI resolution reference.
+#[cfg(test)]
 pub(crate) fn resolve_target_gpu_id(
     selector: &str,
     device_bus_ids: &[Option<&str>],
@@ -144,13 +146,11 @@ pub(crate) fn resolve_target_gpu_id(
             let matches_device = device_bus_ids
                 .iter()
                 .any(|bus| (*bus).and_then(parse_pci_bus_gpu_id) == Some(gpu_id));
-            if matches_device {
-                Some(gpu_id)
-            } else if device_bus_ids.len() == 1 {
-                bus_gpu_id(device_bus_ids[0])
-            } else {
-                None
-            }
+            // An explicit numeric id that matches no health row must not be
+            // rewritten to the sole row's id: that would guard a different
+            // GPU while claiming to target the requested one. Callers with a
+            // canonical preflight id bind it directly; fail closed here.
+            if matches_device { Some(gpu_id) } else { None }
         }
         None => {
             if device_bus_ids.len() == 1 {
@@ -686,8 +686,10 @@ mod tests {
         assert_eq!(resolve_target_gpu_id("1", &two[..1]), None);
 
         let one = [Some("00000000:01:00.0")];
-        // Single-GPU hosts refine placeholder/non-matching ids from the row.
-        assert_eq!(resolve_target_gpu_id("0xF0100", &one), Some(0x100));
+        // A non-matching numeric id is never rewritten to the sole row's id
+        // (that could guard the wrong GPU); only an unparsable placeholder
+        // selector may refine from the single row.
+        assert_eq!(resolve_target_gpu_id("0xF0100", &one), None);
         assert_eq!(resolve_target_gpu_id("not-a-gpu-id", &one), Some(0x100));
         assert_eq!(resolve_target_gpu_id("not-a-gpu-id", &two), None);
     }

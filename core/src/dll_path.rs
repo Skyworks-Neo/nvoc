@@ -42,6 +42,33 @@
 //!   给出警告而不是静默回落系统库。
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// 实际成功 init NVML 的库路径；裸符号调用必须复用它，不能在 Windows 上
+/// 按另一套搜索顺序再次打开可能不同的 DLL（句柄不可跨 DLL 传递）。
+static LOADED_NVML_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn default_nvml_lib_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "libnvidia-ml.so.1"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "nvml.dll"
+    }
+}
+
+fn record_loaded_nvml_path(path: PathBuf) {
+    let _ = LOADED_NVML_PATH.set(path);
+}
+
+/// Path used by [`init_nvml`] for the successfully initialized NVML library.
+/// Falls back to `None` when NVML was initialized by another path (e.g. a
+/// standalone `Nvml::init()` caller for which no candidate path was recorded).
+pub fn loaded_nvml_path() -> Option<PathBuf> {
+    LOADED_NVML_PATH.get().cloned()
+}
 
 /// 显式 NVML 库路径的 env 变量名(CLI `--nvml-path` 注入同名 env)。
 pub const NVML_PATH_ENV: &str = "NVOC_NVML_PATH";
@@ -131,14 +158,19 @@ pub fn init_nvml() -> Result<nvml_wrapper::Nvml, nvml_wrapper::error::NvmlError>
         // Linux 上也接受目录(拼默认 SONAME);Windows 沿用文件路径语义。
         #[cfg(unix)]
         let path = resolve_lib_file(&path, "libnvidia-ml.so.1");
-        return nvml_wrapper::Nvml::builder()
+        let nvml = nvml_wrapper::Nvml::builder()
             .lib_path(path.as_os_str())
-            .init();
+            .init()?;
+        record_loaded_nvml_path(path);
+        return Ok(nvml);
     }
 
     // 2) 默认搜索路径(新驱动布局 + PATH)。
     let default_err = match nvml_wrapper::Nvml::init() {
-        Ok(nvml) => return Ok(nvml),
+        Ok(nvml) => {
+            record_loaded_nvml_path(PathBuf::from(default_nvml_lib_name()));
+            return Ok(nvml);
+        }
         Err(err) => err,
     };
 
@@ -151,6 +183,7 @@ pub fn init_nvml() -> Result<nvml_wrapper::Nvml, nvml_wrapper::error::NvmlError>
             .lib_path(candidate.as_os_str())
             .init()
         {
+            record_loaded_nvml_path(candidate);
             return Ok(nvml);
         }
     }

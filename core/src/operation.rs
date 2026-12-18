@@ -191,9 +191,12 @@ impl GpuOperation for QueryNvapiCounterMeasureBlocked {
 
 /// True when the per-domain `ClockClkDomainFreqsEnum` sweep (0x40BDDB36,
 /// RM 0x2080901a, selectors 0..=9) is unverified for this GPU and must be
-/// skipped by default: Hopper/GH100 (first-live H100; 580 shim handler
-/// 0x37af0 does not validate selectors), unknown architecture, or an
-/// unreadable architecture query. Fail-closed.
+/// skipped by default: GB10/GB20B (unified-memory SoC whose ArchInfo is
+/// GB200:0x0B), Hopper/GH100 (first-live H100; 580 shim handler 0x37af0
+/// does not validate selectors), unknown architecture, or an unreadable
+/// architecture query. Fail-closed; the single architecture guard lives in
+/// `nvapi-rs` and honors `NVOC_ALLOW_FREQS_ENUM=1` /
+/// `NVOC_FREQ_ENUM_SWEEP=<max>` explicit opt-ins.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryNvapiFreqsEnumBlocked;
 
@@ -205,16 +208,7 @@ impl GpuOperation for QueryNvapiFreqsEnumBlocked {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let blocked = match target.nvapi()?.inner().architecture() {
-            Ok(info) => matches!(
-                info.arch,
-                ::nvapi::Architecture::GH100(..)
-                    | ::nvapi::Architecture::GH100Raw(..)
-                    | ::nvapi::Architecture::Unknown { .. }
-            ),
-            Err(_) => true,
-        };
-        Ok(blocked)
+        Ok(target.nvapi()?.inner().freqs_enum_blocked())
     }
 }
 

@@ -26,11 +26,13 @@ remains the record of the initial (selector-blocked) run.
 ## GH100 architecture and identity
 
 - `0x180` is modeled as `NV_GPU_ARCHITECTURE_GH100` /
-  `Architecture::GH100` + `GH100Raw` (the empty slot between GA100 `0x170`
-  and AD100 `0x190`, matching the GH100 enum in current NVIDIA headers).
-  Live H100 `GetArchInfo` raw id/implementation/revision remains to be
-  confirmed by the ignored read-only test
-  `nvapi-rs/tests/hopper_h100_identity_live.rs`.
+  `Architecture::GH100` + `GH100Raw` as a **hypothesis** filling the slot
+  between GA100 `0x170` and AD100 `0x190`. Public NVIDIA `nvapi.h` has no
+  GH100 enum (only GA100/AD100/GB200), so this table entry is not
+  header-verified. Live H100 `GetArchInfo` raw id/implementation/revision
+  remains to be confirmed by the ignored read-only test
+  `nvapi-rs/tests/hopper_h100_identity_live.rs` (which pairs NVML by PCI/UUID,
+  not enumeration index).
 - `gpu_type` falls back to `ServerHopper` on GH100 arch or H100/H200/H800/H20/
   GH200 tokens when the Linux short name/codename is empty; `supports_xbar_offset`
   and GUI/TUI arch hints include Hopper.
@@ -46,8 +48,10 @@ remains the record of the initial (selector-blocked) run.
   no-arg paths using the safe direct path (`0x527FC458`, RM `0x20809006`);
   blocked counter paths return `supported:false` with an architecture reason.
 - FreqsEnum selector sweeps (`0x40BDDB36`, RM `0x2080901a`, selectors 0..=9)
-  are gated fail-closed on Hopper/unknown/unreadable arch; the 580 shim
-  handler does not validate selectors.
+  are gated fail-closed in `nvapi-rs` on GB10/SoC, Hopper/GH100, unknown and
+  unreadable arch (explicit opt-in `NVOC_ALLOW_FREQS_ENUM=1` /
+  `NVOC_FREQ_ENUM_SWEEP=<max>`); the 580 shim handler does not validate
+  selectors.
 - No write, `--force`, VBIOS payload/override, or counter call is run by the
   read-only audit.
 
@@ -80,4 +84,7 @@ remains the record of the initial (selector-blocked) run.
    do not enable the counter fallback or `NVOC_FREQ_ENUM_SWEEP`.
 4. Compare direct MEM readings vs NVML memory clock once approved, to verify
    the presumed HBM3 `mem_scale_divisor` (÷4) and VFP sparse-record layout
-   assumptions before any change to those tables.
+   assumptions before any change to those tables. Trust the measured comparison
+   over this document/table: if direct MEM÷4 disagrees with NVML `clocks.mem`
+   (or `get-info`/AllClocks M(4)), record both raw values and update the
+   divisor table rather than forcing the presumed ÷4.

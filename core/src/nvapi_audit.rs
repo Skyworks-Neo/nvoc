@@ -766,13 +766,19 @@ fn parse_audit_selector(raw: &str) -> Result<u64, PreflightFailure> {
             "invalid GPU id {raw:?}: expected a decimal or hex (0x...) number"
         )));
     }
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+    let value = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
-            .map_err(|_| PreflightFailure::Usage(format!("invalid hex GPU id {raw:?}")))
+            .map_err(|_| PreflightFailure::Usage(format!("invalid hex GPU id {raw:?}")))?
     } else {
         raw.parse::<u64>()
-            .map_err(|_| PreflightFailure::Usage(format!("invalid decimal GPU id {raw:?}")))
+            .map_err(|_| PreflightFailure::Usage(format!("invalid decimal GPU id {raw:?}")))?
+    };
+    if value > u64::from(u32::MAX) {
+        return Err(PreflightFailure::Usage(format!(
+            "GPU id {raw:?} is out of range (must fit in u32; larger selectors would alias after truncation)"
+        )));
     }
+    Ok(value)
 }
 
 fn describe_candidates(candidates: &[GpuCandidate]) -> String {
@@ -799,36 +805,70 @@ fn describe_candidates(candidates: &[GpuCandidate]) -> String {
         .join("; ")
 }
 
+fn audit_json_error_text(value: &Value, fallback: &str) -> String {
+    value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| match value {
+            Value::Null => fallback.to_string(),
+            other => other.to_string(),
+        })
+}
+
 fn parse_gpu_list_candidates(stdout: &str) -> Result<Vec<RawGpuCandidate>, String> {
     let value: Value =
         serde_json::from_str(stdout).map_err(|err| format!("invalid JSON ({err})"))?;
+    let top_ok = value.get("ok").and_then(Value::as_bool);
+    if top_ok != Some(true) {
+        let detail = value
+            .get("error")
+            .map(|err| audit_json_error_text(err, "top-level ok is not true"))
+            .unwrap_or_else(|| format!("top-level ok={top_ok:?}"));
+        return Err(format!("get-gpu-list did not report ok=true ({detail})"));
+    }
     let results = value
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| "missing results[] array".to_string())?;
+    if results.is_empty() {
+        return Err("no GPUs enumerated (empty results)".to_string());
+    }
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    for result in results {
-        let output = result.get("output");
-        let gpu_id = output
-            .and_then(|obj| obj.get("gpu_id"))
-            .or_else(|| result.get("gpu_id"))
-            .and_then(Value::as_u64);
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (index, result) in results.iter().enumerate() {
         let ok = result.get("ok").and_then(Value::as_bool);
-        let Some(gpu_id) = gpu_id.filter(|_| ok != Some(false)) else {
-            if ok == Some(false) {
-                errors.push(
-                    result
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("result marked failed")
-                        .to_string(),
-                );
-            }
+        if ok != Some(true) {
+            let detail = result
+                .get("error")
+                .map(|err| audit_json_error_text(err, "result marked failed"))
+                .unwrap_or_else(|| format!("ok={ok:?}"));
+            errors.push(format!("results[{index}] failed ({detail})"));
+            continue;
+        }
+        let output = result.get("output");
+        let output_gpu_id = output
+            .and_then(|obj| obj.get("gpu_id"))
+            .and_then(Value::as_u64);
+        let result_gpu_id = result.get("gpu_id").and_then(Value::as_u64);
+        if let (Some(a), Some(b)) = (output_gpu_id, result_gpu_id)
+            && a != b
+        {
+            errors.push(format!(
+                "results[{index}] gpu_id mismatch (output={a}, result={b})"
+            ));
+            continue;
+        }
+        let Some(gpu_id) = output_gpu_id.or(result_gpu_id) else {
+            errors.push(format!("results[{index}] missing gpu_id"));
             continue;
         };
         if gpu_id > u64::from(u32::MAX) {
-            errors.push(format!("gpu_id {gpu_id} out of range"));
+            errors.push(format!("results[{index}] gpu_id {gpu_id} out of range"));
+            continue;
+        }
+        if !seen_ids.insert(gpu_id as u32) {
+            errors.push(format!("results[{index}] duplicate gpu_id {gpu_id}"));
             continue;
         }
         let name = output
@@ -847,13 +887,14 @@ fn parse_gpu_list_candidates(stdout: &str) -> Result<Vec<RawGpuCandidate>, Strin
             uuid,
         });
     }
-    if out.is_empty() {
-        let detail = if errors.is_empty() {
-            "empty results".to_string()
-        } else {
+    if !errors.is_empty() {
+        return Err(format!(
+            "partial/invalid results[] rejected ({})",
             errors.join("; ")
-        };
-        return Err(format!("no GPUs enumerated ({detail})"));
+        ));
+    }
+    if out.is_empty() {
+        return Err("no GPUs enumerated (empty results)".to_string());
     }
     Ok(out)
 }
@@ -936,6 +977,61 @@ fn resolve_audit_gpu_selections(
     candidates.sort_by_key(|candidate| candidate.gpu_id);
     candidates.dedup_by_key(|candidate| candidate.gpu_id);
 
+    // Fail closed on an incomplete/inconsistent inventory: the NVAPI
+    // enumeration must agree with the `nvidia-smi` health rows (mapped by
+    // domain-aware PCI BDF, the same id packing used everywhere else). Without
+    // this cross-check an NVAPI subset could silently pass as the full host
+    // inventory during auto-multi auditing.
+    let health_ids = health
+        .devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| {
+            device
+                .get("pci_bus_id")
+                .ok_or_else(|| format!("health device {index}: missing pci_bus_id"))
+                .and_then(|bdf| {
+                    crate::target::GpuId::from_pci_str(bdf)
+                        .map(|id| id.0)
+                        .map_err(|err| {
+                            format!("health device {index}: invalid pci_bus_id {bdf:?} ({err})")
+                        })
+                })
+        })
+        .collect::<Result<BTreeSet<u32>, String>>();
+    let candidate_ids: BTreeSet<u32> = candidates.iter().map(|c| c.gpu_id).collect();
+    match health_ids {
+        Ok(ids) if ids == candidate_ids => {}
+        Ok(ids) => {
+            let fmt_ids = |set: &BTreeSet<u32>| {
+                set.iter()
+                    .map(|id| format!("0x{id:X}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            return Err(PreflightFailure::Abort {
+                status: "GPU_ENUMERATION_FAILED",
+                reason: format!(
+                    "NVAPI get-gpu-list inventory [{}] does not match nvidia-smi health inventory [{}]; \
+                     refusing partial/inconsistent GPU selection (candidates: {})",
+                    fmt_ids(&candidate_ids),
+                    fmt_ids(&ids),
+                    describe_candidates(&candidates)
+                ),
+                candidates,
+            });
+        }
+        Err(err) => {
+            return Err(PreflightFailure::Abort {
+                status: "GPU_ENUMERATION_FAILED",
+                reason: format!(
+                    "cannot validate NVAPI get-gpu-list inventory against nvidia-smi health rows: {err}"
+                ),
+                candidates,
+            });
+        }
+    }
+
     let requested_raw = requested.map(str::trim).map(str::to_string);
     match requested_raw.as_deref() {
         Some("") => Err(PreflightFailure::Usage(
@@ -962,9 +1058,14 @@ fn resolve_audit_gpu_selections(
                 .find(|(_, candidate)| u64::from(candidate.gpu_id) == input)
             {
                 (index, "explicit-id")
-            } else if let Some((index, _)) = candidates.iter().enumerate().find(|(_, candidate)| {
-                u64::from(candidate.gpu_id) == u64::from((input as u32) << 8)
-            }) {
+            } else if let Some(legacy) = input
+                .checked_mul(256)
+                .and_then(|value| u32::try_from(value).ok())
+                && let Some((index, _)) = candidates
+                    .iter()
+                    .enumerate()
+                    .find(|(_, candidate)| candidate.gpu_id == legacy)
+            {
                 (index, "explicit-legacy-id")
             } else {
                 return Err(PreflightFailure::Abort {
@@ -1406,8 +1507,10 @@ fn populate_health_fields(
         health: health.clone(),
         devices: health.devices.clone(),
     });
-    let first_device =
-        render::selected_health_device(health, selector).or_else(|| health.devices.first());
+    // Never fall back to the first device on a multi-GPU host: an unresolved
+    // early-abort report must leave identity empty rather than attribute GPU 0
+    // to a selector that points at another card.
+    let first_device = render::selected_health_device(health, selector);
     report.environment.driver_version = first_device
         .and_then(|device| device.get("driver_version"))
         .cloned();
@@ -1502,8 +1605,18 @@ pub(crate) fn run_with_deps(
         scan_env,
     );
     guard.set_windows_event_source(deps.windows_events.clone());
-    // Fail closed (match all GPUs) until preflight resolves a canonical id.
-    guard.set_target_gpu_id(None);
+    // Explicit canonical NVAPI GPU ids (>= 256) can bind the Windows Event
+    // Log guard before any preflight process runs, so a TDR/FECS on the
+    // selected card still aborts immediately while events from other GPUs are
+    // ignored. Index selectors (< 256) and omitted/auto selection cannot be
+    // mapped until `nvidia-smi` health + `get-gpu-list` resolve the card; in
+    // that case the baseline decision is deferred to the selected-card path.
+    let preliminary_windows_target = options
+        .gpu
+        .as_deref()
+        .and_then(windows_events::parse_gpu_selector_id)
+        .filter(|gpu_id| *gpu_id >= 256);
+    guard.set_target_gpu_id(preliminary_windows_target);
     if !guard.enabled {
         guard.backend = prep.disabled_backend.to_string();
     }
@@ -1512,7 +1625,17 @@ pub(crate) fn run_with_deps(
         match guard.initialize(deps.executor) {
             Ok(()) => {
                 report.runner.xid_guard_backend = guard.backend.clone();
-                if !guard.baseline_hits.is_empty() {
+                let windows_guard = guard.uses_windows_event_log();
+                let windows_baseline_deferred = windows_guard && guard.target_gpu_id().is_none();
+                if windows_baseline_deferred {
+                    // We cannot tell which GPU the Windows events belong to
+                    // yet. Do not abort on another card's event; the selected
+                    // card's baseline is refreshed and checked in
+                    // `run_selected_card` before any identity/probe runs.
+                    guard.baseline_hits.clear();
+                    report.runner.xid_guard_summary =
+                        format!("{}: baseline deferred until GPU selection", guard.backend);
+                } else if !guard.baseline_hits.is_empty() {
                     for line in &guard.baseline_hits {
                         report.xid_events.push(XidEvent {
                             phase: "baseline".to_string(),
@@ -1521,7 +1644,6 @@ pub(crate) fn run_with_deps(
                             line: line.clone(),
                         });
                     }
-                    let windows_guard = guard.uses_windows_event_log();
                     report.runner.xid_guard_summary = if windows_guard {
                         format!(
                             "{}: baseline GPU event hit ({} lines)",
@@ -1556,8 +1678,9 @@ pub(crate) fn run_with_deps(
                     return Ok(AuditBatch {
                         outcomes: vec![outcome],
                     });
+                } else {
+                    report.runner.xid_guard_summary = format!("{}: baseline clean", guard.backend);
                 }
-                report.runner.xid_guard_summary = format!("{}: baseline clean", guard.backend);
             }
             Err(err) => {
                 guard.backend = "unavailable".to_string();
@@ -1727,16 +1850,16 @@ fn run_selected_card(
     report.environment.gpu.selector = resolved_selector.clone();
     report.environment.gpu.slug = resolved_fallback_slug.clone();
     report.gpu_slug = resolved_fallback_slug.clone();
+    // Populate identity from the selected health row before any baseline
+    // abort path so an early abort carries the selected card's name/uuid/pci.
+    populate_health_fields(report, health, &resolved_selector, &resolved_fallback_slug);
 
     if guard.enabled && guard.uses_windows_event_log() {
-        let device_bus_ids: Vec<Option<&str>> = health
-            .devices
-            .iter()
-            .map(|device| device.get("pci_bus_id").map(String::as_str))
-            .collect();
-        let target_gpu_id =
-            windows_events::resolve_target_gpu_id(&resolved_selector, &device_bus_ids)
-                .or(Some(resolved_id));
+        // `resolved_id` is the canonical GPU id from preflight selection;
+        // guard binding must use it directly. Deriving the id again from the
+        // selector/PCI table could pick a different card on a single-GPU host
+        // or a mismatched row and silently guard the wrong GPU.
+        let target_gpu_id = Some(resolved_id);
         if guard.target_gpu_id() != target_gpu_id {
             guard.set_target_gpu_id(target_gpu_id);
             match guard.refresh_windows_baseline() {
@@ -1770,7 +1893,9 @@ fn run_selected_card(
                         EXIT_ABORTED_XID,
                     );
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    report.runner.xid_guard_summary = format!("{}: baseline clean", guard.backend);
+                }
                 Err(err) => {
                     report.runner.xid_guard_summary =
                         format!("{}: baseline rescan failed: {}", guard.backend, err);

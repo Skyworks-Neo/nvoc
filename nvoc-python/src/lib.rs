@@ -32,7 +32,7 @@ use nvoc_core::{
     SetPowerLimit, SetPstateBaseVoltage, SetPstateClockOffset, SetPublicVftablePointOffset,
     SetPublicVftableRangeOffset, SetTemperatureLimit, SetVfpFrequencyLock, SetVoltageBoost,
     VfPointType, VfpResetDomain, clk_domain_record_bit_to_measure_domain, clk_vf_delta_for_target,
-    detect_gpu_type, discover_targets, fetch_gpu_type, nvapi_status_name, nvml_pstate_to_str,
+    discover_targets, fetch_gpu_type, nvapi_status_name, nvml_pstate_to_str,
     parse_nvml_fan_control_policy, run, try_parse_nvml_pstate,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -1413,9 +1413,17 @@ fn normalize_settings(target: &GpuTarget<'_>) -> PyResultValue {
 }
 
 fn normalize_supported_app_clocks(target: &GpuTarget<'_>) -> PyResultValue {
-    let items = run(target, QuerySupportedApplicationsClocks)
-        .map_err(to_py_err)?
-        .output
+    let output = match run(target, QuerySupportedApplicationsClocks) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(value_object([
+                ("supported", Value::from(false)),
+                ("reason", text(reason)),
+            ]));
+        }
+        Err(err) => return Err(to_py_err(err)),
+    };
+    let items = output
         .into_iter()
         .map(|item| {
             value_object([
@@ -1445,9 +1453,17 @@ fn normalize_power_limits(target: &GpuTarget<'_>) -> PyResultValue {
 }
 
 fn normalize_pstates(target: &GpuTarget<'_>) -> PyResultValue {
-    let items = run(target, QueryPstates)
-        .map_err(to_py_err)?
-        .output
+    let output = match run(target, QueryPstates) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(value_object([
+                ("supported", Value::from(false)),
+                ("reason", text(reason)),
+            ]));
+        }
+        Err(err) => return Err(to_py_err(err)),
+    };
+    let items = output
         .into_iter()
         .map(|item| {
             value_object([
@@ -1547,18 +1563,45 @@ fn normalize_temperature_thresholds(target: &GpuTarget<'_>) -> PyResultValue {
 }
 
 fn normalize_throttle_reasons(target: &GpuTarget<'_>) -> PyResultValue {
-    let status = run(target, QueryThrottleReasons).map_err(to_py_err)?.output;
-    let items = status
-        .reasons
-        .into_iter()
-        .map(|item| {
-            value_object([
-                ("name", Value::String(item.name)),
-                ("active", bool_value(item.active)),
-            ])
-        })
-        .collect();
-    Ok(Value::Array(items))
+    let status = match run(target, QueryThrottleReasons) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(value_object([
+                ("supported", Value::from(false)),
+                ("reason", text(reason)),
+            ]));
+        }
+        Err(err) => return Err(to_py_err(err)),
+    };
+    let reasons = Value::Array(
+        status
+            .reasons
+            .into_iter()
+            .map(|item| {
+                value_object([
+                    ("name", Value::String(item.name)),
+                    ("active", bool_value(item.active)),
+                ])
+            })
+            .collect(),
+    );
+    let mut map = Map::new();
+    map.insert("active_mask".into(), u64_value(status.active_mask));
+    map.insert("source".into(), text(status.source));
+    map.insert(
+        "unknown_active_bits".into(),
+        u64_value(status.unknown_active_bits),
+    );
+    map.insert(
+        "fallback_reason".into(),
+        status
+            .fallback_reason
+            .as_deref()
+            .map(text)
+            .unwrap_or(Value::Null),
+    );
+    map.insert("reasons".into(), reasons);
+    Ok(Value::Object(map))
 }
 
 fn normalize_legacy_overvolt_ranges(
@@ -1872,11 +1915,11 @@ fn discover_gpus(py: Python<'_>, backends: Option<&str>) -> PyResult<Py<PyAny>> 
             item.insert("backend_nvapi".into(), bool_value(target.has_nvapi()));
             item.insert("backend_nvml".into(), bool_value(target.has_nvml()));
             if let Ok(info) = run(&target, QueryGpuInfo).map(|report| report.output) {
-                // Capability flags from gpu_type.rs detect_gpu_type (name +
-                // codename) right at probe time — the GUI builds the correct
-                // mobile/desktop layout on FIRST paint instead of drawing the
-                // desktop modal and re-packing when the info query lands.
-                let series = detect_gpu_type(&info.name, &info.codename);
+                // Use the same architecture-aware classifier as normalize_info
+                // (GH100 falls back to ServerHopper when Linux names are
+                // empty) so discover_gpus first-paint flags cannot disagree
+                // with query_info.
+                let series = fetch_gpu_type(&info).unwrap_or(GpuType::Unknown);
                 item.insert("name".into(), text(info.name));
                 item.insert("codename".into(), text(info.codename));
                 item.insert("arch".into(), text(info.arch));
