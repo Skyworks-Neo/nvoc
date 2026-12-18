@@ -477,17 +477,28 @@ fn uv_off_path_install() -> Option<PathBuf> {
 }
 
 /// Syncs every Python workspace member the way ci.yml does, then rebuilds the
-/// pynvoc extension in develop mode. uv sync already installs a backend-built
-/// wheel, so a failing `maturin develop` downgrade to a warning: the import
-/// sanity check below is the real gate.
+/// pynvoc extension in develop mode. The uv syncs skip pynvoc itself
+/// (`--no-install-package pynvoc`): uv would otherwise build the maturin wheel
+/// behind its generic "Preparing packages..." spinner, hiding whether it is
+/// downloading, compiling Rust, or writing disk. The explicit maturin step
+/// below compiles pynvoc with live cargo progress instead. A failing
+/// `maturin develop` is still followed by the import sanity check below,
+/// which is the real gate.
 fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
+    use std::time::Instant;
+
     let mut problems = 0usize;
+    println!("  [..]   syncing Python environments with uv (package resolve/download/install)");
+    println!(
+        "         pynvoc Rust compilation is deferred to the maturin step so cargo progress is visible"
+    );
     for (package, label) in [
         ("nvoc-gui", "sync gui environment"),
         ("nvoc-tui", "sync tui environment"),
         ("pynvoc", "sync pynvoc environment"),
     ] {
         println!("  [..]   {label}");
+        let started = Instant::now();
         let mut command = util::uv_command();
         command
             .args([
@@ -498,12 +509,14 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
                 "--group",
                 "dev",
                 "--no-config",
+                "--no-install-package",
+                "pynvoc",
             ])
             .current_dir(root);
         match util::run_dry(&mut command, args.dry_run) {
-            Ok(()) => println!("  [ok]   {label}"),
+            Ok(()) => println!("  [ok]   {label} ({:.1}s)", started.elapsed().as_secs_f64()),
             Err(error) => {
-                println!("  [FAIL] {label}");
+                println!("  [FAIL] {label} ({:.1}s)", started.elapsed().as_secs_f64());
                 println!("         {error}");
                 problems += 1;
             }
@@ -511,12 +524,23 @@ fn bootstrap_python(args: &SetupArgs, root: &Path) -> usize {
     }
 
     println!("  [..]   building pynvoc native extension (maturin develop --release)");
-    let mut command = util::maturin_develop(root);
+    println!(
+        "         cargo compiles nvoc-core/nvapi/pyo3 in release mode; first build is CPU-bound and can take minutes"
+    );
+    let started = Instant::now();
+    let mut command = util::maturin_develop(root, false);
     match util::run_dry(&mut command, args.dry_run) {
-        Ok(()) => println!("  [ok]   pynvoc native extension built"),
+        Ok(()) => println!(
+            "  [ok]   pynvoc native extension built ({:.1}s)",
+            started.elapsed().as_secs_f64()
+        ),
         Err(error) => {
+            println!(
+                "  [FAIL] pynvoc native extension build failed ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            );
             util::warn(&format!(
-                "maturin develop --release failed ({error}); the wheel installed by uv sync may still work"
+                "maturin develop --release failed ({error}); the import check below will report the failure"
             ));
         }
     }

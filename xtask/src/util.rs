@@ -246,24 +246,30 @@ pub fn rustup_command() -> Command {
 /// uv workspace (no `[build-system]`), which would abort and leave whatever
 /// stale wheel `uv sync` cached in place.
 ///
+/// `sync_env` controls whether `uv run` performs its implicit environment
+/// sync first. Setup syncs the pynvoc dev environment with pynvoc itself
+/// skipped (`--no-install-package pynvoc`) and passes false so the release
+/// compilation happens here, with cargo's `Compiling ...` lines visible,
+/// rather than silently inside uv's PEP 517 build spinner.
+///
 /// Built on [`uv_command`], which drops a stray `CONDA_PREFIX`; see there for
 /// why the maturin/conda pair is fatal.
-pub fn maturin_develop(root: &Path) -> Command {
+pub fn maturin_develop(root: &Path, sync_env: bool) -> Command {
     let mut command = uv_command();
-    command
-        .args([
-            "run",
-            "--locked",
-            "--package",
-            "pynvoc",
-            "--group",
-            "dev",
-            "--no-config",
-            "maturin",
-            "develop",
-            "--release",
-        ])
-        .current_dir(root.join("nvoc-python"));
+    command.args([
+        "run",
+        "--locked",
+        "--package",
+        "pynvoc",
+        "--group",
+        "dev",
+        "--no-config",
+    ]);
+    if !sync_env {
+        command.arg("--no-sync");
+    }
+    command.args(["maturin", "develop", "--release"]);
+    command.current_dir(root.join("nvoc-python"));
     command
 }
 
