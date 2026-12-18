@@ -736,12 +736,7 @@ pub fn set_nvapi_pstate_lock(
     first_pstate: nvml_wrapper::enum_wrappers::device::PerformanceState,
     second_pstate: nvml_wrapper::enum_wrappers::device::PerformanceState,
 ) -> Result<(String, u32, u32, Option<String>), Error> {
-    let pstates = get_nvml_pstate_info(nvml, gpu_id).ok_or_else(|| {
-        Error::Custom(format!(
-            "Failed to query NVML P-State information for GPU {}",
-            gpu_id
-        ))
-    })?;
+    let pstates = get_nvml_pstate_info(nvml, gpu_id)?;
 
     let first_index = nvml_pstate_to_index(first_pstate)?;
     let second_index = nvml_pstate_to_index(second_pstate)?;
@@ -765,8 +760,8 @@ pub fn set_nvapi_pstate_lock(
     let high_perf_entry = find_pstate_entry(&pstates, high_perf_pstate, gpu_id, &supported_list)?;
     let low_perf_entry = find_pstate_entry(&pstates, low_perf_pstate, gpu_id, &supported_list)?;
 
-    let min_target_mem_clock_mhz = low_perf_entry.3;
-    let max_target_mem_clock_mhz = high_perf_entry.4;
+    let min_target_mem_clock_mhz = low_perf_entry.min_memory_mhz;
+    let max_target_mem_clock_mhz = high_perf_entry.max_memory_mhz;
     if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
         return Err(Error::Custom(format!(
             "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
@@ -786,13 +781,18 @@ pub fn set_nvapi_pstate_lock(
 
     let overlapping_pstates = pstates
         .iter()
-        .filter(|(_, _, _, min_mem_mhz, max_mem_mhz)| {
-            nvapi_ranges_overlap(*min_mem_mhz, *max_mem_mhz, min_lock_mhz, max_lock_mhz)
+        .filter(|range| {
+            nvapi_ranges_overlap(
+                range.min_memory_mhz,
+                range.max_memory_mhz,
+                min_lock_mhz,
+                max_lock_mhz,
+            )
         })
-        .map(|(reported_pstate, _, _, _, _)| {
+        .map(|range| {
             (
-                nvml_pstate_to_index(*reported_pstate),
-                nvml_pstate_to_str(*reported_pstate),
+                nvml_pstate_to_index(range.pstate),
+                nvml_pstate_to_str(range.pstate),
             )
         })
         .collect::<Vec<_>>();

@@ -68,8 +68,6 @@ pub use sanity::run_sanity_checks;
 pub const SCHEMA_VERSION: &str = "nvoc.nvapi-compat-audit/v1";
 /// Default `nvoc-cli` binary path.
 pub const DEFAULT_CLI_PATH: &str = "/home/dgx/nvoc/target/release/nvoc-cli";
-/// Default NVAPI GPU selector.
-pub const DEFAULT_GPU: &str = "0xF0100";
 /// Default report output directory.
 pub const DEFAULT_OUT_DIR: &str = "./nvapi-compat-audit";
 /// Default per-probe timeout in seconds.
@@ -332,7 +330,9 @@ pub fn build_argv(
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub cli: PathBuf,
-    pub gpu: String,
+    /// Explicit `-g/--gpu` selector; `None` resolves from the live inventory
+    /// (only when exactly one GPU is present).
+    pub gpu: Option<String>,
     pub out_dir: PathBuf,
     pub tag: Option<String>,
     pub timeout_s: f64,
@@ -346,7 +346,7 @@ impl Default for AuditOptions {
     fn default() -> Self {
         Self {
             cli: PathBuf::from(DEFAULT_CLI_PATH),
-            gpu: DEFAULT_GPU.to_string(),
+            gpu: None,
             out_dir: PathBuf::from(DEFAULT_OUT_DIR),
             tag: None,
             timeout_s: DEFAULT_TIMEOUT_SECS,
@@ -430,6 +430,17 @@ impl EnvironmentGpu {
     }
 }
 
+/// One GPU discovered during preflight enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuCandidate {
+    pub gpu_id: u32,
+    pub gpu_id_hex: String,
+    pub pci_bus_id: Option<String>,
+    pub name: Option<String>,
+    pub uuid: Option<String>,
+    pub selected: bool,
+}
+
 /// `environment.nvidia_smi` block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvidiaSmiReport {
@@ -456,6 +467,8 @@ pub struct EnvironmentInfo {
     pub captured_at_utc: Option<String>,
     pub nvrm_version_file: Option<String>,
     pub post_run_health: Option<HealthReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_inventory: Vec<GpuCandidate>,
 }
 
 /// Runner configuration/audit metadata.
@@ -464,6 +477,10 @@ pub struct RunnerInfo {
     pub script: String,
     pub cli: String,
     pub gpu_selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_gpu_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_selector_source: Option<String>,
     pub timeout_s: f64,
     pub out_dir: String,
     pub only_family: Option<Vec<String>>,
@@ -631,6 +648,302 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedGpuSelection {
+    gpu_id: u32,
+    selector: String,
+    requested: Option<String>,
+    source: String,
+    candidates: Vec<GpuCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreflightFailure {
+    Usage(String),
+    Abort {
+        status: &'static str,
+        reason: String,
+        candidates: Vec<GpuCandidate>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RawGpuCandidate {
+    gpu_id: u32,
+    name: Option<String>,
+    uuid: Option<String>,
+}
+
+fn selector_slug(selector: Option<&str>) -> String {
+    let token: String = selector
+        .unwrap_or("")
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if token.is_empty() {
+        "gpu".to_string()
+    } else {
+        format!("gpu-{token}")
+    }
+}
+
+fn parse_audit_selector(raw: &str) -> Result<u64, PreflightFailure> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(PreflightFailure::Usage(
+            "-g/--gpu selector must not be empty".to_string(),
+        ));
+    }
+    if !raw.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(PreflightFailure::Usage(format!(
+            "invalid GPU id {raw:?}: expected a decimal or hex (0x...) number"
+        )));
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| PreflightFailure::Usage(format!("invalid hex GPU id {raw:?}")))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|_| PreflightFailure::Usage(format!("invalid decimal GPU id {raw:?}")))
+    }
+}
+
+fn describe_candidates(candidates: &[GpuCandidate]) -> String {
+    if candidates.is_empty() {
+        return "none".to_string();
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let mut parts = vec![format!(
+                "index {index}: gpu_id=0x{:X} ({})",
+                candidate.gpu_id, candidate.gpu_id
+            )];
+            if let Some(bdf) = candidate.pci_bus_id.as_deref() {
+                parts.push(format!("pci={bdf}"));
+            }
+            if let Some(name) = candidate.name.as_deref() {
+                parts.push(format!("name={name}"));
+            }
+            parts.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn parse_gpu_list_candidates(stdout: &str) -> Result<Vec<RawGpuCandidate>, String> {
+    let value: Value =
+        serde_json::from_str(stdout).map_err(|err| format!("invalid JSON ({err})"))?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing results[] array".to_string())?;
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for result in results {
+        let output = result.get("output");
+        let gpu_id = output
+            .and_then(|obj| obj.get("gpu_id"))
+            .or_else(|| result.get("gpu_id"))
+            .and_then(Value::as_u64);
+        let ok = result.get("ok").and_then(Value::as_bool);
+        let Some(gpu_id) = gpu_id.filter(|_| ok != Some(false)) else {
+            if ok == Some(false) {
+                errors.push(
+                    result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("result marked failed")
+                        .to_string(),
+                );
+            }
+            continue;
+        };
+        if gpu_id > u64::from(u32::MAX) {
+            errors.push(format!("gpu_id {gpu_id} out of range"));
+            continue;
+        }
+        let name = output
+            .and_then(|obj| obj.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let uuid = output
+            .and_then(|obj| obj.get("uuid"))
+            .and_then(Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+            .map(str::to_string);
+        out.push(RawGpuCandidate {
+            gpu_id: gpu_id as u32,
+            name,
+            uuid,
+        });
+    }
+    if out.is_empty() {
+        let detail = if errors.is_empty() {
+            "empty results".to_string()
+        } else {
+            errors.join("; ")
+        };
+        return Err(format!("no GPUs enumerated ({detail})"));
+    }
+    Ok(out)
+}
+
+fn resolve_audit_gpu_selector(
+    executor: &dyn ProcessExecutor,
+    cli: &Path,
+    requested: Option<&str>,
+    health: &HealthReport,
+    child_env: &process::ChildEnv,
+    timeout: Duration,
+) -> Result<ResolvedGpuSelection, PreflightFailure> {
+    let argv = vec![
+        cli.to_string_lossy().into_owned(),
+        "-O".to_string(),
+        "json".to_string(),
+        "--nvapi".to_string(),
+        "get-gpu-list".to_string(),
+    ];
+    let rr = executor.run(&argv, timeout, child_env);
+    let enumeration_error = |detail: String| PreflightFailure::Abort {
+        status: "GPU_ENUMERATION_FAILED",
+        reason: format!(
+            "cannot enumerate NVAPI GPUs via `get-gpu-list --nvapi` before probing: {detail}"
+        ),
+        candidates: Vec::new(),
+    };
+    if let Some(err) = &rr.spawn_error {
+        return Err(enumeration_error(format!("spawn failed: {err}")));
+    }
+    if rr.timed_out {
+        return Err(enumeration_error("get-gpu-list timed out".to_string()));
+    }
+    if rr.rc != Some(0) {
+        let detail = if !rr.stderr.trim().is_empty() {
+            rr.stderr.trim().to_string()
+        } else if !rr.stdout.trim().is_empty() {
+            rr.stdout.trim().to_string()
+        } else {
+            format!("rc={:?}", rr.rc)
+        };
+        return Err(enumeration_error(truncate_text(&detail, 300)));
+    }
+    let raw = parse_gpu_list_candidates(&rr.stdout)
+        .map_err(|err| enumeration_error(format!("get-gpu-list output rejected: {err}")))?;
+
+    let smi_by_id: BTreeMap<u32, &BTreeMap<String, String>> = health
+        .devices
+        .iter()
+        .filter_map(|device| {
+            device
+                .get("pci_bus_id")
+                .and_then(|bdf| crate::target::GpuId::from_pci_str(bdf).ok())
+                .map(|id| (id.0, device))
+        })
+        .collect();
+    let mut candidates: Vec<GpuCandidate> = raw
+        .into_iter()
+        .map(|item| {
+            let device = smi_by_id.get(&item.gpu_id).copied();
+            let uuid = device
+                .and_then(|row| row.get("uuid"))
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or(item.uuid);
+            let name = item
+                .name
+                .or_else(|| device.and_then(|row| row.get("name")).cloned());
+            let pci_bus_id = device.and_then(|row| row.get("pci_bus_id")).cloned();
+            GpuCandidate {
+                gpu_id: item.gpu_id,
+                gpu_id_hex: format!("0x{:X}", item.gpu_id),
+                pci_bus_id,
+                name,
+                uuid,
+                selected: false,
+            }
+        })
+        .collect();
+    candidates.sort_by_key(|candidate| candidate.gpu_id);
+    candidates.dedup_by_key(|candidate| candidate.gpu_id);
+
+    let requested_raw = requested.map(str::trim).map(str::to_string);
+    let (selected_index, source) = match requested_raw.as_deref() {
+        Some("") => {
+            return Err(PreflightFailure::Usage(
+                "-g/--gpu selector must not be empty".to_string(),
+            ));
+        }
+        Some(raw_selector) => {
+            let input = parse_audit_selector(raw_selector)?;
+            if input < 256 {
+                let index = input as usize;
+                if index >= candidates.len() {
+                    return Err(PreflightFailure::Abort {
+                        status: "GPU_SELECTOR_MISMATCH",
+                        reason: format!(
+                            "-g/--gpu index {index} is out of range (candidates: {})",
+                            describe_candidates(&candidates)
+                        ),
+                        candidates,
+                    });
+                }
+                (index, "explicit-index".to_string())
+            } else if let Some((index, _)) = candidates
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| u64::from(candidate.gpu_id) == input)
+            {
+                (index, "explicit-id".to_string())
+            } else if let Some((index, _)) = candidates.iter().enumerate().find(|(_, candidate)| {
+                u64::from(candidate.gpu_id) == u64::from((input as u32) << 8)
+            }) {
+                (index, "explicit-legacy-id".to_string())
+            } else {
+                return Err(PreflightFailure::Abort {
+                    status: "GPU_SELECTOR_MISMATCH",
+                    reason: format!(
+                        "-g/--gpu selector {raw_selector} does not match any enumerated GPU \
+                         (candidates: {})",
+                        describe_candidates(&candidates)
+                    ),
+                    candidates,
+                });
+            }
+        }
+        None => {
+            if candidates.len() == 1 {
+                (0, "auto-single".to_string())
+            } else {
+                return Err(PreflightFailure::Abort {
+                    status: "GPU_SELECTION_REQUIRED",
+                    reason: format!(
+                        "no -g/--gpu specified and {} GPUs found; pass -g <index|id> \
+                         (candidates: {})",
+                        candidates.len(),
+                        describe_candidates(&candidates)
+                    ),
+                    candidates,
+                });
+            }
+        }
+    };
+    let selected_id = candidates[selected_index].gpu_id;
+    for candidate in &mut candidates {
+        candidate.selected = candidate.gpu_id == selected_id;
+    }
+    Ok(ResolvedGpuSelection {
+        gpu_id: selected_id,
+        selector: format!("0x{selected_id:X}"),
+        requested: requested_raw,
+        source,
+        candidates,
+    })
 }
 
 /// Run the deterministic read-only audit and write JSON + Markdown reports.
@@ -859,20 +1172,7 @@ pub(crate) fn run_with_deps(
     let started_local = render::local_now_iso();
     let started_utc = render::utc_now_iso();
     let (child_env, stripped_env) = make_child_env();
-    let gpu_token: String = options
-        .gpu
-        .to_lowercase()
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    let fallback_slug = format!(
-        "gpu-{}",
-        if gpu_token.is_empty() {
-            "gpu".to_string()
-        } else {
-            gpu_token
-        }
-    );
+    let fallback_slug = selector_slug(options.gpu.as_deref());
     let stats = catalog_stats();
     // Kernel-log Xid guard (`journalctl -k` / `dmesg`) is Linux-only; Windows
     // uses the Event Log (`nvlddmkm` TDR/FECS events). On other non-Linux
@@ -909,7 +1209,9 @@ pub(crate) fn run_with_deps(
         runner: RunnerInfo {
             script: concat!(env!("CARGO_MANIFEST_DIR"), "/src/nvapi_audit.rs").to_string(),
             cli: render::clean_path_display(&cli_path),
-            gpu_selector: options.gpu.clone(),
+            gpu_selector: options.gpu.clone().unwrap_or_default(),
+            requested_gpu_selector: options.gpu.clone(),
+            gpu_selector_source: None,
             timeout_s: options.timeout_s,
             out_dir: render::clean_path_display(&out_dir),
             only_family: families.clone(),
@@ -946,7 +1248,7 @@ pub(crate) fn run_with_deps(
             platform: render::platform_string(),
             kernel: render::kernel_release(),
             driver_version: None,
-            gpu: EnvironmentGpu::initial(&options.gpu, &fallback_slug),
+            gpu: EnvironmentGpu::initial(options.gpu.as_deref().unwrap_or(""), &fallback_slug),
             nvidia_smi: None,
             get_info: None,
             doctor: None,
@@ -955,6 +1257,7 @@ pub(crate) fn run_with_deps(
             captured_at_utc: None,
             nvrm_version_file: None,
             post_run_health: None,
+            gpu_inventory: Vec::new(),
         },
         doctor_interfaces: None,
         summary: AuditSummary::default(),
@@ -974,7 +1277,8 @@ pub(crate) fn run_with_deps(
         scan_env,
     );
     guard.set_windows_event_source(deps.windows_events.clone());
-    guard.set_target_gpu_id(windows_events::parse_gpu_selector_id(&options.gpu));
+    // Fail closed (match all GPUs) until preflight resolves a canonical id.
+    guard.set_target_gpu_id(None);
     if !guard.enabled {
         guard.backend = disabled_backend.to_string();
     }
@@ -1082,7 +1386,7 @@ pub(crate) fn run_with_deps(
         .cloned();
     report.environment.driver_version = first_driver.clone();
     report.environment.gpu = EnvironmentGpu {
-        selector: options.gpu.clone(),
+        selector: options.gpu.clone().unwrap_or_default(),
         slug: fallback_slug.clone(),
         gpu_id: None,
         name: first_device.and_then(|device| device.get("name")).cloned(),
@@ -1109,13 +1413,49 @@ pub(crate) fn run_with_deps(
             EXIT_GPU_UNHEALTHY,
         );
     }
+
+    let probe_timeout = Duration::from_secs_f64(options.timeout_s);
+    let resolved_gpu = match resolve_audit_gpu_selector(
+        deps.executor,
+        &cli_path,
+        options.gpu.as_deref(),
+        &health,
+        &child_env,
+        probe_timeout,
+    ) {
+        Ok(resolved) => resolved,
+        Err(PreflightFailure::Usage(message)) => return Err(AuditError::Usage(message)),
+        Err(PreflightFailure::Abort {
+            status,
+            reason,
+            candidates,
+        }) => {
+            report.runner.requested_gpu_selector = options.gpu.clone();
+            report.environment.gpu_inventory = candidates;
+            let backend = guard.backend.clone();
+            return emit(&mut report, &backend, status, Some(reason), EXIT_PREFLIGHT);
+        }
+    };
+    let resolved_selector = resolved_gpu.selector.clone();
+    let resolved_id = resolved_gpu.gpu_id;
+    let resolved_fallback_slug = selector_slug(Some(&resolved_selector));
+    report.runner.gpu_selector = resolved_selector.clone();
+    report.runner.requested_gpu_selector = resolved_gpu.requested.clone();
+    report.runner.gpu_selector_source = Some(resolved_gpu.source.clone());
+    report.environment.gpu_inventory = resolved_gpu.candidates.clone();
+    report.environment.gpu.selector = resolved_selector.clone();
+    report.environment.gpu.slug = resolved_fallback_slug.clone();
+    report.gpu_slug = resolved_fallback_slug.clone();
+
     if guard.enabled && guard.uses_windows_event_log() {
         let device_bus_ids: Vec<Option<&str>> = health
             .devices
             .iter()
             .map(|device| device.get("pci_bus_id").map(String::as_str))
             .collect();
-        let target_gpu_id = windows_events::resolve_target_gpu_id(&options.gpu, &device_bus_ids);
+        let target_gpu_id =
+            windows_events::resolve_target_gpu_id(&resolved_selector, &device_bus_ids)
+                .or(Some(resolved_id));
         if guard.target_gpu_id() != target_gpu_id {
             guard.set_target_gpu_id(target_gpu_id);
             match guard.refresh_windows_baseline() {
@@ -1166,7 +1506,7 @@ pub(crate) fn run_with_deps(
     let identity = render::capture_identity(
         deps.executor,
         &cli_path,
-        &options.gpu,
+        &resolved_selector,
         &child_env,
         &health,
         options.skip_identity,
@@ -1177,12 +1517,12 @@ pub(crate) fn run_with_deps(
         .and_then(Value::as_object)
         .and_then(|map| map.get("output"));
     let slug = if options.skip_identity {
-        fallback_slug.clone()
+        resolved_fallback_slug.clone()
     } else {
-        render::slugify_gpu(info_output, &options.gpu)
+        render::slugify_gpu(info_output, &resolved_selector)
     };
     report.gpu_slug = slug.clone();
-    let gpu_summary = render::build_gpu_summary(&identity, &health, &options.gpu, &slug);
+    let gpu_summary = render::build_gpu_summary(&identity, &health, &resolved_selector, &slug);
     report.environment.captured_at = Some(identity.captured_at.clone());
     report.environment.captured_at_utc = Some(identity.captured_at_utc.clone());
     report.environment.hostname = identity.hostname.clone();
@@ -1347,7 +1687,7 @@ pub(crate) fn run_with_deps(
             );
         }
         let cli_text = cli_path.to_string_lossy().into_owned();
-        let argv = match build_argv(&cli_text, &options.gpu, probe, &resolved_args) {
+        let argv = match build_argv(&cli_text, &resolved_selector, probe, &resolved_args) {
             Ok(argv) => argv,
             Err(err) => {
                 let backend = guard.backend.clone();

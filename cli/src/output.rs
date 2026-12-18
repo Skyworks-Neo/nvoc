@@ -286,16 +286,35 @@ pub(super) fn format_gpu_info(output: &Value) -> Vec<String> {
 }
 
 pub(super) fn format_pstate_freq_range(output: &Value) -> Vec<String> {
-    format_object_array(
-        output,
-        &[
-            ("pstate", "P-State"),
-            ("min_core_mhz", "Core Min"),
-            ("max_core_mhz", "Core Max"),
-            ("min_memory_mhz", "Memory Min"),
-            ("max_memory_mhz", "Memory Max"),
-        ],
-    )
+    let fields = &[
+        ("pstate", "P-State"),
+        ("min_core_mhz", "Core Min"),
+        ("max_core_mhz", "Core Max"),
+        ("min_memory_mhz", "Memory Min"),
+        ("max_memory_mhz", "Memory Max"),
+    ];
+    if let Some(items) = output.as_array() {
+        let display: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let Some(map) = item.as_object() else {
+                    return item.clone();
+                };
+                let mut map = map.clone();
+                if map.get("core_clock_supported").and_then(Value::as_bool) == Some(false) {
+                    map.insert("min_core_mhz".to_string(), Value::Null);
+                    map.insert("max_core_mhz".to_string(), Value::Null);
+                }
+                if map.get("memory_clock_supported").and_then(Value::as_bool) == Some(false) {
+                    map.insert("min_memory_mhz".to_string(), Value::Null);
+                    map.insert("max_memory_mhz".to_string(), Value::Null);
+                }
+                Value::Object(map)
+            })
+            .collect();
+        return format_object_array(&Value::Array(display), fields);
+    }
+    format_object_array(output, fields)
 }
 
 /// Human renderer for `get-private-legacy-pstates20-freq-domain-info` — the private pstates-2.0
@@ -4185,6 +4204,19 @@ pub(super) fn format_throttle_reasons_output(output: &Value) -> Vec<String> {
         reasons,
         &[("name", "Reason"), ("active", "Active")],
     ));
+    if let Some(mask) = output.get("active_mask_hex").and_then(Value::as_str) {
+        lines.push(format!("Active Mask: {mask}"));
+    }
+    if let Some(source) = output.get("reason_source").and_then(Value::as_str) {
+        lines.push(format!("Reason Source: {source}"));
+    }
+    if let Some(unknown) = output
+        .get("unknown_active_bits_hex")
+        .and_then(Value::as_str)
+        && unknown != "0x0000000000000000"
+    {
+        lines.push(format!("Unknown Active Bits: {unknown}"));
+    }
 
     if let Some(violation) = output.get("violation").and_then(Value::as_object) {
         let entries = violation
@@ -4195,10 +4227,18 @@ pub(super) fn format_throttle_reasons_output(output: &Value) -> Vec<String> {
                     .iter()
                     .filter_map(|entry| {
                         let name = entry.get("name")?.as_str()?;
-                        let secs = entry.get("seconds")?.as_f64()?;
-                        Some((name.to_string(), secs))
+                        let error = entry.get("error").and_then(Value::as_str);
+                        let secs = entry.get("seconds").and_then(Value::as_f64);
+                        match (secs, error) {
+                            (_, Some(error)) => {
+                                Some((name.to_string(), None, Some(error.to_string())))
+                            }
+                            (Some(secs), None) if secs > 0.0 => {
+                                Some((name.to_string(), Some(secs), None))
+                            }
+                            _ => None,
+                        }
                     })
-                    .filter(|(_, secs)| *secs > 0.0)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -4216,11 +4256,13 @@ pub(super) fn format_throttle_reasons_output(output: &Value) -> Vec<String> {
                 nvoc_cli_common::color::stylize("none", false)
             ));
         } else {
-            for (name, secs) in &entries {
-                lines.push(nvoc_cli_common::color::stylize(
-                    &format!("  {:<10} {:>11.1}s", name, secs),
-                    false,
-                ));
+            for (name, secs, error) in &entries {
+                let text = match (secs, error) {
+                    (_, Some(error)) => format!("  {:<10} error: {error}", name),
+                    (Some(secs), None) => format!("  {:<10} {:>11.1}s", name, secs),
+                    (None, None) => unreachable!("filtered above"),
+                };
+                lines.push(nvoc_cli_common::color::stylize(&text, false));
             }
         }
     }
@@ -7013,6 +7055,59 @@ mod tests {
 
         assert!(rendered.contains("Reason GPU Idle | Active yes"));
         assert!(!rendered.contains("Violation Status"));
+    }
+
+    #[test]
+    fn human_output_throttle_reasons_shows_mask_source_and_violation_errors() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "supported": true,
+            "active_mask": 0x400,
+            "active_mask_hex": "0x0000000000000400",
+            "unknown_active_bits": 0x800,
+            "unknown_active_bits_hex": "0x0000000000000800",
+            "reason_source": "nvmlDeviceGetCurrentClocksEventReasons",
+            "reasons": [
+                {"name": "Board Limit", "active": false},
+                {"name": "Reliability", "active": true},
+            ],
+            "violation": {
+                "entries": [
+                    {"name": "Pwr", "seconds": null, "error": "NVML violation_status Pwr: NotSupported"},
+                    {"name": "Therm", "seconds": 12.5},
+                ],
+                "since": null,
+            },
+        });
+        let rendered = render_command_output(Command::GetThrottleReasons, &output).join("\n");
+        assert!(rendered.contains("Active Mask: 0x0000000000000400"));
+        assert!(rendered.contains("Reason Source: nvmlDeviceGetCurrentClocksEventReasons"));
+        assert!(rendered.contains("Unknown Active Bits: 0x0000000000000800"));
+        assert!(rendered.contains("Pwr") && rendered.contains("NotSupported"));
+        assert!(rendered.contains("Therm") && rendered.contains("12.5s"));
+        assert!(!rendered.contains('{') && !rendered.contains('}'));
+    }
+
+    #[test]
+    fn human_output_pstate_range_shows_na_for_explicitly_unsupported_domains() {
+        nvoc_cli_common::color::init(true);
+        let output = json!([
+            {
+                "pstate": "P0",
+                "min_core_mhz": 345,
+                "max_core_mhz": 1980,
+                "min_memory_mhz": 0,
+                "max_memory_mhz": 0,
+                "core_clock_supported": true,
+                "memory_clock_supported": false,
+                "memory_clock_error": "NotSupported",
+            },
+        ]);
+        let rendered = render_command_output(Command::GetPstateFreqRange, &output).join("\n");
+        assert!(rendered.contains("Core Max 1980 MHz"), "{rendered}");
+        assert!(rendered.contains("Memory Min N/A"), "{rendered}");
+        assert!(rendered.contains("Memory Max N/A"), "{rendered}");
+        assert!(!rendered.contains("Memory Max 0"), "{rendered}");
     }
 
     #[test]

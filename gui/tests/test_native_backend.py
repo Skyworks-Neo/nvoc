@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 from src.backend.base import FanSettings
 from src.backend.native import NativeBackend
@@ -264,3 +265,32 @@ def test_pynvoc_calls_are_serialized() -> None:
 
     assert peak == 1
     assert len(results) == 4
+
+
+def test_private_freq_status_blocked_arch_does_not_fabricate_live_point() -> None:
+    """H100/GB10/unknown architectures make nvapi-rs refuse the counter
+    fallback (query_clk_domain_freq -> supported:false); the backend must
+    surface the direct refusal and never invent a freq_khz/live point."""
+    class BlockedArchNative:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def query_private_freq_domain_status(self, gpu, domain_bit):
+            self.calls.append(("direct", gpu, domain_bit))
+            return {"supported": False, "domain_bit": domain_bit}
+
+        def query_clk_domain_freq(self, gpu, domain_bit):
+            self.calls.append(("counter", gpu, domain_bit))
+            return {"supported": False, "domain_bit": domain_bit}
+
+        def force_wake(self, _gpu):
+            return True
+
+    backend = NativeBackend(SimpleNamespace())
+    fake = BlockedArchNative()
+    backend._native = fake
+    result = backend.query_private_freq_domain_status("0x0000", 1)
+    assert result == {"supported": False, "domain_bit": 1}
+    assert "freq_khz" not in result
+    assert "counter_fallback" not in result
+    assert fake.calls == [("direct", "0x0000", 1), ("counter", "0x0000", 1)]

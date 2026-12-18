@@ -10,6 +10,9 @@ pub enum OperationKind {
     QueryGpuInfo,
     QueryGpuSettings,
     QueryGpuStatus,
+    QueryNvapiArchInfo,
+    QueryNvapiCounterMeasureBlocked,
+    QueryNvapiFreqsEnumBlocked,
     QueryPowerLimits,
     SetPowerLimit,
     QueryTemperatureThresholds,
@@ -1050,13 +1053,17 @@ pub struct DisplayInfo {
     pub wireless: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PstateClockRange {
     pub pstate: nvml_wrapper::enum_wrappers::device::PerformanceState,
     pub min_core_mhz: u32,
     pub max_core_mhz: u32,
     pub min_memory_mhz: u32,
     pub max_memory_mhz: u32,
+    pub core_clock_supported: bool,
+    pub memory_clock_supported: bool,
+    pub core_clock_error: Option<String>,
+    pub memory_clock_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1134,6 +1141,19 @@ pub struct ThrottleReason {
     pub active: bool,
 }
 
+/// Full throttle-reason snapshot: decoded named reasons plus the raw NVML
+/// event-reason mask and provenance (modern 11-bit API or legacy 9-bit
+/// fallback). `unknown_active_bits` contains any active bits outside the mask
+/// decoded by the selected API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThrottleStatus {
+    pub reasons: Vec<ThrottleReason>,
+    pub active_mask: u64,
+    pub source: &'static str,
+    pub unknown_active_bits: u64,
+    pub fallback_reason: Option<String>,
+}
+
 /// One NVML performance-policy violation entry.
 ///
 /// `violation_time_ns` is the cumulative time the GPU has spent in this
@@ -1143,6 +1163,8 @@ pub struct ThrottleReason {
 pub struct ViolationEntry {
     pub name: String,
     pub violation_time_ns: u64,
+    /// Root NVML error when this policy's violation counter query failed.
+    pub error: Option<String>,
 }
 
 /// Aggregated NVML violation status across all performance policies.
@@ -1292,6 +1314,9 @@ mod operation_kind_write_tests {
         QueryGpuInfo,
         QueryGpuSettings,
         QueryGpuStatus,
+        QueryNvapiArchInfo,
+        QueryNvapiCounterMeasureBlocked,
+        QueryNvapiFreqsEnumBlocked,
         QueryPowerLimits,
         SetPowerLimit,
         QueryTemperatureThresholds,
@@ -1575,6 +1600,9 @@ mod operation_kind_write_tests {
             QueryGpuInfo => "QueryGpuInfo",
             QueryGpuSettings => "QueryGpuSettings",
             QueryGpuStatus => "QueryGpuStatus",
+            QueryNvapiArchInfo => "QueryNvapiArchInfo",
+            QueryNvapiCounterMeasureBlocked => "QueryNvapiCounterMeasureBlocked",
+            QueryNvapiFreqsEnumBlocked => "QueryNvapiFreqsEnumBlocked",
             QueryPowerLimits => "QueryPowerLimits",
             SetPowerLimit => "SetPowerLimit",
             QueryTemperatureThresholds => "QueryTemperatureThresholds",
@@ -1754,7 +1782,7 @@ mod operation_kind_write_tests {
 
     #[test]
     fn is_nvapi_write_is_exhaustive_and_complete() {
-        assert_eq!(ALL.len(), 177, "update ALL when OperationKind grows");
+        assert_eq!(ALL.len(), 180, "update ALL when OperationKind grows");
         assert_eq!(WRITES.len(), 97);
         for &k in ALL {
             assert_eq!(

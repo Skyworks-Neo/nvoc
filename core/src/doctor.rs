@@ -26,6 +26,10 @@
 //! keep their `(mVolt+)` suffix so a disagreement with its compat report on
 //! the same machine is easy to spot.
 
+use crate::doctor_baselines::{
+    DEGRADED_GET_UUID_ID, DoctorBaseline, LINUX_580_LEGACY_EXTRA, baseline_for,
+    is_absent_on_linux_580,
+};
 use crate::doctor_matrix::MATRIX;
 use std::collections::BTreeSet;
 
@@ -136,6 +140,36 @@ pub fn expected_resolution(
     }
 }
 
+/// Baseline-aware expectation used internally by the report summary. On the
+/// Linux 580 baseline the 49 620-matrix rows absent from the 580 shim are
+/// optional (48 newer surface rows + the degraded GetUUID gap) while the 543
+/// shared rows remain required and the 96 LinuxAbsent rows remain absent.
+/// Linux 610/unmatched baselines have no per-ID manifest, so every row is
+/// optional and the report fails closed through the baseline status instead
+/// of fabricating 620 drift.
+fn expected_resolution_for_baseline(
+    id: u32,
+    classification: NvapiInterfaceClass,
+    platform: DoctorPlatform,
+    baseline: DoctorBaseline,
+) -> NvapiExpectedResolution {
+    match baseline {
+        DoctorBaseline::Linux580 => {
+            if is_absent_on_linux_580(id) {
+                NvapiExpectedResolution::Optional
+            } else {
+                expected_resolution(id, classification, platform)
+            }
+        }
+        DoctorBaseline::Linux620 | DoctorBaseline::Windows => {
+            expected_resolution(id, classification, platform)
+        }
+        DoctorBaseline::Linux610Unverified | DoctorBaseline::Unmatched => {
+            NvapiExpectedResolution::Optional
+        }
+    }
+}
+
 /// Classification of one interface in the complete doctor matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NvapiInterfaceClass {
@@ -233,6 +267,27 @@ pub struct NvapiDoctorMatrixSummary {
     /// IDs expected absent on the active platform that resolved — new/changed
     /// driver surface (Linux: `LinuxAbsent` rows; Windows: Linux-only IDs).
     pub unexpected_present: Vec<&'static str>,
+    /// Selected driver-version baseline for this summary.
+    pub matrix_baseline: DoctorBaseline,
+    /// Total baseline-required IDs (`shim_total + legacy_extra_expected`):
+    /// 547 on Linux 580 (543 shared matrix + 4 legacy), 592 on Linux 620,
+    /// 589 on Windows; 0 when no baseline is matched.
+    pub baseline_expected: usize,
+    /// Baseline-required IDs that resolved (547 / 592 / 589 when healthy;
+    /// 0 when no baseline is matched).
+    pub baseline_resolved: usize,
+    /// 620-matrix rows absent from the Linux 580 shim (48 informational
+    /// Unwrapped IDs; excludes `NvAPI_GPU_GetUUID`, reported as degraded).
+    pub newer_surface_missing: Vec<&'static str>,
+    /// Known degraded 580 surface gaps: `NvAPI_GPU_GetUUID` by default.
+    pub degraded_missing: Vec<&'static str>,
+    /// Legacy 580-only IDs expected to resolve (4 on Linux 580; 0 on 620 /
+    /// Windows / unknown baselines).
+    pub legacy_extra_expected: usize,
+    /// Legacy 580-only IDs that resolved (informational on 620 / Windows).
+    pub legacy_extra_resolved: usize,
+    /// Expected legacy 580-only IDs that did NOT resolve (Linux 580 drift).
+    pub legacy_extra_missing: Vec<&'static str>,
 }
 
 /// Full doctor report: interface generation + curated summary + full matrix.
@@ -293,10 +348,11 @@ impl NvapiDoctorReport {
     /// on Windows it ignores curated Linux-only entries and Linux-absent
     /// optional rows).
     pub fn expected_missing(&self) -> Vec<&'static str> {
+        let baseline = self.matrix_summary.matrix_baseline;
         self.entries
             .iter()
             .filter(|e| {
-                expected_resolution(e.id, e.classification, self.platform)
+                expected_resolution_for_baseline(e.id, e.classification, self.platform, baseline)
                     == NvapiExpectedResolution::Present
                     && !e.resolved
             })
@@ -307,9 +363,10 @@ impl NvapiDoctorReport {
     /// True when every matrix entry expected on the active platform resolved
     /// (expected-absent/optional entries are allowed to be null). Drift where
     /// an expected-absent ID resolved is reported separately by
-    /// [`Self::matrix_drift`].
+    /// [`Self::matrix_drift`]. Unverified/unmatched baselines fail closed.
     pub fn all_expected_resolved(&self) -> bool {
-        self.matrix_summary.unexpected_missing.is_empty()
+        self.matrix_summary.matrix_baseline.is_matched()
+            && self.matrix_summary.unexpected_missing.is_empty()
     }
 
     /// True when the live QI table deviates from the platform-aware matrix
@@ -611,9 +668,12 @@ fn matrix_entry_by_id(
 fn summarize_matrix(
     matrix: &[NvapiDoctorMatrixEntry],
     platform: DoctorPlatform,
+    baseline: DoctorBaseline,
+    legacy_resolved: &[(&'static str, bool)],
 ) -> NvapiDoctorMatrixSummary {
     let mut summary = NvapiDoctorMatrixSummary {
         total: matrix.len(),
+        matrix_baseline: baseline,
         ..Default::default()
     };
     for entry in matrix {
@@ -628,11 +688,12 @@ fn summarize_matrix(
                 summary.linux_absent_resolved += 1;
             }
         }
-        match expected_resolution(entry.id, entry.classification, platform) {
+        match expected_resolution_for_baseline(entry.id, entry.classification, platform, baseline) {
             NvapiExpectedResolution::Present => {
                 summary.shim_total += 1;
                 if entry.resolved {
                     summary.shim_resolved += 1;
+                    summary.baseline_resolved += 1;
                 } else {
                     summary.unexpected_missing.push(entry.name);
                 }
@@ -642,8 +703,33 @@ fn summarize_matrix(
                     summary.unexpected_present.push(entry.name);
                 }
             }
-            NvapiExpectedResolution::Optional => {}
+            NvapiExpectedResolution::Optional => {
+                if baseline.is_linux_580() && is_absent_on_linux_580(entry.id) && !entry.resolved {
+                    if entry.id == DEGRADED_GET_UUID_ID {
+                        summary.degraded_missing.push(entry.name);
+                    } else {
+                        summary.newer_surface_missing.push(entry.name);
+                    }
+                }
+            }
         }
+    }
+    for &(name, resolved) in legacy_resolved {
+        if resolved {
+            summary.legacy_extra_resolved += 1;
+        }
+        if baseline.is_linux_580() {
+            summary.legacy_extra_expected += 1;
+            if resolved {
+                summary.baseline_resolved += 1;
+            } else {
+                summary.legacy_extra_missing.push(name);
+                summary.unexpected_missing.push(name);
+            }
+        }
+    }
+    if baseline.is_matched() {
+        summary.baseline_expected = summary.shim_total + summary.legacy_extra_expected;
     }
     summary
 }
@@ -663,6 +749,20 @@ fn build_report(
 fn build_report_for_platform(
     resolution: InterfaceVersionResolution,
     platform: DoctorPlatform,
+    resolve: impl FnMut(u32) -> bool,
+) -> NvapiDoctorReport {
+    let baseline = baseline_for(
+        platform,
+        resolution.driver_version.as_deref(),
+        resolution.build_branch.as_deref(),
+    );
+    build_report_for_platform_with_baseline(resolution, platform, baseline, resolve)
+}
+
+fn build_report_for_platform_with_baseline(
+    resolution: InterfaceVersionResolution,
+    platform: DoctorPlatform,
+    baseline: DoctorBaseline,
     mut resolve: impl FnMut(u32) -> bool,
 ) -> NvapiDoctorReport {
     let matrix: Vec<NvapiDoctorMatrixEntry> = MATRIX
@@ -701,7 +801,11 @@ fn build_report_for_platform(
             }
         })
         .collect();
-    let matrix_summary = summarize_matrix(&matrix, platform);
+    let legacy_resolved: Vec<(&'static str, bool)> = LINUX_580_LEGACY_EXTRA
+        .iter()
+        .map(|&(name, id)| (name, resolve(id)))
+        .collect();
+    let matrix_summary = summarize_matrix(&matrix, platform, baseline, &legacy_resolved);
     NvapiDoctorReport {
         interface_version: resolution.interface_version,
         interface_version_source: resolution.interface_version_source,
@@ -881,13 +985,18 @@ mod tests {
 
     #[test]
     fn report_all_expected_resolved_when_linux620_matrix_matches_live() {
-        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Linux, |id| {
-            MATRIX
-                .binary_search_by_key(&id, |row| row.1)
-                .ok()
-                .map(|i| MATRIX[i].3.expected_on_linux620())
-                .unwrap_or(false)
-        });
+        let report = build_report_for_platform_with_baseline(
+            test_resolution(),
+            DoctorPlatform::Linux,
+            DoctorBaseline::Linux620,
+            |id| {
+                MATRIX
+                    .binary_search_by_key(&id, |row| row.1)
+                    .ok()
+                    .map(|i| MATRIX[i].3.expected_on_linux620())
+                    .unwrap_or(false)
+            },
+        );
         assert_eq!(report.platform, DoctorPlatform::Linux);
         assert!(!report.matrix_drift());
         assert!(report.all_expected_resolved());
@@ -895,6 +1004,15 @@ mod tests {
         assert_eq!(report.matrix_summary.resolved, 592);
         assert_eq!(report.matrix_summary.shim_total, 592);
         assert_eq!(report.matrix_summary.shim_resolved, 592);
+        assert_eq!(
+            report.matrix_summary.matrix_baseline,
+            DoctorBaseline::Linux620
+        );
+        assert_eq!(report.matrix_summary.baseline_expected, 592);
+        assert_eq!(report.matrix_summary.baseline_resolved, 592);
+        assert_eq!(report.matrix_summary.legacy_extra_expected, 0);
+        assert!(report.matrix_summary.newer_surface_missing.is_empty());
+        assert!(report.matrix_summary.degraded_missing.is_empty());
         assert_eq!(report.matrix_summary.wrapped, 192);
         assert_eq!(report.matrix_summary.unwrapped, 400);
         assert_eq!(report.matrix_summary.linux_absent, 96);
@@ -934,12 +1052,17 @@ mod tests {
         // resolve too (94 observed; simulate all 96 to prove Linux-absent
         // resolution never registers as Windows drift).
         let linux_only = INTERFACE_VERSION_EX_ID;
-        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
-            if is_linux_only_interface(id) {
-                return false;
-            }
-            MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
-        });
+        let report = build_report_for_platform_with_baseline(
+            test_resolution(),
+            DoctorPlatform::Windows,
+            DoctorBaseline::Windows,
+            |id| {
+                if is_linux_only_interface(id) {
+                    return false;
+                }
+                MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
+            },
+        );
         assert_eq!(report.platform, DoctorPlatform::Windows);
         assert!(!report.matrix_drift());
         assert!(report.all_expected_resolved());
@@ -947,6 +1070,13 @@ mod tests {
         // 2 matrix-only).
         assert_eq!(report.matrix_summary.shim_total, 589);
         assert_eq!(report.matrix_summary.shim_resolved, 589);
+        assert_eq!(
+            report.matrix_summary.matrix_baseline,
+            DoctorBaseline::Windows
+        );
+        assert_eq!(report.matrix_summary.baseline_expected, 589);
+        assert_eq!(report.matrix_summary.baseline_resolved, 589);
+        assert_eq!(report.matrix_summary.legacy_extra_expected, 0);
         assert_eq!(report.matrix_summary.linux_absent_resolved, 96);
         assert!(report.matrix_summary.unexpected_missing.is_empty());
         assert!(report.matrix_summary.unexpected_present.is_empty());
@@ -966,12 +1096,17 @@ mod tests {
         assert!(!row.resolved);
 
         // A real expected interface missing on Windows is still drift.
-        let drift = build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
-            if is_linux_only_interface(id) || id == 0xC5DD_F56E {
-                return false;
-            }
-            MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
-        });
+        let drift = build_report_for_platform_with_baseline(
+            test_resolution(),
+            DoctorPlatform::Windows,
+            DoctorBaseline::Windows,
+            |id| {
+                if is_linux_only_interface(id) || id == 0xC5DD_F56E {
+                    return false;
+                }
+                MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
+            },
+        );
         assert!(drift.matrix_drift());
         assert_eq!(
             drift.matrix_summary.unexpected_missing,
@@ -983,10 +1118,12 @@ mod tests {
         );
 
         // A Linux-only ID resolving on Windows is unexpected surface change.
-        let present_linux_only =
-            build_report_for_platform(test_resolution(), DoctorPlatform::Windows, |id| {
-                MATRIX.binary_search_by_key(&id, |row| row.1).is_ok()
-            });
+        let present_linux_only = build_report_for_platform_with_baseline(
+            test_resolution(),
+            DoctorPlatform::Windows,
+            DoctorBaseline::Windows,
+            |id| MATRIX.binary_search_by_key(&id, |row| row.1).is_ok(),
+        );
         assert!(present_linux_only.matrix_drift());
         assert_eq!(
             present_linux_only.matrix_summary.unexpected_present,
@@ -1055,19 +1192,24 @@ mod tests {
     fn report_flags_unexpected_missing_and_newly_present_interfaces() {
         let vanished_shim_id = 0xC5DD_F56E; // NvAPI_GPU_GetPstates20Private (Wrapped)
         let newly_present_id = INTERFACE_VERSION_STRING_ID; // LinuxAbsent
-        let report = build_report_for_platform(test_resolution(), DoctorPlatform::Linux, |id| {
-            if id == vanished_shim_id {
-                return false;
-            }
-            if id == newly_present_id {
-                return true;
-            }
-            MATRIX
-                .binary_search_by_key(&id, |row| row.1)
-                .ok()
-                .map(|i| MATRIX[i].3.expected_on_linux620())
-                .unwrap_or(false)
-        });
+        let report = build_report_for_platform_with_baseline(
+            test_resolution(),
+            DoctorPlatform::Linux,
+            DoctorBaseline::Linux620,
+            |id| {
+                if id == vanished_shim_id {
+                    return false;
+                }
+                if id == newly_present_id {
+                    return true;
+                }
+                MATRIX
+                    .binary_search_by_key(&id, |row| row.1)
+                    .ok()
+                    .map(|i| MATRIX[i].3.expected_on_linux620())
+                    .unwrap_or(false)
+            },
+        );
         assert!(report.matrix_drift());
         assert!(!report.all_expected_resolved());
         assert_eq!(
@@ -1080,6 +1222,7 @@ mod tests {
         );
         assert_eq!(report.matrix_summary.resolved, 592);
         assert_eq!(report.matrix_summary.linux_absent_resolved, 1);
+        assert_eq!(report.matrix_summary.baseline_resolved, 591);
         // Curated computed expected-missing also catches the vanished ID.
         assert_eq!(
             report.expected_missing(),
@@ -1158,5 +1301,252 @@ mod tests {
         assert_eq!(res.interface_version, None);
         let err = res.load_error.expect("empty fallback must be explained");
         assert!(err.contains("empty version strings"));
+    }
+
+    fn resolution_with_driver(driver_version: Option<&str>) -> InterfaceVersionResolution {
+        InterfaceVersionResolution {
+            interface_version: Some("test-version".to_string()),
+            interface_version_source: Some("NvAPI_SYS_GetDriverAndBranchVersionEx"),
+            interface_version_warning: None,
+            driver_version: driver_version.map(str::to_string),
+            build_branch: None,
+            load_error: None,
+        }
+    }
+
+    fn linux_580_resolver(id: u32) -> bool {
+        use crate::doctor_baselines::is_absent_on_linux_580;
+        if LINUX_580_LEGACY_EXTRA
+            .iter()
+            .any(|&(_, legacy_id)| legacy_id == id)
+        {
+            return true;
+        }
+        let Some(row) = MATRIX
+            .binary_search_by_key(&id, |row| row.1)
+            .ok()
+            .map(|index| MATRIX[index])
+        else {
+            return false;
+        };
+        if is_absent_on_linux_580(id) {
+            return false;
+        }
+        !matches!(row.3, NvapiInterfaceClass::LinuxAbsent)
+    }
+
+    #[test]
+    fn report_linux580_baseline_matches_static_580_surface() {
+        let resolution = resolve_interface_version(
+            Err("NVAPI_GetInterfaceVersionString unavailable".to_string()),
+            || Ok(("580.173.02".to_string(), "r582_69".to_string())),
+        );
+        let report =
+            build_report_for_platform(resolution, DoctorPlatform::Linux, linux_580_resolver);
+        assert_eq!(report.platform, DoctorPlatform::Linux);
+        assert_eq!(
+            report.matrix_summary.matrix_baseline,
+            DoctorBaseline::Linux580
+        );
+        assert_eq!(report.matrix_summary.matrix_baseline.status(), "matched");
+        assert_eq!(report.matrix_summary.total, 688);
+        assert_eq!(report.matrix_summary.resolved, 543);
+        assert_eq!(report.matrix_summary.wrapped, 192);
+        assert_eq!(report.matrix_summary.unwrapped, 400);
+        assert_eq!(report.matrix_summary.linux_absent, 96);
+        assert_eq!(report.matrix_summary.shim_total, 543);
+        assert_eq!(report.matrix_summary.shim_resolved, 543);
+        assert_eq!(report.matrix_summary.linux_absent_resolved, 0);
+        assert_eq!(report.matrix_summary.baseline_expected, 547);
+        assert_eq!(report.matrix_summary.baseline_resolved, 547);
+        assert_eq!(report.matrix_summary.legacy_extra_expected, 4);
+        assert_eq!(report.matrix_summary.legacy_extra_resolved, 4);
+        assert!(report.matrix_summary.legacy_extra_missing.is_empty());
+        assert_eq!(
+            report.matrix_summary.degraded_missing,
+            vec!["NvAPI_GPU_GetUUID"]
+        );
+        assert_eq!(report.matrix_summary.newer_surface_missing.len(), 48);
+        assert!(
+            !report
+                .matrix_summary
+                .newer_surface_missing
+                .contains(&"NvAPI_GPU_GetUUID")
+        );
+        assert!(
+            report
+                .matrix_summary
+                .newer_surface_missing
+                .contains(&"NvAPI_Diag_GetDiagnosticData")
+        );
+        assert!(report.matrix_summary.unexpected_missing.is_empty());
+        assert!(report.matrix_summary.unexpected_present.is_empty());
+        assert!(!report.matrix_drift());
+        assert!(report.all_expected_resolved());
+        assert!(report.expected_missing().is_empty());
+        assert_eq!(report.matrix_missing().len(), 145);
+        assert!(!report.all_resolved());
+        assert_eq!(
+            report.interface_version.as_deref(),
+            Some("r582_69 (driver 580.173.02)")
+        );
+        assert_eq!(report.driver_version.as_deref(), Some("580.173.02"));
+        assert_eq!(report.build_branch.as_deref(), Some("r582_69"));
+    }
+
+    #[test]
+    fn report_linux580_baseline_detects_real_drift_but_tolerates_newer_surface() {
+        let base_resolver = linux_580_resolver;
+        // One required shared matrix row missing (NvAPI_Initialize, Wrapped).
+        let missing_shared = build_report_for_platform(
+            resolution_with_driver(Some("580.173.02")),
+            DoctorPlatform::Linux,
+            |id| {
+                if id == 0x0150_E828 {
+                    return false;
+                }
+                base_resolver(id)
+            },
+        );
+        assert!(missing_shared.matrix_drift());
+        assert!(!missing_shared.all_expected_resolved());
+        assert_eq!(
+            missing_shared.matrix_summary.unexpected_missing,
+            vec!["NvAPI_Initialize"]
+        );
+        assert_eq!(missing_shared.expected_missing(), vec!["NvAPI_Initialize"]);
+        assert_eq!(missing_shared.matrix_summary.baseline_resolved, 546);
+        assert_eq!(missing_shared.matrix_summary.shim_resolved, 542);
+
+        // One required legacy extra missing.
+        let missing_legacy = build_report_for_platform(
+            resolution_with_driver(Some("580.173.02")),
+            DoctorPlatform::Linux,
+            |id| {
+                if id == 0x49D7_9D13 {
+                    return false;
+                }
+                base_resolver(id)
+            },
+        );
+        assert!(missing_legacy.matrix_drift());
+        assert!(!missing_legacy.all_expected_resolved());
+        assert_eq!(
+            missing_legacy.matrix_summary.unexpected_missing,
+            vec!["NvAPI_Unnamed_49D79D13"]
+        );
+        assert_eq!(
+            missing_legacy.matrix_summary.legacy_extra_missing,
+            vec!["NvAPI_Unnamed_49D79D13"]
+        );
+        assert_eq!(missing_legacy.matrix_summary.legacy_extra_expected, 4);
+        assert_eq!(missing_legacy.matrix_summary.legacy_extra_resolved, 3);
+        assert_eq!(missing_legacy.matrix_summary.baseline_resolved, 546);
+
+        // LinuxAbsent row unexpectedly present on 580 is drift.
+        let unexpected_present = build_report_for_platform(
+            resolution_with_driver(Some("580.173.02")),
+            DoctorPlatform::Linux,
+            |id| {
+                if id == INTERFACE_VERSION_STRING_ID {
+                    return true;
+                }
+                base_resolver(id)
+            },
+        );
+        assert!(unexpected_present.matrix_drift());
+        assert_eq!(
+            unexpected_present.matrix_summary.unexpected_present,
+            vec!["NvAPI_GetInterfaceVersionString"]
+        );
+        assert_eq!(unexpected_present.matrix_summary.resolved, 544);
+        assert_eq!(unexpected_present.matrix_summary.baseline_resolved, 547);
+
+        // A backported GetUUID or newer Unwrapped row is informational, not drift.
+        let backported = build_report_for_platform(
+            resolution_with_driver(Some("580.173.02")),
+            DoctorPlatform::Linux,
+            |id| {
+                if id == DEGRADED_GET_UUID_ID || id == 0x3C2E_04E9 {
+                    return true;
+                }
+                base_resolver(id)
+            },
+        );
+        assert!(!backported.matrix_drift());
+        assert!(backported.all_expected_resolved());
+        assert!(backported.matrix_summary.degraded_missing.is_empty());
+        assert_eq!(backported.matrix_summary.newer_surface_missing.len(), 47);
+        assert_eq!(backported.matrix_summary.resolved, 545);
+        assert_eq!(backported.matrix_summary.baseline_resolved, 547);
+    }
+
+    #[test]
+    fn report_unverified_and_unmatched_baselines_fail_closed_without_fake_drift() {
+        for (driver, expected_baseline, expected_status) in [
+            (
+                Some("610.74.01"),
+                DoctorBaseline::Linux610Unverified,
+                "unverified",
+            ),
+            (Some("590.10.01"), DoctorBaseline::Unmatched, "unmatched"),
+            (None, DoctorBaseline::Unmatched, "unmatched"),
+        ] {
+            let report = build_report_for_platform(
+                resolution_with_driver(driver),
+                DoctorPlatform::Linux,
+                |id| {
+                    MATRIX
+                        .binary_search_by_key(&id, |row| row.1)
+                        .ok()
+                        .map(|index| MATRIX[index].3.expected_on_linux620())
+                        .unwrap_or(false)
+                },
+            );
+            let summary = &report.matrix_summary;
+            assert_eq!(summary.matrix_baseline, expected_baseline, "{driver:?}");
+            assert_eq!(summary.matrix_baseline.status(), expected_status);
+            assert!(!summary.matrix_baseline.is_matched());
+            assert!(!report.all_expected_resolved());
+            assert!(!report.matrix_drift());
+            assert!(summary.unexpected_missing.is_empty());
+            assert!(summary.unexpected_present.is_empty());
+            assert_eq!(summary.baseline_expected, 0);
+            assert_eq!(summary.baseline_resolved, 0);
+            assert!(summary.newer_surface_missing.is_empty());
+            assert!(summary.degraded_missing.is_empty());
+            assert_eq!(summary.legacy_extra_expected, 0);
+            assert!(summary.legacy_extra_missing.is_empty());
+            assert_eq!(summary.resolved, 592);
+            assert!(report.expected_missing().is_empty());
+        }
+    }
+
+    #[test]
+    fn static_580_lists_match_matrix_classification() {
+        use crate::doctor_baselines::{LINUX_580_ABSENT_FROM_620, LINUX_580_LEGACY_EXTRA};
+        let mut unwrapped = 0usize;
+        let mut wrapped = 0usize;
+        for &id in LINUX_580_ABSENT_FROM_620 {
+            let row = MATRIX
+                .binary_search_by_key(&id, |row| row.1)
+                .ok()
+                .map(|index| &MATRIX[index])
+                .unwrap_or_else(|| panic!("580-absent ID {id:#010X} missing from MATRIX"));
+            match row.3 {
+                NvapiInterfaceClass::Unwrapped => unwrapped += 1,
+                NvapiInterfaceClass::Wrapped => wrapped += 1,
+                NvapiInterfaceClass::LinuxAbsent => panic!("unexpected LinuxAbsent {id:#010X}"),
+            }
+        }
+        assert_eq!(unwrapped, 48);
+        assert_eq!(wrapped, 1);
+        assert_eq!(wrapped + unwrapped, LINUX_580_ABSENT_FROM_620.len());
+        for &(_, id) in LINUX_580_LEGACY_EXTRA {
+            assert!(
+                MATRIX.binary_search_by_key(&id, |row| row.1).is_err(),
+                "legacy 580 ID {id:#010X} must not be in the 620 MATRIX"
+            );
+        }
     }
 }

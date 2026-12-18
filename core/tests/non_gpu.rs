@@ -191,6 +191,8 @@ fn gpu_type_detection() {
         ("NVIDIA RTX A6000", "GA102", GpuType::WorkstationAmpere),
         ("NVIDIA L40", "AD102", GpuType::ServerLovelace),
         ("NVIDIA H100", "GH100", GpuType::ServerHopper),
+        ("NVIDIA H100 80GB HBM3", "", GpuType::ServerHopper),
+        ("NVIDIA H200", "", GpuType::ServerHopper),
         ("NVIDIA Tesla V100", "GV100", GpuType::ServerVolta),
         ("NVIDIA GeForce GTX 1080", "GP104", GpuType::Desktop10Series),
         (
@@ -271,6 +273,7 @@ fn gpu_type_xbar_support() {
         GpuType::WorkstationAmpere,
         GpuType::WorkstationTuring,
         GpuType::ServerBlackwell,
+        GpuType::ServerHopper,
         GpuType::ServerLovelace,
         GpuType::ServerAmpere,
         GpuType::ServerTuringTesla,

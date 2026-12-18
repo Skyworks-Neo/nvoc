@@ -61,3 +61,29 @@ def test_submit_query_serializes_jobs_and_survives_failures() -> None:
     service.submit_query(fail)
     service.submit_query(recovered.set)
     assert recovered.wait(timeout=1)
+
+
+def test_private_freq_status_blocked_arch_does_not_fabricate_live_point() -> None:
+    class BlockedArchNative:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def query_private_freq_domain_status(self, gpu, domain_bit):
+            self.calls.append(("direct", gpu, domain_bit))
+            return {"supported": False, "domain_bit": domain_bit}
+
+        def query_clk_domain_freq(self, gpu, domain_bit):
+            self.calls.append(("counter", gpu, domain_bit))
+            return {"supported": False, "domain_bit": domain_bit}
+
+        def force_wake(self, _gpu):
+            return True
+
+    service = NativeService(Path.cwd())
+    fake = BlockedArchNative()
+    service._native = fake
+    result = service.query_private_freq_domain_status("0x0000", 1)
+    assert result == {"supported": False, "domain_bit": 1}
+    assert "freq_khz" not in result
+    assert "counter_fallback" not in result
+    assert fake.calls == [("direct", "0x0000", 1), ("counter", "0x0000", 1)]

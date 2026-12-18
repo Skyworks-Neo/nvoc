@@ -4,8 +4,125 @@ use super::target::GpuId;
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Api, PcieUtilCounter, PerformanceState};
 use nvml_wrapper::enums::device::FanControlPolicy;
+use nvml_wrapper::error::NvmlError;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-pub type NvmlPStateClockRange = (PerformanceState, u32, u32, u32, u32);
+/// One P-State's core/memory clock bounds plus per-domain availability.
+///
+/// NVML reports some clock domains as unsupported on unified-memory SoCs,
+/// server parts, or legacy drivers. Keeping the numeric fields at 0 while
+/// recording `*_supported`/`*_error` lets the CLI preserve the root NVML
+/// status instead of fabricating a plausible-looking 0/0 range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvmlPStateClockRange {
+    pub pstate: PerformanceState,
+    pub min_core_mhz: u32,
+    pub max_core_mhz: u32,
+    pub min_memory_mhz: u32,
+    pub max_memory_mhz: u32,
+    pub core_clock_supported: bool,
+    pub memory_clock_supported: bool,
+    pub core_clock_error: Option<String>,
+    pub memory_clock_error: Option<String>,
+}
+
+fn nvml_error_is_capability_refusal(err: &NvmlError) -> bool {
+    matches!(
+        err,
+        NvmlError::NotSupported
+            | NvmlError::FunctionNotFound
+            | NvmlError::FailedToLoadSymbol(_)
+            | NvmlError::VgpuEccNotSupported
+            | NvmlError::InvalidArg
+    )
+}
+
+fn format_nvml_error_text(context: &str, err: &NvmlError) -> String {
+    format!("{context}: {err:?} ({err})")
+}
+
+/// Map an NVML error to the core error type. Capability refusals become
+/// `Error::Unsupported` so callers can report a structured `supported:false`
+/// refusal; all other failures remain hard errors with the root variant.
+fn format_nvml_error(context: &str, err: &NvmlError) -> Error {
+    if nvml_error_is_capability_refusal(err) {
+        Error::Unsupported(format_nvml_error_text(context, err))
+    } else {
+        Error::Custom(format_nvml_error_text(context, err))
+    }
+}
+
+struct RawNvmlLibrary(libloading::Library);
+// SAFETY: libloading owns the dlopen handle; NVML symbol calls are
+// internally synchronized by the driver. We only cache the handle.
+unsafe impl Send for RawNvmlLibrary {}
+unsafe impl Sync for RawNvmlLibrary {}
+
+fn raw_nvml_library_path() -> PathBuf {
+    if let Some(value) = std::env::var_os(crate::dll_path::NVML_PATH_ENV) {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() {
+            #[cfg(unix)]
+            if path.is_dir() {
+                return path.join("libnvidia-ml.so.1");
+            }
+            return path;
+        }
+    }
+    #[cfg(unix)]
+    {
+        PathBuf::from("libnvidia-ml.so.1")
+    }
+    #[cfg(windows)]
+    {
+        crate::dll_path::resolved_nvml_path().unwrap_or_else(|| PathBuf::from("nvml.dll"))
+    }
+}
+
+fn raw_nvml_library() -> Option<&'static libloading::Library> {
+    static LIB: OnceLock<Option<RawNvmlLibrary>> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = raw_nvml_library_path();
+        // SAFETY: opening the NVML shared library (same path/soname that
+        // nvml-wrapper already loaded); only read-only queries use it.
+        unsafe { libloading::Library::new(&path) }
+            .ok()
+            .map(RawNvmlLibrary)
+    })
+    .as_ref()
+    .map(|raw| &raw.0)
+}
+
+fn raw_clocks_event_reasons(device: *mut c_void) -> Result<u64, Error> {
+    let lib = raw_nvml_library().ok_or_else(|| {
+        Error::Unsupported(format!(
+            "nvmlDeviceGetCurrentClocksEventReasons: raw NVML library {} could not be loaded",
+            raw_nvml_library_path().display()
+        ))
+    })?;
+    type EventReasonsFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
+    let sym: libloading::Symbol<EventReasonsFn> =
+        unsafe { lib.get(b"nvmlDeviceGetCurrentClocksEventReasons\0") }.map_err(|e| {
+            Error::Unsupported(format!(
+                "nvmlDeviceGetCurrentClocksEventReasons symbol unavailable: {e}"
+            ))
+        })?;
+    let mut mask: u64 = 0;
+    // SAFETY: `device` is the live handle owned by the caller's `Nvml`;
+    // `mask` points to a valid stack u64.
+    let rc = unsafe { sym(device, &mut mask) };
+    if rc == 0 {
+        Ok(mask)
+    } else {
+        let err = NvmlError::from(rc);
+        Err(format_nvml_error(
+            "nvmlDeviceGetCurrentClocksEventReasons failed",
+            &err,
+        ))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Private helper: find an NVML device by NVAPI-style GPU ID
@@ -222,14 +339,14 @@ pub fn set_nvml_auto_boost(nvml: &Nvml, gpu_id: u32, enabled: bool) -> Result<()
     let mut device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .set_auto_boosted_clocks(enabled)
-        .map_err(|e| Error::Custom(format!("NVML Set Auto Boost Error: {:?}", e)))
+        .map_err(|e| format_nvml_error("NVML Set Auto Boost Error", &e))
 }
 
 pub fn query_nvml_auto_boost(nvml: &Nvml, gpu_id: u32) -> Result<(bool, bool), Error> {
     let device = find_nvml_device_err(nvml, gpu_id)?;
     let info = device
         .auto_boosted_clocks_enabled()
-        .map_err(|e| Error::Custom(format!("NVML Query Auto Boost Error: {:?}", e)))?;
+        .map_err(|e| format_nvml_error("NVML Query Auto Boost Error", &e))?;
     Ok((info.is_enabled, info.is_enabled_default))
 }
 
@@ -237,7 +354,7 @@ pub fn set_nvml_auto_boost_default(nvml: &Nvml, gpu_id: u32, enabled: bool) -> R
     let mut device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .set_auto_boosted_clocks_default(enabled)
-        .map_err(|e| Error::Custom(format!("NVML Set Auto Boost Default Error: {:?}", e)))
+        .map_err(|e| format_nvml_error("NVML Set Auto Boost Default Error", &e))
 }
 
 pub fn set_nvml_api_restriction(
@@ -249,14 +366,14 @@ pub fn set_nvml_api_restriction(
     let mut device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .set_api_restricted(api_type, restricted)
-        .map_err(|e| Error::Custom(format!("NVML Set API Restriction Error: {:?}", e)))
+        .map_err(|e| format_nvml_error("NVML Set API Restriction Error", &e))
 }
 
 pub fn query_nvml_api_restriction(nvml: &Nvml, gpu_id: u32, api_type: Api) -> Result<bool, Error> {
     let device = find_nvml_device_err(nvml, gpu_id)?;
     device
         .is_api_restricted(api_type)
-        .map_err(|e| Error::Custom(format!("NVML Query API Restriction Error: {:?}", e)))
+        .map_err(|e| format_nvml_error("NVML Query API Restriction Error", &e))
 }
 
 pub fn set_nvml_power_limit(nvml: &Nvml, gpu_id: u32, limit_w: u32) -> Result<(), Error> {
@@ -395,43 +512,121 @@ pub fn get_nvml_temperature_thresholds(
     )
 }
 
-pub fn get_nvml_throttle_reasons(nvml: &Nvml, gpu_id: u32) -> Option<Vec<(&'static str, bool)>> {
-    use nvml_wrapper::bitmasks::device::ThrottleReasons;
-    let device = find_nvml_device(nvml, gpu_id)?;
-    let reasons = device.current_throttle_reasons().ok()?;
-    let names: &[(&str, ThrottleReasons)] = &[
-        ("GPU Idle", ThrottleReasons::GPU_IDLE),
-        (
-            "App Clock Setting",
-            ThrottleReasons::APPLICATIONS_CLOCKS_SETTING,
-        ),
-        ("SW Power Cap", ThrottleReasons::SW_POWER_CAP),
-        ("HW Slowdown", ThrottleReasons::HW_SLOWDOWN),
-        ("Sync Boost", ThrottleReasons::SYNC_BOOST),
-        ("SW Thermal", ThrottleReasons::SW_THERMAL_SLOWDOWN),
-        ("HW Thermal", ThrottleReasons::HW_THERMAL_SLOWDOWN),
-        ("HW Power Brake", ThrottleReasons::HW_POWER_BRAKE_SLOWDOWN),
-        ("Display Clock", ThrottleReasons::DISPLAY_CLOCK_SETTING),
-    ];
-    Some(
-        names
+/// Legacy 9-bit NVML clocks-event-reason mask.
+const THROTTLE_REASON_LEGACY_MASK: u64 = 0x1FF;
+/// Full modern NVML clocks-event-reason mask, including Board Limit (0x200)
+/// and Reliability (0x400) defined by current NVML headers.
+const THROTTLE_REASON_EVENT_MASK: u64 = 0x7FF;
+const THROTTLE_REASON_NAMES: [(&str, u64); 11] = [
+    ("GPU Idle", 0x001),
+    ("App Clock Setting", 0x002),
+    ("SW Power Cap", 0x004),
+    ("HW Slowdown", 0x008),
+    ("Sync Boost", 0x010),
+    ("SW Thermal", 0x020),
+    ("HW Thermal", 0x040),
+    ("HW Power Brake", 0x080),
+    ("Display Clock", 0x100),
+    ("Board Limit", 0x200),
+    ("Reliability", 0x400),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvmlThrottleReport {
+    pub active_mask: u64,
+    pub source: &'static str,
+    pub unknown_active_bits: u64,
+    pub fallback_reason: Option<String>,
+    pub reasons: Vec<(&'static str, bool)>,
+}
+
+fn decode_throttle_reasons(
+    active_mask: u64,
+    include_extended: bool,
+    source: &'static str,
+    fallback_reason: Option<String>,
+) -> NvmlThrottleReport {
+    let known_mask = if include_extended {
+        THROTTLE_REASON_EVENT_MASK
+    } else {
+        THROTTLE_REASON_LEGACY_MASK
+    };
+    let reason_count = if include_extended {
+        THROTTLE_REASON_NAMES.len()
+    } else {
+        9
+    };
+    NvmlThrottleReport {
+        active_mask,
+        source,
+        unknown_active_bits: active_mask & !known_mask,
+        fallback_reason,
+        reasons: THROTTLE_REASON_NAMES
             .iter()
-            .map(|(name, flag)| (*name, reasons.contains(*flag)))
+            .take(reason_count)
+            .map(|(name, flag)| (*name, active_mask & flag != 0))
             .collect(),
-    )
+    }
+}
+
+/// Read the full clocks-event-reason bitmask. Prefer the modern
+/// `nvmlDeviceGetCurrentClocksEventReasons` symbol (which exposes all 11
+/// bits, including Board Limit and Reliability) and fall back to the legacy
+/// 9-bit `nvmlDeviceGetCurrentClocksThrottleReasons` on older libraries.
+pub fn get_nvml_throttle_reasons(nvml: &Nvml, gpu_id: u32) -> Result<NvmlThrottleReport, Error> {
+    let device = find_nvml_device_err(nvml, gpu_id)?;
+    // SAFETY: live NVML device handle from this `Nvml`.
+    let handle = unsafe { device.handle() }.cast::<c_void>();
+    let event_err = match raw_clocks_event_reasons(handle) {
+        Ok(mask) => {
+            return Ok(decode_throttle_reasons(
+                mask,
+                true,
+                "nvmlDeviceGetCurrentClocksEventReasons",
+                None,
+            ));
+        }
+        Err(err) => err,
+    };
+
+    match device.current_throttle_reasons() {
+        Ok(flags) => Ok(decode_throttle_reasons(
+            flags.bits(),
+            false,
+            "nvmlDeviceGetCurrentClocksThrottleReasons",
+            Some(event_err.to_string()),
+        )),
+        Err(legacy_err) => {
+            let legacy = format_nvml_error(
+                "nvmlDeviceGetCurrentClocksThrottleReasons failed",
+                &legacy_err,
+            );
+            match (&event_err, &legacy) {
+                (Error::Unsupported(_), Error::Unsupported(_)) => Err(Error::Unsupported(format!(
+                    "NVML clocks event reasons unavailable: {event_err}; legacy fallback: {legacy}"
+                ))),
+                (Error::Unsupported(_), _) => Err(legacy),
+                (_, Error::Unsupported(_)) => Err(event_err),
+                _ => Err(Error::Custom(format!(
+                    "NVML clocks event reasons failed: {event_err}; legacy fallback: {legacy}"
+                ))),
+            }
+        }
+    }
 }
 
 pub struct ViolationStatus {
     pub violation_time_ns: u64,
     pub reference_time_us: u64,
+    pub error: Option<String>,
 }
 
 pub fn get_nvml_violation_status(
     nvml: &Nvml,
     gpu_id: u32,
-) -> Option<Vec<(&'static str, ViolationStatus)>> {
+) -> Result<Option<Vec<(&'static str, ViolationStatus)>>, Error> {
     use nvml_wrapper::enum_wrappers::device::PerformancePolicy;
-    let device = find_nvml_device(nvml, gpu_id)?;
+    let device = find_nvml_device_err(nvml, gpu_id)?;
     let policies: &[(&str, PerformancePolicy)] = &[
         ("Pwr", PerformancePolicy::Power),
         ("Thrm", PerformancePolicy::Thermal),
@@ -444,40 +639,94 @@ pub fn get_nvml_violation_status(
     ];
     let mut results = Vec::new();
     for (name, policy) in policies {
-        let status = device
-            .violation_status(*policy)
-            .ok()
-            .map(|v| ViolationStatus {
+        let status = match device.violation_status(*policy) {
+            Ok(v) => ViolationStatus {
                 violation_time_ns: v.violation_time,
                 reference_time_us: v.reference_time,
-            })
-            .unwrap_or(ViolationStatus {
+                error: None,
+            },
+            Err(err) => ViolationStatus {
                 violation_time_ns: 0,
                 reference_time_us: 0,
-            });
+                error: Some(format_nvml_error_text(
+                    &format!("NVML violation_status {name}"),
+                    &err,
+                )),
+            },
+        };
         results.push((*name, status));
     }
-    Some(results)
+    Ok(Some(results))
 }
 
 // ---------------------------------------------------------------------------
 // P-State info and clock ranges
 // ---------------------------------------------------------------------------
 
-pub fn get_nvml_pstate_info(nvml: &Nvml, gpu_id: u32) -> Option<Vec<NvmlPStateClockRange>> {
-    let device = find_nvml_device(nvml, gpu_id)?;
-    let pstates = device.supported_performance_states().ok()?;
-    let mut res = Vec::new();
-    for p in pstates {
-        let core_clock = device
-            .min_max_clock_of_pstate(nvml_wrapper::enum_wrappers::device::Clock::Graphics, p)
-            .unwrap_or((0, 0));
-        let mem_clock = device
-            .min_max_clock_of_pstate(nvml_wrapper::enum_wrappers::device::Clock::Memory, p)
-            .unwrap_or((0, 0));
-        res.push((p, core_clock.0, core_clock.1, mem_clock.0, mem_clock.1));
+fn query_pstate_clock_range(
+    device: &nvml_wrapper::Device<'_>,
+    clock: nvml_wrapper::enum_wrappers::device::Clock,
+    pstate: PerformanceState,
+    domain: &str,
+    gpu_id: u32,
+) -> Result<(bool, u32, u32, Option<String>), Error> {
+    match device.min_max_clock_of_pstate(clock, pstate) {
+        Ok((min, max)) => Ok((true, min, max, None)),
+        Err(err) if nvml_error_is_capability_refusal(&err) => Ok((
+            false,
+            0,
+            0,
+            Some(format_nvml_error_text(
+                &format!("NVML P-State {domain} clock range for GPU {gpu_id}"),
+                &err,
+            )),
+        )),
+        Err(err) => Err(format_nvml_error(
+            &format!("NVML P-State {domain} clock range for GPU {gpu_id}"),
+            &err,
+        )),
     }
-    Some(res)
+}
+
+pub fn get_nvml_pstate_info(nvml: &Nvml, gpu_id: u32) -> Result<Vec<NvmlPStateClockRange>, Error> {
+    let device = find_nvml_device_err(nvml, gpu_id)?;
+    let pstates = device.supported_performance_states().map_err(|err| {
+        format_nvml_error(
+            &format!("NVML supported_performance_states for GPU {gpu_id}"),
+            &err,
+        )
+    })?;
+    let mut res = Vec::with_capacity(pstates.len());
+    for p in pstates {
+        let (core_supported, min_core_mhz, max_core_mhz, core_clock_error) =
+            query_pstate_clock_range(
+                &device,
+                nvml_wrapper::enum_wrappers::device::Clock::Graphics,
+                p,
+                "core",
+                gpu_id,
+            )?;
+        let (memory_supported, min_memory_mhz, max_memory_mhz, memory_clock_error) =
+            query_pstate_clock_range(
+                &device,
+                nvml_wrapper::enum_wrappers::device::Clock::Memory,
+                p,
+                "memory",
+                gpu_id,
+            )?;
+        res.push(NvmlPStateClockRange {
+            pstate: p,
+            min_core_mhz,
+            max_core_mhz,
+            min_memory_mhz,
+            max_memory_mhz,
+            core_clock_supported: core_supported,
+            memory_clock_supported: memory_supported,
+            core_clock_error,
+            memory_clock_error,
+        });
+    }
+    Ok(res)
 }
 
 /// Returns supported memory clocks and, for each, the supported graphics clocks.
@@ -485,19 +734,25 @@ pub fn get_nvml_pstate_info(nvml: &Nvml, gpu_id: u32) -> Option<Vec<NvmlPStateCl
 pub fn get_nvml_supported_applications_clocks(
     nvml: &Nvml,
     gpu_id: u32,
-) -> Option<Vec<(u32, Vec<u32>)>> {
-    let device = find_nvml_device(nvml, gpu_id)?;
-    let mut supported = Vec::new();
-    if let Ok(mem_clocks) = device.supported_memory_clocks() {
-        for mc in mem_clocks {
-            if let Ok(gfx_clocks) = device.supported_graphics_clocks(mc) {
-                supported.push((mc, gfx_clocks));
-            } else {
-                supported.push((mc, vec![]));
-            }
-        }
+) -> Result<Vec<(u32, Vec<u32>)>, Error> {
+    let device = find_nvml_device_err(nvml, gpu_id)?;
+    let mem_clocks = device.supported_memory_clocks().map_err(|err| {
+        format_nvml_error(
+            &format!("NVML supported_memory_clocks for GPU {gpu_id}"),
+            &err,
+        )
+    })?;
+    let mut supported = Vec::with_capacity(mem_clocks.len());
+    for mc in mem_clocks {
+        let gfx_clocks = device.supported_graphics_clocks(mc).map_err(|err| {
+            format_nvml_error(
+                &format!("NVML supported_graphics_clocks({mc} MHz) for GPU {gpu_id}"),
+                &err,
+            )
+        })?;
+        supported.push((mc, gfx_clocks));
     }
-    Some(supported)
+    Ok(supported)
 }
 
 // ---------------------------------------------------------------------------
@@ -522,21 +777,32 @@ pub fn get_nvml_fan_speed_current(nvml: &Nvml, gpu_id: u32) -> Option<u32> {
     v1_fan_speed(unsafe { device.handle() }.cast())
 }
 
-pub fn get_nvml_num_fans(nvml: &Nvml, gpu_id: u32) -> Option<u32> {
-    let device = find_nvml_device(nvml, gpu_id)?;
-    if let Ok(count) = device.num_fans() {
-        return Some(count);
+/// Query the number of fans, preserving the root NVML status. Fanless
+/// server GPUs legitimately return `Ok(0)`; an unsupported query surfaces
+/// `Error::Unsupported` instead of collapsing to `None`.
+pub fn get_nvml_num_fans(nvml: &Nvml, gpu_id: u32) -> Result<u32, Error> {
+    let device = find_nvml_device_err(nvml, gpu_id)?;
+    match device.num_fans() {
+        Ok(count) => Ok(count),
+        Err(num_err) => {
+            // Legacy NVML (e.g. R391) lacks `nvmlDeviceGetNumFans` AND the
+            // wrapper's `fan_speed()` binds the `_v2` symbol (also absent
+            // there) — both fail at the symbol level. Fall back to a raw call
+            // of `nvmlDeviceGetFanSpeed` v1, present since the earliest NVML:
+            // index 0 answering means one fan.
+            #[cfg(windows)]
+            {
+                // SAFETY: the handle is a live NVML device obtained from this `Nvml`.
+                if v1_fan_speed(unsafe { device.handle() }.cast()).is_some() {
+                    return Ok(1);
+                }
+            }
+            Err(format_nvml_error(
+                &format!("NVML num_fans for GPU {gpu_id}"),
+                &num_err,
+            ))
+        }
     }
-    // Legacy NVML (e.g. R391) lacks `nvmlDeviceGetNumFans` AND the wrapper's
-    // `fan_speed()` binds the `_v2` symbol (also absent there) — both fail at
-    // the symbol level. Fall back to a raw call of `nvmlDeviceGetFanSpeed` v1,
-    // present since the earliest NVML: index 0 answering means one fan.
-    // SAFETY: the handle is a live NVML device obtained from this `Nvml`.
-    let speed = v1_fan_speed(unsafe { device.handle() }.cast());
-    if speed.is_some() {
-        return Some(1);
-    }
-    None
 }
 
 /// Raw `nvmlDeviceGetFanSpeed` (v1) call against the resolved nvml.dll.
@@ -609,7 +875,7 @@ pub fn set_fan_speed(
             level
         )));
     }
-    if let Some(count) = get_nvml_num_fans(nvml, gpu_id)
+    if let Ok(count) = get_nvml_num_fans(nvml, gpu_id)
         && fan_idx >= count
     {
         return Err(Error::Custom(if count == 0 {
@@ -631,7 +897,7 @@ pub fn set_fan_speed(
 }
 
 pub fn set_default_fan_speed(nvml: &Nvml, gpu_id: u32, fan_idx: u32) -> Result<(), Error> {
-    if let Some(count) = get_nvml_num_fans(nvml, gpu_id)
+    if let Ok(count) = get_nvml_num_fans(nvml, gpu_id)
         && fan_idx >= count
     {
         return Err(Error::Custom(if count == 0 {
@@ -710,8 +976,8 @@ fn nvml_ranges_overlap(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> bool {
 pub(crate) fn build_supported_pstate_list(pstates: &[NvmlPStateClockRange]) -> String {
     pstates
         .iter()
-        .map(|(reported_pstate, _, _, _, _)| {
-            nvml_pstate_to_str(*reported_pstate)
+        .map(|range| {
+            nvml_pstate_to_str(range.pstate)
                 .trim_start_matches('P')
                 .to_string()
         })
@@ -727,7 +993,7 @@ pub(crate) fn find_pstate_entry<'a>(
 ) -> Result<&'a NvmlPStateClockRange, Error> {
     pstates
         .iter()
-        .find(|(reported_pstate, _, _, _, _)| *reported_pstate == target_pstate)
+        .find(|range| range.pstate == target_pstate)
         .ok_or_else(|| {
             Error::Custom(format!(
                 "{} is not reported by NVML for GPU {}. Supported NVML P-States: {}",
@@ -767,12 +1033,7 @@ pub fn set_nvml_pstate_lock(
     first_pstate: PerformanceState,
     second_pstate: PerformanceState,
 ) -> Result<(String, u32, u32, Option<String>), Error> {
-    let pstates = get_nvml_pstate_info(nvml, gpu_id).ok_or_else(|| {
-        Error::Custom(format!(
-            "Failed to query NVML P-State information for GPU {}",
-            gpu_id
-        ))
-    })?;
+    let pstates = get_nvml_pstate_info(nvml, gpu_id)?;
 
     let first_index = nvml_pstate_to_index(first_pstate)?;
     let second_index = nvml_pstate_to_index(second_pstate)?;
@@ -794,8 +1055,8 @@ pub fn set_nvml_pstate_lock(
     let high_perf_entry = find_pstate_entry(&pstates, high_perf_pstate, gpu_id, &supported_list)?;
     let low_perf_entry = find_pstate_entry(&pstates, low_perf_pstate, gpu_id, &supported_list)?;
 
-    let min_target_mem_clock_mhz = low_perf_entry.3;
-    let max_target_mem_clock_mhz = high_perf_entry.4;
+    let min_target_mem_clock_mhz = low_perf_entry.min_memory_mhz;
+    let max_target_mem_clock_mhz = high_perf_entry.max_memory_mhz;
     if min_target_mem_clock_mhz == 0 && max_target_mem_clock_mhz == 0 {
         return Err(Error::Custom(format!(
             "memory P-State clock range is unavailable/zero for {range_label} on GPU {gpu_id} \
@@ -815,13 +1076,18 @@ pub fn set_nvml_pstate_lock(
 
     let overlapping_pstates = pstates
         .iter()
-        .filter(|(_, _, _, min_mem_mhz, max_mem_mhz)| {
-            nvml_ranges_overlap(*min_mem_mhz, *max_mem_mhz, min_lock_mhz, max_lock_mhz)
+        .filter(|range| {
+            nvml_ranges_overlap(
+                range.min_memory_mhz,
+                range.max_memory_mhz,
+                min_lock_mhz,
+                max_lock_mhz,
+            )
         })
-        .map(|(reported_pstate, _, _, _, _)| {
+        .map(|range| {
             (
-                nvml_pstate_to_index(*reported_pstate),
-                nvml_pstate_to_str(*reported_pstate),
+                nvml_pstate_to_index(range.pstate),
+                nvml_pstate_to_str(range.pstate),
             )
         })
         .collect::<Vec<_>>();
@@ -918,11 +1184,62 @@ pub fn reset_nvml_mem_locked_clocks(nvml: &Nvml, gpu_id: u32) -> Result<(), Erro
 #[cfg(test)]
 mod tests {
     use super::milliwatts_to_watts;
+    use super::*;
 
     #[test]
     fn milliwatt_conversion_avoids_f32_rounding_noise() {
         let watts = milliwatts_to_watts(16286);
         assert_eq!(watts, 16.286);
         assert_eq!(serde_json::json!(watts).to_string(), "16.286");
+    }
+
+    #[test]
+    fn decode_throttle_reasons_event_mask_exposes_board_limit_and_reliability() {
+        let report = decode_throttle_reasons(
+            0x400 | 0x004,
+            true,
+            "nvmlDeviceGetCurrentClocksEventReasons",
+            None,
+        );
+        assert_eq!(report.active_mask, 0x404);
+        assert_eq!(report.unknown_active_bits, 0);
+        assert_eq!(report.reasons.len(), 11);
+        assert!(report.reasons.contains(&("Board Limit", false)));
+        assert!(report.reasons.contains(&("Reliability", true)));
+        assert!(report.reasons.contains(&("SW Power Cap", true)));
+        assert!(report.reasons.contains(&("GPU Idle", false)));
+
+        let unknown = decode_throttle_reasons(0x800 | 0x4, true, "event", None);
+        assert_eq!(unknown.unknown_active_bits, 0x800);
+
+        let legacy = decode_throttle_reasons(
+            0x400 | 0x2,
+            false,
+            "nvmlDeviceGetCurrentClocksThrottleReasons",
+            Some("event fallback".to_string()),
+        );
+        assert_eq!(legacy.reasons.len(), 9);
+        assert_eq!(legacy.unknown_active_bits, 0x400);
+        assert!(legacy.reasons.contains(&("App Clock Setting", true)));
+    }
+
+    #[test]
+    fn format_nvml_error_maps_capability_refusals_to_unsupported() {
+        let err = format_nvml_error("NVML num_fans for GPU 1", &NvmlError::NotSupported);
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("not supported"));
+        let err = format_nvml_error(
+            "NVML supported_memory_clocks for GPU 1",
+            &NvmlError::FunctionNotFound,
+        );
+        assert!(matches!(err, Error::Unsupported(_)));
+        let err = format_nvml_error(
+            "NVML num_fans for GPU 1",
+            &NvmlError::FailedToLoadSymbol("missing".to_string()),
+        );
+        assert!(matches!(err, Error::Unsupported(_)));
+        let err = format_nvml_error("NVML probe", &NvmlError::GpuLost);
+        assert!(matches!(err, Error::Custom(_)));
+        assert!(!err.to_string().starts_with("not supported"));
     }
 }

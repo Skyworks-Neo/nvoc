@@ -16,50 +16,51 @@ use nvoc_core::{
     OemOcScanner, OemOcScannerAction, PState, Percentage, PmgrArbiterProbe, QueryApiRestriction,
     QueryAutoBoost, QueryClockOffset, QueryDisplays, QueryDomainVfpPoints, QueryEdid, QueryFanInfo,
     QueryGpuInfo, QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
-    QueryNvapiBarInfo, QueryNvapiBoostLocks, QueryNvapiClkDomainFreqDetail,
+    QueryNvapiArchInfo, QueryNvapiBarInfo, QueryNvapiBoostLocks, QueryNvapiClkDomainFreqDetail,
     QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch, QueryNvapiClkDomainFreqsEnum,
     QueryNvapiClkDomains, QueryNvapiClkVfControl, QueryNvapiClkVfPoints,
     QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps, QueryNvapiCoolerInfo,
-    QueryNvapiCoreVoltageControl, QueryNvapiDNotifier, QueryNvapiFanPolicyInfo,
-    QueryNvapiFramerateLimit, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
-    QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
-    QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
-    QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
-    QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex,
-    QueryNvapiTgpWattRange, QueryNvapiThermalChannels, QueryNvapiThermalInputs,
-    QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings, QueryNvapiThermalSim,
-    QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
-    QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
-    QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
-    QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosMxmVersion,
-    QueryVbiosOemInfo, QueryVbiosOverrideStatus, QueryVbiosSecurityInfo, QueryVbiosStatusString,
-    QueryVbiosVersion, QueryViolationStatus, QueryVoltageBoost, ResetAutoboostStatus,
-    ResetCoolerLevels, ResetFanCurve, ResetFanSpeed, ResetForcePstate, ResetFreqLock,
-    ResetLegacyApplicationFreqLock, ResetLegacyGpcRailOvervoltLimit, ResetNvapiFanControl,
-    ResetNvapiPowerLimits, ResetNvapiSensorLimits, ResetNvapiTgpWatt, ResetNvapiThermalInputs,
-    ResetNvapiThermalPolicyCurve, ResetNvapiVfpPrivate, ResetNvapiVoltRailLimit,
-    ResetPstateGlobalFreqOffset, ResetPublicVftableGpcLock, ResetPublicVftableOffset,
-    ResetSubdomainFreqRatio, ResetVfpFrequencyLock, RestartDisplayDriver, SetApplicationsClocks,
-    SetAutoboostStatus, SetAutoboostSupport, SetBb2Active, SetClockOffset, SetCoolerLevels,
-    SetEdid, SetFanCurve, SetFanRpm, SetFanSpeed, SetFanStop, SetForcePstate, SetGpcVoltLock,
-    SetLegacyClocks, SetLockedClocks, SetNvapiBackgroundOcScanner, SetNvapiClkDomainOffset,
-    SetNvapiCoreVoltageControl, SetNvapiDNotifier, SetNvapiDynamicBoost, SetNvapiEccConfiguration,
-    SetNvapiFramerateLimit, SetNvapiI2cWrite, SetNvapiOverclockedPstates, SetNvapiOvervolt,
-    SetNvapiPStateNative, SetNvapiPerfFreqCap, SetNvapiPerfLevelLock, SetNvapiPmgrVoltageArbiter,
-    SetNvapiPowerChannelValue, SetNvapiPowerCommand, SetNvapiPowerLimits, SetNvapiPstateLock,
-    SetNvapiPstates20PrivateDelta, SetNvapiSensorLimits, SetNvapiTargetTemp, SetNvapiTgpWatt,
-    SetNvapiThermalInput, SetNvapiThermalPolicyCurve, SetNvapiThermalPolicyRemoveTdp,
-    SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfeVarEntry, SetNvapiVfpPointPrivate,
-    SetNvapiVfpRangePerPointPrivate, SetNvapiVfpRangePrivate, SetNvapiVoltRailOffset,
-    SetNvapiVoltRailSlot, SetNvapiVoltRailTarget, SetNvmlAcousticTemp, SetNvmlPstateLock,
-    SetPowerControlRow, SetPowerLimit as SetNvmlPowerLimit, SetPowerMode, SetPstateBaseVoltage,
-    SetPstateClockOffset, SetPublicVftablePointOffset, SetPublicVftableRangeOffset,
-    SetSubdomainFreqRatio, SetTemperatureLimit, SetVbiosDirectPatch, SetVbiosOverride,
-    SetVfpFrequencyLock, SetVfpLockEntries, SetVoltageBoost, SetWm2Active, SetWm2Mode, VfPointType,
-    VfpResetDomain, Wm2AcousticMode, discover_targets, fetch_gpu_type, nvapi_status_name,
-    nvml_pstate_to_str, parse_nvapi_locked_voltage_target, parse_nvml_fan_control_policy,
-    parse_nvml_pstate, query_domain_vf_points_indexed, query_domain_vfp_indices, run,
-    select_targets, set_nvapi_domain_vfp_deltas, sync_memory_pstate_as_p0,
+    QueryNvapiCoreVoltageControl, QueryNvapiCounterMeasureBlocked, QueryNvapiDNotifier,
+    QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit, QueryNvapiFreqsEnumBlocked,
+    QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete, QueryNvapiPStateLevels,
+    QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter, QueryNvapiPowerCeiling,
+    QueryNvapiPowerChannels, QueryNvapiPowerCommand, QueryNvapiPstates20Private,
+    QueryNvapiRatedTdp, QueryNvapiRegisterThermals, QueryNvapiTargetRemoveTdpFlags,
+    QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange,
+    QueryNvapiThermalChannels, QueryNvapiThermalInputs, QueryNvapiThermalPoliciesStatus,
+    QueryNvapiThermalSettings, QueryNvapiThermalSim, QueryNvapiTopRelsRatio, QueryNvapiVfeTables,
+    QueryNvapiVoltDevices, QueryNvapiVoltRails, QueryPowerControl, QueryPowerLimits,
+    QueryPstateBaseVoltage, QueryPstates, QuerySupportedApplicationsClocks, QueryTdpTempLimits,
+    QueryTemperatureThresholds, QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage,
+    QueryVbiosMxmVersion, QueryVbiosOemInfo, QueryVbiosOverrideStatus, QueryVbiosSecurityInfo,
+    QueryVbiosStatusString, QueryVbiosVersion, QueryViolationStatus, QueryVoltageBoost,
+    ResetAutoboostStatus, ResetCoolerLevels, ResetFanCurve, ResetFanSpeed, ResetForcePstate,
+    ResetFreqLock, ResetLegacyApplicationFreqLock, ResetLegacyGpcRailOvervoltLimit,
+    ResetNvapiFanControl, ResetNvapiPowerLimits, ResetNvapiSensorLimits, ResetNvapiTgpWatt,
+    ResetNvapiThermalInputs, ResetNvapiThermalPolicyCurve, ResetNvapiVfpPrivate,
+    ResetNvapiVoltRailLimit, ResetPstateGlobalFreqOffset, ResetPublicVftableGpcLock,
+    ResetPublicVftableOffset, ResetSubdomainFreqRatio, ResetVfpFrequencyLock, RestartDisplayDriver,
+    SetApplicationsClocks, SetAutoboostStatus, SetAutoboostSupport, SetBb2Active, SetClockOffset,
+    SetCoolerLevels, SetEdid, SetFanCurve, SetFanRpm, SetFanSpeed, SetFanStop, SetForcePstate,
+    SetGpcVoltLock, SetLegacyClocks, SetLockedClocks, SetNvapiBackgroundOcScanner,
+    SetNvapiClkDomainOffset, SetNvapiCoreVoltageControl, SetNvapiDNotifier, SetNvapiDynamicBoost,
+    SetNvapiEccConfiguration, SetNvapiFramerateLimit, SetNvapiI2cWrite, SetNvapiOverclockedPstates,
+    SetNvapiOvervolt, SetNvapiPStateNative, SetNvapiPerfFreqCap, SetNvapiPerfLevelLock,
+    SetNvapiPmgrVoltageArbiter, SetNvapiPowerChannelValue, SetNvapiPowerCommand,
+    SetNvapiPowerLimits, SetNvapiPstateLock, SetNvapiPstates20PrivateDelta, SetNvapiSensorLimits,
+    SetNvapiTargetTemp, SetNvapiTgpWatt, SetNvapiThermalInput, SetNvapiThermalPolicyCurve,
+    SetNvapiThermalPolicyRemoveTdp, SetNvapiThermalSim, SetNvapiTopRelsRatio, SetNvapiVfeVarEntry,
+    SetNvapiVfpPointPrivate, SetNvapiVfpRangePerPointPrivate, SetNvapiVfpRangePrivate,
+    SetNvapiVoltRailOffset, SetNvapiVoltRailSlot, SetNvapiVoltRailTarget, SetNvmlAcousticTemp,
+    SetNvmlPstateLock, SetPowerControlRow, SetPowerLimit as SetNvmlPowerLimit, SetPowerMode,
+    SetPstateBaseVoltage, SetPstateClockOffset, SetPublicVftablePointOffset,
+    SetPublicVftableRangeOffset, SetSubdomainFreqRatio, SetTemperatureLimit, SetVbiosDirectPatch,
+    SetVbiosOverride, SetVfpFrequencyLock, SetVfpLockEntries, SetVoltageBoost, SetWm2Active,
+    SetWm2Mode, VfPointType, VfpResetDomain, Wm2AcousticMode, discover_targets, fetch_gpu_type,
+    nvapi_status_name, nvml_pstate_to_str, parse_nvapi_locked_voltage_target,
+    parse_nvml_fan_control_policy, parse_nvml_pstate, query_domain_vf_points_indexed,
+    query_domain_vfp_indices, run, select_targets, set_nvapi_domain_vfp_deltas,
+    sync_memory_pstate_as_p0,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -864,7 +865,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 Command::GetFanInfo,
                 CommandSpec {
                     adapters: &BOTH_BACKENDS,
-                    ..CommandSpec::new("get-fan-info", Group::Fan, "Read fan/cooler info (NVML: count + min/max percent; NVAPI: per-cooler info via private FanCoolerGetInfo)")
+                    ..CommandSpec::new("get-fan-info", Group::Fan, "Read fan/cooler info (NVML: count + min/max percent; fanless/passive GPUs report count 0 with a note, NVML NotSupported returns structured supported:false; NVAPI: per-cooler info via private FanCoolerGetInfo)")
                 },
             ),
             (
@@ -973,7 +974,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     "DOMAIN",
                     "Clock domain: gpc/core (0), xbar (1), sys (2), hub (3), mem/mclk (4), host (5), or disp (6); omit to measure every controllable domain",
                 )])),
-                    ..CommandSpec::new("get-private-freq-domain-status", Group::Vfp, "Measure one clock domain's physical clock via two-sample MEASURE_FREQ — MEASURE-bit universe, RTSS order: GPC=0, XBar=1, Sys=2, Hub=3, M=4, Host=5, Disp=6 (NOT the FreqsEnum/record space: its disp is 7; the batch output's Freq Ranges section lists the enum space)")
+                    ..CommandSpec::new("get-private-freq-domain-status", Group::Vfp, "Measure clock domain frequencies: direct single-call MEASURE_FREQ first (safe 0x527FC458 / RM 0x20809006), then architecture-gated counter fallback only on verified families; counter MEASURE 0xFB8F61EC / RM 0x20809018 is blocked (explained supported:false) on GB10/SoC, unverified Hopper/GH100 and unknown architectures. DOMAIN uses the MEASURE-bit universe, RTSS order: GPC=0, XBar=1, Sys=2, Hub=3, M=4, Host=5, Disp=6 (NOT the FreqsEnum/record space: its disp is 7; omit DOMAIN to measure every controllable domain and list FreqsEnum ranges, whose sweep is likewise gated on unverified architectures)")
                 },
             ),
             (
@@ -1001,7 +1002,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     adapters: &NVML_ONLY,
                     formatter: Some(output::format_pstate_freq_range),
-                    ..CommandSpec::new("get-pstate-freq-range", Group::Clock, "Read NVML P-State clock ranges")
+                    ..CommandSpec::new("get-pstate-freq-range", Group::Clock, "Read NVML P-State clock ranges. Per-domain availability is explicit (core_clock_supported/memory_clock_supported + *_clock_error); unsupported NVML pstate APIs return a structured supported:false refusal instead of fake 0/0 values")
                 },
             ),
             (
@@ -1077,7 +1078,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     adapters: &NVML_ONLY,
                     formatter: Some(output::format_supported_legacy_app_freq),
-                    ..CommandSpec::new("get-supported-legacy-application-freq", Group::Clock, "Read NVML supported application clocks")
+                    ..CommandSpec::new("get-supported-legacy-application-freq", Group::Clock, "Read NVML supported application clocks. NVML NotSupported/symbol-missing errors return a structured supported:false refusal with the root status instead of a silent empty list")
                 },
             ),
             (
@@ -1102,7 +1103,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     adapters: &NVML_ONLY,
                     formatter: Some(output::format_throttle_reasons_output),
-                    ..CommandSpec::new("get-throttle-reasons", Group::Info, "Read NVML throttle reasons")
+                    ..CommandSpec::new("get-throttle-reasons", Group::Info, "Read NVML clocks event reasons: prefers nvmlDeviceGetCurrentClocksEventReasons (11-bit mask incl. Board Limit 0x200 and Reliability 0x400), falls back to legacy 9-bit throttle reasons, and reports active_mask/source/unknown bits plus per-policy violation status (preserving per-policy NVML errors)")
                 },
             ),
             (Command::GetUuid, CommandSpec::new("get-uuid", Group::Info, "Read GPU UUID")),
@@ -1164,7 +1165,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                     ..CommandSpec::new(
                         "nvapi-audit",
                         Group::Info,
-                        "Deterministic, read-only NVAPI compatibility audit for one GPU generation: runs the hard-whitelisted catalog of read-only nvoc-cli probes (63 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with Linux kernel-log reset/fault markers or Windows Event Log nvlddmkm TDR/FECS events and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: no GPU target discovery, ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id (default 0xF0100). Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
+                        "Deterministic, read-only NVAPI compatibility audit for one GPU generation: runs a read-only get-gpu-list preflight to resolve the target GPU (-g/--gpu accepts an NVAPI GPU id or index; omitted auto-selects only when exactly one GPU is present, otherwise preflight fails closed with exit 5 and lists candidates), runs the hard-whitelisted catalog of read-only nvoc-cli probes (63 probes across info/meta/power/clock/vfp/thermal-fan/voltage/perf; all 88 mutating commands are catalogued but never executed), guards every step with Linux kernel-log reset/fault markers or Windows Event Log nvlddmkm TDR/FECS events and nvidia-smi health checks, strips all NVOC_* env overrides from child processes, and writes JSON + Markdown summary tables per GPU generation. Safe meta command: ignores --nvapi/--nvml; -g/--gpu selects the NVAPI GPU id or index. Options: --out-dir DIR (default ./nvapi-compat-audit), --tag TAG, --timeout SECS (default 30, > 0), repeatable --only-family FAMILY, --list (catalog only), --compare BASELINE_JSON, --no-xid-check, --skip-identity. Exit codes: 0 completed, 2 usage/baseline error, 3 ABORTED_XID, 4 GPU unhealthy/requires reset, 5 preflight/fault-guard failure",
                     )
                 },
             ),
@@ -3001,6 +3002,7 @@ fn render_list_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
 /// expected-absent IDs.
 fn doctor_compat_ok(report: &nvoc_core::NvapiDoctorReport) -> bool {
     report.interface_version.is_some()
+        && report.matrix_summary.matrix_baseline.is_matched()
         && report.all_expected_resolved()
         && report.matrix_summary.unexpected_present.is_empty()
 }
@@ -3074,9 +3076,18 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                     "linux_absent_resolved": summary.linux_absent_resolved,
                     "unexpected_missing": summary.unexpected_missing,
                     "unexpected_present": summary.unexpected_present,
+                    "matrix_baseline": summary.matrix_baseline.id(),
+                    "baseline_status": summary.matrix_baseline.status(),
+                    "baseline_expected": summary.baseline_expected,
+                    "baseline_resolved": summary.baseline_resolved,
+                    "newer_surface_missing": summary.newer_surface_missing,
+                    "degraded_missing": summary.degraded_missing,
+                    "legacy_extra_expected": summary.legacy_extra_expected,
+                    "legacy_extra_resolved": summary.legacy_extra_resolved,
+                    "legacy_extra_missing": summary.legacy_extra_missing,
                 },
                 "matrix": matrix,
-                "exit_basis": "exit 0 iff interface_version resolved and no unexpected matrix missing/present",
+                "exit_basis": "exit 0 iff interface_version resolved, matrix baseline matched (580/620/Windows), and no unexpected matrix missing/present",
             }))?
         }
         OutputFormat::Human => {
@@ -3123,11 +3134,46 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                 s.unexpected_present.len()
             ));
             text.push(format!(
+                "Matrix baseline: {} ({}) — baseline expected {}/{}; newer-surface missing {}; \
+                 degraded missing {}; legacy 580 extras {}/{}",
+                s.matrix_baseline.id(),
+                s.matrix_baseline.status(),
+                s.baseline_resolved,
+                s.baseline_expected,
+                s.newer_surface_missing.len(),
+                if s.degraded_missing.is_empty() {
+                    "none".to_string()
+                } else {
+                    s.degraded_missing.join(", ")
+                },
+                s.legacy_extra_resolved,
+                s.legacy_extra_expected
+            ));
+            if !s.newer_surface_missing.is_empty() {
+                text.push(format!(
+                    "Newer-surface IDs absent vs baseline ({}): {}",
+                    s.newer_surface_missing.len(),
+                    s.newer_surface_missing.join(", ")
+                ));
+            }
+            if !s.legacy_extra_missing.is_empty() {
+                text.push(format!(
+                    "Legacy 580 extras missing: {}",
+                    s.legacy_extra_missing.join(", ")
+                ));
+            }
+            text.push(format!(
                 "Compat gate: {}",
                 if compat_ok {
                     "OK".to_string()
                 } else if report.interface_version.is_none() {
                     "FAIL (no interface version resolved)".to_string()
+                } else if !s.matrix_baseline.is_matched() {
+                    format!(
+                        "FAIL (matrix baseline {} is {} — no verified per-ID manifest for this driver)",
+                        s.matrix_baseline.id(),
+                        s.matrix_baseline.status()
+                    )
                 } else {
                     "FAIL (matrix drift — see unexpected entries below)".to_string()
                 }
@@ -3206,17 +3252,19 @@ fn nvapi_audit_timeout(invocation: &Invocation) -> Result<f64, String> {
     }
 }
 
-/// `nvapi-audit` option helper: one GPU selector from the global
-/// `-g/--gpu` (repeatable globally, but one report covers one GPU).
-fn nvapi_audit_gpu(invocation: &Invocation) -> Result<String, String> {
+/// `nvapi-audit` option helper: optional GPU selector from the global
+/// `-g/--gpu` (repeatable globally, but one report covers one GPU). `None`
+/// lets the audit preflight resolve the live inventory (auto only when
+/// exactly one GPU is present; multi-GPU hosts fail closed and require `-g`).
+fn nvapi_audit_gpu(invocation: &Invocation) -> Result<Option<String>, String> {
     match invocation.gpu_specs.as_slice() {
-        [] => Ok(nvoc_core::nvapi_audit::DEFAULT_GPU.to_string()),
+        [] => Ok(None),
         [single] => {
             let trimmed = single.trim();
             if trimmed.is_empty() {
                 return Err("-g/--gpu selector must not be empty".to_string());
             }
-            Ok(trimmed.to_string())
+            Ok(Some(trimmed.to_string()))
         }
         many => Err(format!(
             "nvapi-audit accepts only one -g/--gpu selector, got {}",
@@ -3270,9 +3318,10 @@ fn build_nvapi_audit_options(
 }
 
 /// `nvapi-audit`: deterministic read-only NVAPI compatibility audit. Meta
-/// command — no GPU target discovery or validation; the audit engine spawns
-/// the hard-whitelisted read-only probe catalog against one GPU and writes
-/// JSON + Markdown reports.
+/// command — the audit engine runs a read-only `get-gpu-list` preflight to
+/// resolve the target GPU (`-g` omitted auto-selects only a single-GPU host;
+/// multi-GPU hosts fail closed), then spawns the hard-whitelisted read-only
+/// probe catalog against that GPU and writes JSON + Markdown reports.
 ///
 /// Output: `-O json` prints the report document raw (same schema as the
 /// written JSON file); human prints the summary line + artifact paths.
@@ -10682,6 +10731,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn freqs_enum_sweep_is_gated_for_unverified_architectures() {
+        // Verified/known architectures keep the documented 0..=9 sweep.
+        assert_eq!(crate::execute::freqs_enum_sweep_max(false, None), Some(9));
+        // Hopper/GH100, unknown or unreadable architectures skip the sweep.
+        assert_eq!(crate::execute::freqs_enum_sweep_max(true, None), None);
+        // Explicit NVOC_FREQ_ENUM_SWEEP opt-in overrides the gate and caps 31.
+        assert_eq!(
+            crate::execute::freqs_enum_sweep_max(true, Some(15)),
+            Some(15)
+        );
+        assert_eq!(
+            crate::execute::freqs_enum_sweep_max(false, Some(0)),
+            Some(0)
+        );
+        assert_eq!(
+            crate::execute::freqs_enum_sweep_max(true, Some(200)),
+            Some(31)
+        );
+    }
+
     /// 双 bank 对照：一致 → identical:true（不展开）；footers 差异 →
     /// identical:false 且 differences 指名 bank0/bank1 两侧（对照模式）。
     #[test]
@@ -13030,6 +13100,7 @@ mod fixer_regression_tests {
                 entries: Vec::new(),
                 matrix: Vec::new(),
                 matrix_summary: nvoc_core::NvapiDoctorMatrixSummary {
+                    matrix_baseline: nvoc_core::DoctorBaseline::Linux620,
                     unexpected_missing,
                     unexpected_present,
                     ..Default::default()
@@ -13048,6 +13119,25 @@ mod fixer_regression_tests {
             vec![],
             vec!["NvAPI_Bar"]
         )));
+        // 580 and Windows matched baselines pass; unverified/unmatched fail
+        // closed even with no drift arrays.
+        for baseline in [
+            nvoc_core::DoctorBaseline::Linux580,
+            nvoc_core::DoctorBaseline::Linux620,
+            nvoc_core::DoctorBaseline::Windows,
+        ] {
+            let mut matched = report(Some("r582_69"), vec![], vec![]);
+            matched.matrix_summary.matrix_baseline = baseline;
+            assert!(doctor_compat_ok(&matched), "{baseline:?}");
+        }
+        for baseline in [
+            nvoc_core::DoctorBaseline::Linux610Unverified,
+            nvoc_core::DoctorBaseline::Unmatched,
+        ] {
+            let mut unmatched = report(Some("r611_20"), vec![], vec![]);
+            unmatched.matrix_summary.matrix_baseline = baseline;
+            assert!(!doctor_compat_ok(&unmatched), "{baseline:?}");
+        }
 
         assert_eq!(
             multi_gpu_mode(Command::RestartDisplayDriver),
@@ -13138,7 +13228,10 @@ mod fixer_regression_tests {
             vec!["info".to_string(), "meta".to_string()]
         );
         assert_eq!(nvapi_audit_timeout(&invocation).unwrap(), 12.5);
-        assert_eq!(nvapi_audit_gpu(&invocation).unwrap(), "0xF0100");
+        assert_eq!(
+            nvapi_audit_gpu(&invocation).unwrap().as_deref(),
+            Some("0xF0100")
+        );
         assert!(option_bool(&invocation, "no-xid-check", false).unwrap());
         assert!(option_bool(&invocation, "skip-identity", false).unwrap());
         assert!(!Command::NvapiAudit.is_mutating());
@@ -13151,10 +13244,7 @@ mod fixer_regression_tests {
             nvapi_audit_timeout(&defaults).unwrap(),
             nvoc_core::nvapi_audit::DEFAULT_TIMEOUT_SECS
         );
-        assert_eq!(
-            nvapi_audit_gpu(&defaults).unwrap(),
-            nvoc_core::nvapi_audit::DEFAULT_GPU
-        );
+        assert_eq!(nvapi_audit_gpu(&defaults).unwrap(), None);
 
         // Options may also be placed before the command token (root
         // ArgMatches); they must not be silently dropped.

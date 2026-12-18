@@ -57,7 +57,10 @@ cargo build --release -p nvoc-cli
 
 Options (global `-g/--gpu`, `-O/--output`, `--nvapi`, `--nvml` are accepted;
 `nvapi-audit` is a meta command like `doctor`/`list` and ignores the backend
-choice, using `-g/--gpu` as the NVAPI GPU selector, default `0xF0100`):
+choice; `-g/--gpu` selects the target GPU as an NVAPI GPU id or index, and
+omitting it resolves the live `get-gpu-list` inventory — auto-selecting only
+when exactly one GPU is present, and failing closed with exit 5 plus the
+candidate list on multi-GPU hosts):
 
 - `--out-dir DIR` — output directory (default `./nvapi-compat-audit`).
 - `--tag TAG` — optional tag included in report filenames.
@@ -79,8 +82,9 @@ choice, using `-g/--gpu` as the NVAPI GPU selector, default `0xF0100`):
 `Microsoft-Windows-DriverFrameworks-UserMode/Operational` for event IDs
 13/14/153/4101/10110/10111, keeps providers `nvlddmkm` (and `Display` 4101)
 to avoid unrelated System-provider ID collisions, classifies FECS/TDR text,
-and matches `GPUID:` against the target GPU (`pci_bus * 256`, accepting the
-driver's hex rendering and decimal). A 30-second baseline window mirrors the
+and matches `GPUID:` against the target GPU (resolved canonical NVAPI GPU id
+from domain-aware `pci_bus_id`, accepting the driver's hex rendering, decimal
+and legacy bus-only 16-bit handles). A 30-second baseline window mirrors the
 auto-optimizer instability baseline; any new target-GPU event at baseline or
 after a probe aborts the run (`ABORTED_XID`, exit 3). Non-Linux hosts without a
 configured Event Log source (e.g. macOS) auto-disable the guard with backend
@@ -178,13 +182,19 @@ not per-probe fields. `runner.script` identifies the native implementation
 - clean capability refusals (`supported:false`, `status_name`
   `NotSupported`/`NoImplementation`, `status_code -104`, an explicit
   `reason`/`last_error`, absent ROM BAR, Windows-only lane, known "not
-  implemented"/"not present"/"n/a") -> `UNSUPPORTED`; also command-scoped
-  refusal text such as `get-legacy-gpc-rail-overvolt-limit`'s `baseVoltage
-  entry not found` / `may not support` -> `UNSUPPORTED`. On GB10/GB20B,
-  `get-legacy-gpc-rail-volt-range` returns `{ranges:[], supported:false,
-  reason}` rather than a silent `[]`, and `get-private-freq-domain-status
-  <domain>` returns `supported:false` with a reason for the blocked
-  counter-measure guard;
+  implemented"/"not present"/"n/a"/NVML `FailedToLoadSymbol`/`FunctionNotFound`/
+  `NotSupported`) -> `UNSUPPORTED`; also command-scoped refusal text such as
+  `get-legacy-gpc-rail-overvolt-limit`'s `baseVoltage entry not found` /
+  `may not support` -> `UNSUPPORTED`. On GB10/GB20B, `get-legacy-gpc-rail-volt-range`
+  returns `{ranges:[], supported:false, reason}` rather than a silent `[]`;
+  `get-private-freq-domain-status` (no-arg and positional) returns direct-first
+  measurements (`source=direct_measure`) or a structured `supported:false`
+  refusal for the architecture-gated counter/FreqsEnum paths (GB10/SoC,
+  unverified Hopper/GH100, unknown architectures). NVML `NotSupported`/
+  `FunctionNotFound`/symbol-missing on `get-pstate-freq-range`,
+  `get-supported-legacy-application-freq`, `get-fan-info --nvml` and
+  `get-throttle-reasons` becomes a structured `supported:false` object; a
+  successful fanless NVML `count=0` keeps rc0 with a note;
 - error codes/messages -> `ERROR` (unless matching unsupported patterns);
 - missing profile slot (`profile-show`/`profile-diff` "not found"/"no
   profile") -> `EMPTY`; other empty payloads (`null`/`[]`/`{}`/`""`, including
@@ -195,15 +205,18 @@ not per-probe fields. `runner.script` identifies the native implementation
   zero entries) -> `ERROR`; `resolved_count == 0` (`0/N` entries resolved) ->
   `UNSUPPORTED`; `OK` requires the platform-aware gate (`compat_ok: true` when
   present, plus non-null `interface_version`, no `load_error`, no
-  `expected_missing`, and all expected interfaces resolved); legacy
-  `all_resolved: false` alone is informational outside Linux because curated
-  Linux-only IDs remain absent. Real `expected_missing`/`matrix_drift`,
-  `load_error`, or null `interface_version` -> `SUSPICIOUS`;
+  `expected_missing`, a matched driver baseline (`baseline_status=matched`,
+  e.g. Linux 580.173.02 = 543 shared + 4 legacy expected, 620 = 592; 610 and
+  unmatched fail closed with no fake drift), and all expected interfaces
+  resolved); legacy `all_resolved: false` alone is informational outside Linux
+  because curated Linux-only IDs remain absent. Real
+  `expected_missing`/`matrix_drift`, `load_error`, or null `interface_version`
+  -> `SUSPICIOUS`;
 - silent rc=0 empty output for `get-supported-legacy-application-freq` and
   `get-legacy-gpc-rail-volt-range` -> `SUSPICIOUS` (hides errors); this covers
   JSON `null`/`[]`/`{}`/`""` and zero-byte or whitespace-only stdout (the
-  fixed CLI avoids this for the GB10 legacy-range case by emitting the
-  explicit reason object above);
+  fixed CLI avoids this for the GB10 legacy-range case and NVML
+  `NotSupported` cases by emitting the explicit reason object above);
 - anomaly rules -> `SUSPICIOUS`: a successful dict response whose fields are
   all null/empty (`get-public-temp-limit` gets its specific
   temperature-limit reason), nested `last_error` on a successful response,
@@ -215,7 +228,9 @@ not per-probe fields. `runner.script` identifies the native implementation
   sum exceeding **1.5×** `power_draw_w` at draw >=10 W when the CLI has NOT
   already self-disclosed it via `power_rails_sum_mismatch` +
   `power_rails_sum_note` (low idle draw excluded and annotated in CLI output),
-  `power_summary` null, `get-pstate-freq-range` memory 0/0 hiding N/A,
+  `power_summary` null, `get-pstate-freq-range` memory 0/0 **when the row
+  claims `memory_clock_supported=true`** (explicitly unsupported memory
+  domains carry `memory_clock_supported=false` + error and are not flagged),
   scan-returned-count-0 fake-OK only when there is no `probe_errors > 0` /
   `last_probe_error` evidence (a completed all-failed scan is not fake-OK),
   silent positional domain refusal without error/reason, wrong-domain
@@ -230,8 +245,9 @@ not per-probe fields. `runner.script` identifies the native implementation
 manual-audit annotations from the reference GB10 audit, not verdict inputs.
 Only the rules above run automatically, so probes whose manual notes say
 `Audit SUSPICIOUS`/`WRONG-VALUE` without a deterministic rule (for example
-`get-uuid` UUID formatting, `get-throttle-reasons` reason-set gaps,
-`get-rated-tdp` field semantics, `get-pstate-global-freq-offset` silent zero,
+`get-uuid` UUID formatting, `get-throttle-reasons` when the legacy 9-bit
+fallback omits Board Limit/Reliability, `get-rated-tdp` field semantics,
+`get-pstate-global-freq-offset` silent zero,
 `get-temp-limit`/`get-lock-status` semantics, `profile-diff` partial live
 comparison when a slot exists) can still show `OK` or `EMPTY`. Treat those
 annotations as review leads, inspect `selected_fields`/output previews, use

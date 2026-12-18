@@ -445,12 +445,12 @@ class OverclockController(PaneController):
 
         Three signals, in priority order:
         1. Chip codes from the codename or the arch string (gp104, tu106,
-           ga102, ad107, gb202 — optionally suffixed ":rev", "-B",
+           ga102, gh100, ad107, gb202 — optionally suffixed ":rev", "-B",
            " (process)"). The codename matters: on Ada the pynvoc ArchInfo
            enum has no AD variant and reports
            ``gpu_architecture = 'Unknown:400:7:161'``, while
            ``codename = 'AD107-B'`` carries the real chip code.
-        2. Friendly architecture names (Pascal, Turing, Ampere, Ada,
+        2. Friendly architecture names (Pascal, Turing, Ampere, Hopper, Ada,
            Blackwell).
         3. Marketing-name fallback: RTX/GTX + model number, 1000 =
            10-series floor (GTX 980/9-series and below stay hidden).
@@ -459,11 +459,19 @@ class OverclockController(PaneController):
             head = (
                 raw.lower().split("(", 1)[0].split(":", 1)[0].split("-", 1)[0].strip()
             )
-            if head.startswith(("gp", "gv", "tu", "ga", "ad", "gb")):
+            if head.startswith(("gp", "gv", "tu", "ga", "gh", "ad", "gb")):
                 return True
         if any(
             name in arch_id.lower()
-            for name in ("pascal", "volta", "turing", "ampere", "ada", "blackwell")
+            for name in (
+                "pascal",
+                "volta",
+                "turing",
+                "ampere",
+                "hopper",
+                "ada",
+                "blackwell",
+            )
         ):
             return True
         match = re.search(r"\b(?:rtx|gtx)\s*(\d{3,4})", gpu_name.lower())

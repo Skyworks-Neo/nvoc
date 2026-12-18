@@ -11,8 +11,8 @@ use super::result::{
     PStateLevelEntry, PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage,
     PstateClockRange, SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
     TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
-    VbiosImageReadout, VfeTablesState, VfeVarWrite, ViolationEntry, ViolationStatusReport,
-    VoltageBoostState, VoltageFrequencyCheck,
+    ThrottleStatus, VbiosImageReadout, VfeTablesState, VfeVarWrite, ViolationEntry,
+    ViolationStatusReport, VoltageBoostState, VoltageFrequencyCheck,
 };
 use super::target::GpuTarget;
 use super::types::{NvapiLockedVoltageTarget, VfpResetDomain};
@@ -150,6 +150,73 @@ impl GpuOperation for QueryGpuInfo {
 
 #[derive(Clone, Copy, Debug)]
 pub struct QueryGpuSettings;
+
+/// Lightweight read-only `NvAPI_GPU_GetArchInfo` query (no soft-probe
+/// cascade): used to gate unverified RM surfaces before calling them.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiArchInfo;
+
+impl GpuOperation for QueryNvapiArchInfo {
+    type Output = ::nvapi::ArchInfo;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiArchInfo
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        target.nvapi()?.inner().architecture().map_err(Error::from)
+    }
+}
+
+/// Architecture-aware predicate mirroring nvapi-rs
+/// `PhysicalGpu::counter_measure_blocked()` (GB10/Hopper/Unknown or
+/// unreadable arch, with `NVOC_ALLOW_COUNTER_MEASURE` /
+/// `NVOC_GB10_ALLOW_COUNTER_MEASURE` opt-ins). Used to refuse the
+/// counter-based MEASURE / FreqsEnum paths without even entering the guarded
+/// nvapi-rs wrapper. Read-only: performs only identity/arch getters.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiCounterMeasureBlocked;
+
+impl GpuOperation for QueryNvapiCounterMeasureBlocked {
+    type Output = bool;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiCounterMeasureBlocked
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        Ok(target.nvapi()?.inner().counter_measure_blocked())
+    }
+}
+
+/// True when the per-domain `ClockClkDomainFreqsEnum` sweep (0x40BDDB36,
+/// RM 0x2080901a, selectors 0..=9) is unverified for this GPU and must be
+/// skipped by default: Hopper/GH100 (first-live H100; 580 shim handler
+/// 0x37af0 does not validate selectors), unknown architecture, or an
+/// unreadable architecture query. Fail-closed.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryNvapiFreqsEnumBlocked;
+
+impl GpuOperation for QueryNvapiFreqsEnumBlocked {
+    type Output = bool;
+
+    fn kind(&self) -> OperationKind {
+        OperationKind::QueryNvapiFreqsEnumBlocked
+    }
+
+    fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
+        let blocked = match target.nvapi()?.inner().architecture() {
+            Ok(info) => matches!(
+                info.arch,
+                ::nvapi::Architecture::GH100(..)
+                    | ::nvapi::Architecture::GH100Raw(..)
+                    | ::nvapi::Architecture::Unknown { .. }
+            ),
+            Err(_) => true,
+        };
+        Ok(blocked)
+    }
+}
 
 impl GpuOperation for QueryGpuSettings {
     type Output = ::nvapi::hi::GpuSettings;
@@ -798,29 +865,28 @@ impl GpuOperation for QueryTemperatureThresholds {
 pub struct QueryThrottleReasons;
 
 impl GpuOperation for QueryThrottleReasons {
-    type Output = Vec<ThrottleReason>;
+    type Output = ThrottleStatus;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryThrottleReasons
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        low_nvml::get_nvml_throttle_reasons(target.nvml()?, target.id.0)
-            .ok_or_else(|| {
-                Error::Custom(format!(
-                    "failed to query NVML throttle reasons for GPU {}",
-                    target.id.0
-                ))
-            })
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|(name, active)| ThrottleReason {
-                        name: name.to_string(),
-                        active,
-                    })
-                    .collect()
-            })
+        let report = low_nvml::get_nvml_throttle_reasons(target.nvml()?, target.id.0)?;
+        Ok(ThrottleStatus {
+            reasons: report
+                .reasons
+                .into_iter()
+                .map(|(name, active)| ThrottleReason {
+                    name: name.to_string(),
+                    active,
+                })
+                .collect(),
+            active_mask: report.active_mask,
+            source: report.source,
+            unknown_active_bits: report.unknown_active_bits,
+            fallback_reason: report.fallback_reason,
+        })
     }
 }
 
@@ -832,7 +898,11 @@ fn violation_status_report(
 ) -> Option<ViolationStatusReport> {
     let reference_time_us = items.iter().find_map(|(_, status)| {
         (status.reference_time_us != 0).then_some(status.reference_time_us)
-    })?;
+    });
+    let has_error = items.iter().any(|(_, status)| status.error.is_some());
+    if reference_time_us.is_none() && !has_error {
+        return None;
+    }
 
     Some(ViolationStatusReport {
         entries: items
@@ -840,9 +910,10 @@ fn violation_status_report(
             .map(|(name, status)| ViolationEntry {
                 name: name.to_string(),
                 violation_time_ns: status.violation_time_ns,
+                error: status.error,
             })
             .collect(),
-        reference_time_us,
+        reference_time_us: reference_time_us.unwrap_or(0),
     })
 }
 
@@ -855,10 +926,8 @@ impl GpuOperation for QueryViolationStatus {
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
         let nvml = target.nvml()?;
-        Ok(
-            low_nvml::get_nvml_violation_status(nvml, target.id.0)
-                .and_then(violation_status_report),
-        )
+        let items = low_nvml::get_nvml_violation_status(nvml, target.id.0)?;
+        Ok(items.and_then(violation_status_report))
     }
 }
 
@@ -919,29 +988,21 @@ impl GpuOperation for QueryPstates {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        low_nvml::get_nvml_pstate_info(target.nvml()?, target.id.0)
-            .ok_or_else(|| {
-                Error::Custom(format!(
-                    "failed to query NVML P-State information for GPU {}",
-                    target.id.0
-                ))
+        let items = low_nvml::get_nvml_pstate_info(target.nvml()?, target.id.0)?;
+        Ok(items
+            .into_iter()
+            .map(|range| PstateClockRange {
+                pstate: range.pstate,
+                min_core_mhz: range.min_core_mhz,
+                max_core_mhz: range.max_core_mhz,
+                min_memory_mhz: range.min_memory_mhz,
+                max_memory_mhz: range.max_memory_mhz,
+                core_clock_supported: range.core_clock_supported,
+                memory_clock_supported: range.memory_clock_supported,
+                core_clock_error: range.core_clock_error,
+                memory_clock_error: range.memory_clock_error,
             })
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(
-                        |(pstate, min_core_mhz, max_core_mhz, min_memory_mhz, max_memory_mhz)| {
-                            PstateClockRange {
-                                pstate,
-                                min_core_mhz,
-                                max_core_mhz,
-                                min_memory_mhz,
-                                max_memory_mhz,
-                            }
-                        },
-                    )
-                    .collect()
-            })
+            .collect())
     }
 }
 
@@ -956,22 +1017,14 @@ impl GpuOperation for QuerySupportedApplicationsClocks {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        low_nvml::get_nvml_supported_applications_clocks(target.nvml()?, target.id.0)
-            .ok_or_else(|| {
-                Error::Custom(format!(
-                    "failed to query NVML application clocks for GPU {}",
-                    target.id.0
-                ))
+        let items = low_nvml::get_nvml_supported_applications_clocks(target.nvml()?, target.id.0)?;
+        Ok(items
+            .into_iter()
+            .map(|(memory_mhz, graphics_mhz)| SupportedApplicationClocks {
+                memory_mhz,
+                graphics_mhz,
             })
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|(memory_mhz, graphics_mhz)| SupportedApplicationClocks {
-                        memory_mhz,
-                        graphics_mhz,
-                    })
-                    .collect()
-            })
+            .collect())
     }
 }
 
@@ -1149,9 +1202,17 @@ impl GpuOperation for QueryFanInfo {
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
         let nvml = target.nvml()?;
-        let count = low_nvml::get_nvml_num_fans(nvml, target.id.0).ok_or_else(|| {
-            Error::Custom(format!("failed to query fan count for GPU {}", target.id.0))
-        })?;
+        let count = low_nvml::get_nvml_num_fans(nvml, target.id.0)?;
+        if count == 0 {
+            // Fanless/passive GPU: a successful count=0 query has no fan
+            // speed range or current duty to probe.
+            return Ok(FanInfo {
+                count,
+                min_speed: None,
+                max_speed: None,
+                current_speed: None,
+            });
+        }
         let (min_speed, max_speed) = match low_nvml::get_nvml_min_max_fan_speed(nvml, target.id.0) {
             Some((min, max)) => (Some(min), Some(max)),
             None => (None, None),
@@ -8976,6 +9037,7 @@ mod tests {
                 low_nvml::ViolationStatus {
                     violation_time_ns: 0,
                     reference_time_us: 0,
+                    error: None,
                 },
             ),
             (
@@ -8983,6 +9045,7 @@ mod tests {
                 low_nvml::ViolationStatus {
                     violation_time_ns: 42,
                     reference_time_us: 1_234_567,
+                    error: None,
                 },
             ),
         ])
@@ -8991,6 +9054,7 @@ mod tests {
         assert_eq!(report.reference_time_us, 1_234_567);
         assert_eq!(report.entries.len(), 2);
         assert_eq!(report.entries[1].violation_time_ns, 42);
+        assert!(report.entries[1].error.is_none());
     }
 
     #[test]
@@ -9001,6 +9065,7 @@ mod tests {
                 low_nvml::ViolationStatus {
                     violation_time_ns: 0,
                     reference_time_us: 0,
+                    error: None,
                 },
             ),
             (
@@ -9008,11 +9073,33 @@ mod tests {
                 low_nvml::ViolationStatus {
                     violation_time_ns: 0,
                     reference_time_us: 0,
+                    error: None,
                 },
             ),
         ]);
 
         assert!(report.is_none());
+    }
+
+    #[test]
+    fn violation_report_preserves_policy_errors_instead_of_zero() {
+        let report = violation_status_report(vec![(
+            "Pwr",
+            low_nvml::ViolationStatus {
+                violation_time_ns: 0,
+                reference_time_us: 0,
+                error: Some("NVML violation_status Pwr: NotSupported".to_string()),
+            },
+        )])
+        .expect("errors should produce a report");
+        assert_eq!(report.reference_time_us, 0);
+        assert_eq!(report.entries.len(), 1);
+        assert!(
+            report.entries[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("NotSupported"))
+        );
     }
 
     fn synthetic_pstates20_private(enabled: bool) -> Vec<u8> {

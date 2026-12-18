@@ -254,9 +254,35 @@ pub fn detect_gpu_type(gpu_name: &str, codename: &str) -> GpuType {
         // by the fan-count refinement on the frontend, not by a separate
         // classification.
         GpuType::ServerVolta
+    } else if has_hopper_product_token(gpu_name, codename) {
+        // Linux GetShortName / codename can be empty or a product string on
+        // Hopper SKUs; fall back to exact H100/H200/H800/H20/GH200 tokens so
+        // H100 does not degrade to Unknown (pre-Ampere conservative gates).
+        GpuType::ServerHopper
     } else {
         GpuType::Unknown
     }
+}
+
+/// Exact Hopper product tokens (H100/H200/H800/H20/GH200) matched on
+/// alphanumeric boundaries so e.g. "H2000" does not overmatch.
+fn has_hopper_product_token(gpu_name: &str, codename: &str) -> bool {
+    [gpu_name, codename]
+        .into_iter()
+        .flat_map(|source| source.split(|ch: char| !ch.is_ascii_alphanumeric()))
+        .any(|token| {
+            matches!(
+                token.to_ascii_uppercase().as_str(),
+                "H100" | "H200" | "H800" | "H20" | "GH200"
+            )
+        })
+}
+
+fn is_hopper_arch(arch: &::nvapi::ArchInfo) -> bool {
+    matches!(
+        arch.arch,
+        ::nvapi::Architecture::GH100(..) | ::nvapi::Architecture::GH100Raw(..)
+    )
 }
 
 /// Exact-token GB10 / GB20B integrated-SoC identity detector (mirrors the
@@ -274,7 +300,19 @@ pub fn is_gb10_soc_identity(gpu_name: &str, codename: &str) -> bool {
 
 /// 从 `GpuInfo` 获取 GPU 世代类型
 pub fn fetch_gpu_type(info: &GpuInfo) -> Result<GpuType, Error> {
-    Ok(detect_gpu_type(&info.name, &info.codename))
+    Ok(fetch_gpu_type_parts(&info.name, &info.codename, &info.arch))
+}
+
+fn fetch_gpu_type_parts(name: &str, codename: &str, arch: &::nvapi::ArchInfo) -> GpuType {
+    let detected = detect_gpu_type(name, codename);
+    if detected != GpuType::Unknown {
+        return detected;
+    }
+    if is_hopper_arch(arch) {
+        GpuType::ServerHopper
+    } else {
+        GpuType::Unknown
+    }
 }
 
 /// 补全 Linux libnvidia-api 不实现的身份查询，消灭 get-info 的 "Unknown"。
@@ -296,12 +334,13 @@ pub fn fetch_gpu_type(info: &GpuInfo) -> Result<GpuType, Error> {
 ///   ——Windows 上服务器卡也落这两档。名称含 Laptop/Notebook → Laptop，
 ///   否则 → Desktop（机箱级语义；"Server Edition" 属桌面型机箱家族）。
 pub fn fill_identity_gaps(info: &mut GpuInfo) {
-    let (gpu_type, foundry, system_type) = derive_identity_gaps(
+    let (gpu_type, foundry, system_type) = derive_identity_gaps_with_arch(
         &info.name,
         &info.codename,
         info.gpu_type,
         info.foundry,
         info.system_type,
+        is_hopper_arch(&info.arch),
     );
     info.gpu_type = gpu_type;
     info.foundry = foundry;
@@ -309,12 +348,24 @@ pub fn fill_identity_gaps(info: &mut GpuInfo) {
 }
 
 /// [`fill_identity_gaps`] 的纯推导核（对原始字段运算，便于单测）。
+#[cfg(test)]
 fn derive_identity_gaps(
     name: &str,
     codename: &str,
     gpu_type: ::nvapi::GpuType,
     foundry: ::nvapi::Foundry,
     system_type: ::nvapi::SystemType,
+) -> (::nvapi::GpuType, ::nvapi::Foundry, ::nvapi::SystemType) {
+    derive_identity_gaps_with_arch(name, codename, gpu_type, foundry, system_type, false)
+}
+
+fn derive_identity_gaps_with_arch(
+    name: &str,
+    codename: &str,
+    gpu_type: ::nvapi::GpuType,
+    foundry: ::nvapi::Foundry,
+    system_type: ::nvapi::SystemType,
+    hopper_arch: bool,
 ) -> (::nvapi::GpuType, ::nvapi::Foundry, ::nvapi::SystemType) {
     use ::nvapi::{Foundry, GpuType as NvGpuType, SystemType};
 
@@ -329,7 +380,7 @@ fn derive_identity_gaps(
         gpu_type
     };
 
-    let foundry = if foundry == Foundry::Unknown && tsmc_codename(codename) {
+    let foundry = if foundry == Foundry::Unknown && (tsmc_codename(codename) || hopper_arch) {
         Foundry::TSMC
     } else {
         foundry
@@ -936,6 +987,7 @@ impl GpuType {
                 | GpuType::WorkstationAmpere
                 | GpuType::WorkstationTuring
                 | GpuType::ServerBlackwell
+                | GpuType::ServerHopper
                 | GpuType::ServerLovelace
                 | GpuType::ServerAmpere
                 | GpuType::ServerTuringTesla
@@ -1197,6 +1249,75 @@ mod tests {
             SystemType::Unknown,
         );
         assert_eq!(st, SystemType::Laptop);
+
+        // Hopper arch fallback with empty codename still derives TSMC/Discrete/Desktop.
+        let (gt, fd, st) = derive_identity_gaps_with_arch(
+            "NVIDIA H100 80GB HBM3",
+            "",
+            NvGpuType::Unknown,
+            Foundry::Unknown,
+            SystemType::Unknown,
+            true,
+        );
+        assert_eq!(gt, NvGpuType::Discrete);
+        assert_eq!(fd, Foundry::TSMC);
+        assert_eq!(st, SystemType::Desktop);
+        // Without the arch signal an unknown codename keeps foundry unknown.
+        let (_, fd, _) = derive_identity_gaps_with_arch(
+            "NVIDIA H100 80GB HBM3",
+            "",
+            NvGpuType::Unknown,
+            Foundry::Unknown,
+            SystemType::Unknown,
+            false,
+        );
+        assert_eq!(fd, Foundry::Unknown);
+    }
+
+    #[test]
+    fn hopper_tokens_and_gh100_arch_fallback_classify_server_hopper() {
+        for (name, codename) in [
+            ("NVIDIA H100 80GB HBM3", ""),
+            ("NVIDIA H100 NVL", ""),
+            ("NVIDIA H200", ""),
+            ("NVIDIA H800 PCIe", ""),
+            ("NVIDIA H20", ""),
+            ("NVIDIA GH200 480GB", ""),
+            ("", "GH100"),
+        ] {
+            assert_eq!(
+                detect_gpu_type(name, codename),
+                GpuType::ServerHopper,
+                "{name:?}/{codename:?}"
+            );
+        }
+        // Boundary matching: H2000/H1000-like tokens must not overmatch.
+        assert_eq!(detect_gpu_type("NVIDIA H2000", ""), GpuType::Unknown);
+        assert_eq!(detect_gpu_type("NVIDIA H1000", ""), GpuType::Unknown);
+
+        let hopper_arch = ::nvapi::ArchInfo {
+            arch: ::nvapi::Architecture::from_raw(
+                ::nvapi::sys::gpu::NV_GPU_ARCHITECTURE_GH100,
+                ::nvapi::sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+            ),
+            ..Default::default()
+        };
+        // Empty Linux names fall back to the GH100 arch id, while an unknown
+        // arch stays Unknown and a specific codename still takes precedence.
+        assert_eq!(
+            fetch_gpu_type_parts("", "", &hopper_arch),
+            GpuType::ServerHopper
+        );
+        assert_eq!(
+            fetch_gpu_type_parts("Generic GPU", "", &Default::default()),
+            GpuType::Unknown
+        );
+        assert_eq!(
+            fetch_gpu_type_parts("NVIDIA GeForce RTX 5090", "GB202", &hopper_arch),
+            GpuType::Desktop50Series
+        );
+        assert!(GpuType::ServerHopper.supports_xbar_offset());
+        assert!(!GpuType::Gb10Soc.supports_xbar_offset());
     }
 }
 

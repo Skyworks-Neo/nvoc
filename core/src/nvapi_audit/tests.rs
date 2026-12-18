@@ -190,12 +190,18 @@ fn catalog_fields_match_live_shapes() {
             &[
                 "all_resolved",
                 "interface_version",
+                "interface_version_source",
+                "interface_version_warning",
+                "driver_version",
+                "build_branch",
                 "load_error",
                 "platform",
                 "compat_ok",
                 "all_expected_resolved",
                 "matrix_drift",
                 "expected_missing",
+                "matrix_baseline",
+                "baseline_status",
                 "matrix_summary",
             ],
         ),
@@ -286,10 +292,26 @@ fn catalog_fields_match_live_shapes() {
             &[
                 "freqs",
                 "freq_ranges",
+                "freq_ranges_note",
                 "skipped_unreadable",
                 "supported",
                 "reason",
                 "source",
+            ],
+        ),
+        (
+            "info.get-throttle-reasons",
+            &[
+                "supported",
+                "reasons",
+                "active_mask",
+                "active_mask_hex",
+                "unknown_active_bits",
+                "unknown_active_bits_hex",
+                "reason_source",
+                "fallback_reason",
+                "violation",
+                "reason_bit_limitation",
             ],
         ),
         (
@@ -330,6 +352,7 @@ fn catalog_fields_match_live_shapes() {
 #[test]
 fn env_stripping_removes_all_nvoc_controls() {
     let stripped_names = [
+        "NVOC_ALLOW_COUNTER_MEASURE",
         "NVOC_GB10_ALLOW_COUNTER_MEASURE",
         "NVOC_GB10_DISABLE_DIRECT_MEASURE",
         "NVOC_ALLOW_VFE_VAR0_WRITE",
@@ -885,6 +908,132 @@ fn doctor_summary_preserves_matrix_summary_through_interfaces() {
 }
 
 #[test]
+fn judge_doctor_accepts_linux580_baseline_with_degraded_uuid_and_renders_fields() {
+    let payload = json!({
+        "all_resolved": false,
+        "interface_version": "r582_69 (driver 580.173.02)",
+        "interface_version_source": "NvAPI_SYS_GetDriverAndBranchVersionEx",
+        "interface_version_warning": "NvAPI_GetInterfaceVersionString unavailable (-3)",
+        "driver_version": "580.173.02",
+        "build_branch": "r582_69",
+        "load_error": null,
+        "platform": "linux",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "matrix_summary": {
+            "total": 688,
+            "resolved": 543,
+            "shim_total": 543,
+            "shim_resolved": 543,
+            "wrapped": 192,
+            "unwrapped": 400,
+            "linux_absent": 96,
+            "linux_absent_resolved": 0,
+            "unexpected_missing": [],
+            "unexpected_present": [],
+            "matrix_baseline": "linux-580.173.02",
+            "baseline_status": "matched",
+            "baseline_expected": 547,
+            "baseline_resolved": 547,
+            "newer_surface_missing": ["NvAPI_Diag_GetDiagnosticData"],
+            "degraded_missing": ["NvAPI_GPU_GetUUID"],
+            "legacy_extra_expected": 4,
+            "legacy_extra_resolved": 4,
+            "legacy_extra_missing": [],
+        },
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true},
+            {"id": "0xDC95673D", "name": "NvAPI_GPU_GetUUID", "resolved": false}
+        ],
+    });
+    let summary = summarize_doctor(&payload);
+    assert_eq!(summary.platform.as_deref(), Some("linux"));
+    assert_eq!(
+        summary
+            .interface_version_source
+            .as_ref()
+            .and_then(Value::as_str),
+        Some("NvAPI_SYS_GetDriverAndBranchVersionEx")
+    );
+    assert_eq!(
+        summary.driver_version.as_ref().and_then(Value::as_str),
+        Some("580.173.02")
+    );
+    assert_eq!(
+        summary.build_branch.as_ref().and_then(Value::as_str),
+        Some("r582_69")
+    );
+    assert_eq!(summary.matrix_baseline.as_deref(), Some("linux-580.173.02"));
+    assert_eq!(summary.baseline_status.as_deref(), Some("matched"));
+    let selected = summary.value_without_entries();
+    assert_eq!(selected["driver_version"], json!("580.173.02"));
+    assert_eq!(selected["matrix_baseline"], json!("linux-580.173.02"));
+    assert_eq!(
+        selected["matrix_summary"]["degraded_missing"],
+        json!(["NvAPI_GPU_GetUUID"])
+    );
+    let (verdict, reason) = judge_doctor(&summary);
+    assert_eq!(verdict, "OK", "{reason}");
+    assert!(reason.contains("compat_ok=true"), "{reason}");
+
+    let interfaces = DoctorInterfaces::from_summary(Some(0), &summary);
+    let mut report = sample_report(Vec::new());
+    report.doctor_interfaces = Some(interfaces);
+    let markdown = render_markdown(&report);
+    assert!(
+        markdown.contains("- interface_version_source: `NvAPI_SYS_GetDriverAndBranchVersionEx`"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("- driver_version: `580.173.02` (build branch `r582_69`)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("- matrix_baseline: `linux-580.173.02` (matched)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("- matrix_summary.degraded_missing: `[\"NvAPI_GPU_GetUUID\"]`"),
+        "{markdown}"
+    );
+}
+
+#[test]
+fn judge_doctor_rejects_unverified_baseline_despite_compat_ok_true() {
+    for status in ["unverified", "unmatched"] {
+        let payload = json!({
+            "all_resolved": false,
+            "interface_version": "r611_20 (driver 610.74.01)",
+            "load_error": null,
+            "platform": "linux",
+            "compat_ok": true,
+            "all_expected_resolved": true,
+            "matrix_drift": false,
+            "expected_missing": [],
+            "matrix_summary": {
+                "matrix_baseline": status,
+                "baseline_status": status,
+                "baseline_expected": 0,
+                "baseline_resolved": 0,
+                "unexpected_missing": [],
+                "unexpected_present": [],
+            },
+            "entries": [
+                {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true}
+            ],
+        });
+        let (verdict, reason) = judge_doctor(&summarize_doctor(&payload));
+        assert_eq!(verdict, "SUSPICIOUS", "{status}: {reason}");
+        assert!(
+            reason.contains(&format!("baseline_status={status}")),
+            "{status}: {reason}"
+        );
+    }
+}
+
+#[test]
 fn judge_doctor_rejects_contradictory_compat_ok() {
     let coherent = json!({
         "all_resolved": false,
@@ -1047,6 +1196,60 @@ fn classify_error_scoped_and_general_patterns() {
     let record = evaluate(vbios_payload, &raw_result("", 1, real_linux_failure, false));
     assert_eq!(record.verdict, "ERROR");
     assert_ne!(record.status, "linux-only");
+
+    // Missing NVML function/symbol errors are capability refusals, not hard
+    // errors.
+    for message in [
+        "NVML num_fans for GPU 1: FailedToLoadSymbol(\"missing\")",
+        "function symbol failed to load: nvmlDeviceGetNumFans",
+        "NVML violation_status Pwr: FunctionNotFound",
+        "NVML Query Auto Boost Error: NotSupported",
+    ] {
+        assert_eq!(
+            classify_error(generic, message).0,
+            "UNSUPPORTED",
+            "{message}"
+        );
+    }
+
+    // H100/Linux 580 surface gaps: missing wrapped/unwrapped NVAPI interfaces
+    // are QI NULL -> NVAPI_NO_IMPLEMENTATION (-3) / NOT_SUPPORTED (-104); the
+    // no-ROM-BAR sysfs error is platform neutral. All are UNSUPPORTED, not
+    // ERROR.
+    let h100_580_missing: &[(&str, &str)] = &[
+        (
+            "info.get-display-list",
+            "NVAPI error: NvAPI_GPU_GetConnectedDisplayIds failed: NVAPI_NO_IMPLEMENTATION (-3)",
+        ),
+        (
+            "info.get-edid",
+            "NVAPI error: NvAPI_GPU_GetEDID failed: NVAPI_NO_IMPLEMENTATION (-3)",
+        ),
+        (
+            "info.get-i2c",
+            "NVAPI error: NvAPI_I2CRead failed: NVAPI_NO_IMPLEMENTATION (-3)",
+        ),
+        (
+            "perf.get-perf-policies",
+            "NVAPI error: NvAPI_GPU_GetPerfDecreaseInfo failed: NVAPI_NOT_SUPPORTED (-104)",
+        ),
+        (
+            "perf.get-framerate-limit",
+            "NVAPI error: NvAPI_DRS_CreateSession failed: NVAPI_NO_IMPLEMENTATION (-3)",
+        ),
+        (
+            "info.get-vbios",
+            "linux vbios: 0000:98:00.0 exposes no option-ROM sysfs attribute \
+             (no ROM BAR exposed: integrated/SoC GPU, platform or firmware restricted)",
+        ),
+    ];
+    for (id, message) in h100_580_missing {
+        let entry = probe(id);
+        let (verdict, reason) = classify_error(entry, message);
+        assert_eq!(verdict, "UNSUPPORTED", "{id}: {reason}");
+        let record = evaluate(entry, &raw_result("", 1, message, false));
+        assert_eq!(record.verdict, "UNSUPPORTED", "{id}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1515,33 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
             "max_core_mhz": 884,
             "min_memory_mhz": 0,
             "max_memory_mhz": 0,
+        }]),
+        None,
+    );
+    assert!(checks.iter().any(|check| check.contains("0/0")));
+    // Explicitly unsupported memory domain is not suspicious; claimed
+    // supported memory 0/0 still is.
+    let checks = run_sanity_checks(
+        probe("clock.get-pstate-freq-range"),
+        &json!([{
+            "pstate": "P0",
+            "max_core_mhz": 1980,
+            "min_memory_mhz": 0,
+            "max_memory_mhz": 0,
+            "memory_clock_supported": false,
+            "memory_clock_error": "NVML P-State memory clock range: NotSupported",
+        }]),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    let checks = run_sanity_checks(
+        probe("clock.get-pstate-freq-range"),
+        &json!([{
+            "pstate": "P0",
+            "max_core_mhz": 1980,
+            "min_memory_mhz": 0,
+            "max_memory_mhz": 0,
+            "memory_clock_supported": true,
         }]),
         None,
     );
@@ -1880,7 +2110,7 @@ fn xid_guard_windows_event_log_unavailable_and_scan_error() {
 fn run_uses_windows_event_log_guard_for_clean_run() {
     let dir = TestDir::new("run-win-event-clean");
     let mut options = meta_options(dir.path(), None);
-    options.gpu = "0x0100".to_string();
+    options.gpu = Some("0xF0100".to_string());
     let source = FakeWindowsEvents::new(Vec::new());
     let exec = FakeExecutor::new(|argv, _env| {
         let first = argv.first().map(String::as_str).unwrap_or("");
@@ -1919,7 +2149,7 @@ fn run_uses_windows_event_log_guard_for_clean_run() {
 fn run_windows_event_log_guard_aborts_on_probe_tdr() {
     let dir = TestDir::new("run-win-event-tdr");
     let mut options = meta_options(dir.path(), None);
-    options.gpu = "0x0100".to_string();
+    options.gpu = Some("0xF0100".to_string());
     let source = FakeWindowsEvents::new(Vec::new());
     let source_for_exec = source.clone();
     let doctor_calls = Arc::new(AtomicUsize::new(0));
@@ -1994,7 +2224,7 @@ fn run_windows_event_log_guard_aborts_on_probe_tdr() {
 fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
     let dir = TestDir::new("run-win-event-index");
     let mut options = meta_options(dir.path(), None);
-    options.gpu = "1".to_string();
+    options.gpu = Some("1".to_string());
     let source = FakeWindowsEvents::new(vec![windows_gpu_event(
         153,
         Some("200"),
@@ -2043,7 +2273,7 @@ fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
 fn run_windows_event_log_guard_aborts_on_baseline_tdr() {
     let dir = TestDir::new("run-win-event-baseline");
     let mut options = meta_options(dir.path(), None);
-    options.gpu = "0x0100".to_string();
+    options.gpu = Some("0xF0100".to_string());
     let source = FakeWindowsEvents::new(vec![windows_gpu_event(
         153,
         Some("100"),
@@ -2157,6 +2387,8 @@ fn sample_report(probes: Vec<ProbeRecord>) -> AuditReport {
             script: "nvoc-cli".to_string(),
             cli: "nvoc-cli".to_string(),
             gpu_selector: "0xF0100".to_string(),
+            requested_gpu_selector: Some("0xF0100".to_string()),
+            gpu_selector_source: Some("explicit-id".to_string()),
             timeout_s: 30.0,
             out_dir: ".".to_string(),
             only_family: None,
@@ -2213,6 +2445,7 @@ fn sample_report(probes: Vec<ProbeRecord>) -> AuditReport {
             captured_at_utc: None,
             nvrm_version_file: None,
             post_run_health: None,
+            gpu_inventory: Vec::new(),
         },
         doctor_interfaces: Some(DoctorInterfaces {
             rc: Some(1),
@@ -2636,6 +2869,12 @@ fn doctor_payload() -> String {
 
 fn fake_cli_reply(argv: &[String]) -> RunResult {
     match command_of(argv) {
+        "get-gpu-list" => ok_envelope(json!({
+            "gpu_id": 983296,
+            "gpu_id_hex": "0xF0100",
+            "name": "NVIDIA GB10",
+            "uuid": null,
+        })),
         "get-info" => ok_envelope(get_info_output()),
         "doctor" => cmd_result(&doctor_payload(), 0, ""),
         "list" => ok_envelope(json!({
@@ -2667,10 +2906,75 @@ fn healthy_smi_reply(argv: &[String]) -> RunResult {
     }
 }
 
+fn gpu_arg(argv: &[String]) -> Option<&str> {
+    argv.windows(2)
+        .find(|pair| pair[0] == "-g")
+        .map(|pair| pair[1].as_str())
+}
+
+fn two_h100_gpu_list() -> RunResult {
+    let payload = json!({
+        "backend": "nvapi",
+        "ok": true,
+        "results": [
+            {
+                "ok": true,
+                "gpu_id": 0x9800,
+                "output": {
+                    "gpu_id": 0x9800,
+                    "gpu_id_hex": "0x9800",
+                    "name": "NVIDIA H100 80GB HBM3",
+                    "uuid": null,
+                },
+            },
+            {
+                "ok": true,
+                "gpu_id": 0xD800,
+                "output": {
+                    "gpu_id": 0xD800,
+                    "gpu_id_hex": "0xD800",
+                    "name": "NVIDIA H100 80GB HBM3",
+                    "uuid": null,
+                },
+            },
+        ],
+        "warnings": [],
+    });
+    cmd_result(&payload.to_string(), 0, "")
+}
+
+fn two_h100_smi_reply(argv: &[String]) -> RunResult {
+    if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+        cmd_result(
+            "NVIDIA H100 80GB HBM3, GPU-1111, 580.173.02, 96.00.74.00.01, \
+             00000000:98:00.0, P0, 40, 400.00 W, 50\n\
+             NVIDIA H100 80GB HBM3, GPU-2222, 580.173.02, 96.00.74.00.01, \
+             00000000:D8:00.0, P0, 40, 400.00 W, 50",
+            0,
+            "",
+        )
+    } else {
+        cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+    }
+}
+
+fn h100_info_output(gpu_id: u32) -> Value {
+    json!({
+        "id": gpu_id,
+        "name": "NVIDIA H100 80GB HBM3",
+        "codename": "GH100",
+        "arch": {"GH100": "GH100"},
+        "bios_version": "96.00.74.00.01",
+        "gpu_type": "Discrete",
+        "system_type": "Server",
+        "uuid": "GPU-2222",
+    })
+}
+
 fn meta_options(out_dir: &Path, tag: Option<&str>) -> AuditOptions {
     let mut options = AuditOptions::new();
     options.cli = std::env::current_exe().unwrap();
-    options.gpu = "0xF0100".to_string();
+    options.gpu = Some("0xF0100".to_string());
     options.out_dir = out_dir.to_path_buf();
     options.tag = tag.map(str::to_string);
     options.only_family = vec!["meta".to_string()];
@@ -3211,11 +3515,212 @@ fn run_skip_identity_uses_selector_slug_and_skips_identity_calls() {
         Some("0xF0100")
     );
     let calls = cli_calls.lock().unwrap().clone();
-    assert_eq!(calls, ["doctor", "list", "diff-vbios"]);
+    assert_eq!(calls, ["get-gpu-list", "doctor", "list", "diff-vbios"]);
     let file_name = outcome.json_path.file_name().unwrap().to_string_lossy();
     assert!(
         file_name.starts_with("nvapi-compat-gpu-0xf0100-"),
         "{file_name}"
+    );
+}
+
+#[test]
+fn run_auto_selector_fails_closed_on_two_h100_gpus_without_spawning_probes() {
+    let dir = TestDir::new("run-two-h100-auto");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = None;
+    let cli_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls_clone = Arc::clone(&cli_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return two_h100_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        cli_calls_clone
+            .lock()
+            .unwrap()
+            .push(command_of(argv).to_string());
+        if command_of(argv) == "get-gpu-list" {
+            return two_h100_gpu_list();
+        }
+        panic!("preflight failure must not spawn probe/identity command: {argv:?}");
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("selection-required report");
+    assert_eq!(outcome.exit_code, EXIT_PREFLIGHT);
+    assert_eq!(outcome.run_status, "GPU_SELECTION_REQUIRED");
+    let reason = outcome.abort_reason.as_deref().unwrap();
+    assert!(reason.contains("no -g/--gpu specified"), "{reason}");
+    assert!(reason.contains("0x9800"), "{reason}");
+    assert!(reason.contains("0xD800"), "{reason}");
+    assert_eq!(cli_calls.lock().unwrap().as_slice(), ["get-gpu-list"]);
+    assert_eq!(outcome.report.probes.len(), 3);
+    assert!(
+        outcome
+            .report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+    assert_eq!(outcome.report.summary.executed, 0);
+    assert_eq!(outcome.report.summary.not_run, 3);
+    assert_eq!(outcome.report.runner.requested_gpu_selector, None);
+    assert_eq!(outcome.report.runner.gpu_selector_source, None);
+    let inventory = &outcome.report.environment.gpu_inventory;
+    assert_eq!(inventory.len(), 2);
+    assert_eq!(inventory[0].gpu_id, 0x9800);
+    assert_eq!(inventory[0].gpu_id_hex, "0x9800");
+    assert_eq!(inventory[0].pci_bus_id.as_deref(), Some("00000000:98:00.0"));
+    assert_eq!(inventory[0].uuid.as_deref(), Some("GPU-1111"));
+    assert_eq!(inventory[1].gpu_id, 0xD800);
+    assert_eq!(inventory[1].pci_bus_id.as_deref(), Some("00000000:D8:00.0"));
+    assert_eq!(inventory[1].uuid.as_deref(), Some("GPU-2222"));
+    assert!(inventory.iter().all(|candidate| !candidate.selected));
+}
+
+#[test]
+fn run_explicit_index_selects_second_h100_and_binds_identity_inventory() {
+    let dir = TestDir::new("run-two-h100-index");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = Some("1".to_string());
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return two_h100_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        match command_of(argv) {
+            "get-gpu-list" => two_h100_gpu_list(),
+            "get-info" => {
+                let gpu_id = gpu_arg(argv)
+                    .and_then(|raw| raw.strip_prefix("0x"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .unwrap_or(0);
+                ok_envelope(h100_info_output(gpu_id))
+            }
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("indexed H100 run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.run_status, "COMPLETED");
+    let report = &outcome.report;
+    assert_eq!(report.runner.gpu_selector, "0xD800");
+    assert_eq!(report.runner.requested_gpu_selector.as_deref(), Some("1"));
+    assert_eq!(
+        report.runner.gpu_selector_source.as_deref(),
+        Some("explicit-index")
+    );
+    assert_eq!(report.gpu_slug, "nvidia-h100-80gb-hbm3-gh100-0xd800");
+    assert_eq!(report.environment.gpu.selector, "0xD800");
+    assert_eq!(report.environment.gpu.gpu_id.as_deref(), Some("0xD800"));
+    assert_eq!(
+        report.environment.gpu.pci_bus_id.as_deref(),
+        Some("00000000:D8:00.0")
+    );
+    assert_eq!(report.environment.gpu.uuid.as_deref(), Some("GPU-2222"));
+    assert_eq!(
+        report.environment.gpu.name.as_deref(),
+        Some("NVIDIA H100 80GB HBM3")
+    );
+    assert_eq!(
+        report.environment.driver_version.as_deref(),
+        Some("580.173.02")
+    );
+    let inventory = &report.environment.gpu_inventory;
+    assert_eq!(inventory.len(), 2);
+    assert!(!inventory[0].selected);
+    assert!(inventory[1].selected);
+    assert_eq!(inventory[1].gpu_id, 0xD800);
+    assert!(report.probes.iter().all(|record| record.verdict == "OK"));
+}
+
+#[test]
+fn run_explicit_selector_mismatch_aborts_without_probing() {
+    let dir = TestDir::new("run-two-h100-mismatch");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = Some("0xF0100".to_string());
+    let cli_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cli_calls_clone = Arc::clone(&cli_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return two_h100_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        cli_calls_clone
+            .lock()
+            .unwrap()
+            .push(command_of(argv).to_string());
+        if command_of(argv) == "get-gpu-list" {
+            return two_h100_gpu_list();
+        }
+        panic!("selector mismatch must not spawn probe/identity command: {argv:?}");
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("mismatch report");
+    assert_eq!(outcome.exit_code, EXIT_PREFLIGHT);
+    assert_eq!(outcome.run_status, "GPU_SELECTOR_MISMATCH");
+    let reason = outcome.abort_reason.as_deref().unwrap();
+    assert!(reason.contains("0xF0100"), "{reason}");
+    assert!(
+        reason.contains("0x9800") && reason.contains("0xD800"),
+        "{reason}"
+    );
+    assert_eq!(cli_calls.lock().unwrap().as_slice(), ["get-gpu-list"]);
+    assert_eq!(
+        outcome.report.runner.requested_gpu_selector.as_deref(),
+        Some("0xF0100")
+    );
+    assert!(
+        outcome
+            .report
+            .probes
+            .iter()
+            .all(|record| record.verdict == "NOT_RUN")
+    );
+    assert_eq!(outcome.report.environment.gpu_inventory.len(), 2);
+}
+
+#[test]
+fn run_auto_selector_accepts_single_gpu_inventory() {
+    let dir = TestDir::new("run-single-auto");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = None;
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return healthy_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") {
+            return cmd_result("clean\n", 0, "");
+        }
+        fake_cli_reply(argv)
+    });
+    let deps = deps_with_journal(&exec, true);
+    let outcome = run_with_deps(&options, &deps).expect("single-GPU auto run");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.report.runner.gpu_selector, "0xF0100");
+    assert_eq!(outcome.report.runner.requested_gpu_selector, None);
+    assert_eq!(
+        outcome.report.runner.gpu_selector_source.as_deref(),
+        Some("auto-single")
+    );
+    assert_eq!(outcome.report.gpu_slug, "nvidia-gb10-gb20b-0xf0100");
+    assert_eq!(outcome.report.environment.gpu_inventory.len(), 1);
+    assert!(outcome.report.environment.gpu_inventory[0].selected);
+    assert_eq!(
+        outcome.report.environment.gpu_inventory[0]
+            .pci_bus_id
+            .as_deref(),
+        Some("0000000F:01:00.0")
     );
 }
 
@@ -3913,6 +4418,130 @@ fn power_rail_mismatch_ignores_low_idle_draw() {
             .iter()
             .any(|check| check.contains("power_rails_w sum 40.00 W")),
         "{checks:?}"
+    );
+}
+
+#[test]
+fn h100_nvml_adaptation_outputs_classify_cleanly() {
+    // Unsupported NVML surfaces become clean capability refusals instead of
+    // ERROR or silent empty output.
+    for id in [
+        "clock.get-pstate-freq-range",
+        "clock.get-supported-legacy-application-freq",
+        "thermal-fan.fan-info-nvml",
+        "thermal-fan.get-fan-info",
+        "info.get-throttle-reasons",
+        "perf.get-autoboost-status",
+        "perf.get-autoboost-support",
+    ] {
+        let entry = probe(id);
+        let record = evaluate(
+            entry,
+            &run_result(
+                json!({
+                    "supported": false,
+                    "reason": "NVML num_fans for GPU 1: NotSupported (not available)",
+                }),
+                0,
+                true,
+                None,
+            ),
+        );
+        assert_eq!(record.verdict, "UNSUPPORTED", "{id}");
+        assert!(
+            record.verdict_reason.contains("NotSupported"),
+            "{id}: {}",
+            record.verdict_reason
+        );
+    }
+
+    // Genuine empty legacy app-clock list remains suspicious; fanless
+    // count=0 with a note is a successful response.
+    let legacy = probe("clock.get-supported-legacy-application-freq");
+    let record = evaluate(legacy, &run_result(json!([]), 0, true, None));
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    let fan = probe("thermal-fan.fan-info-nvml");
+    let record = evaluate(
+        fan,
+        &run_result(
+            json!({
+                "count": 0,
+                "min_percent": null,
+                "max_percent": null,
+                "current_percent": null,
+                "note": "NVML reports 0 fans (fanless/passive GPU)",
+            }),
+            0,
+            true,
+            None,
+        ),
+    );
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+
+    // P-State row with explicitly unsupported memory domain is OK; supported
+    // 0/0 stays suspicious.
+    let pstate = probe("clock.get-pstate-freq-range");
+    let row_unsupported = json!([{
+        "pstate": "P0",
+        "min_core_mhz": 345,
+        "max_core_mhz": 1980,
+        "min_memory_mhz": 0,
+        "max_memory_mhz": 0,
+        "core_clock_supported": true,
+        "memory_clock_supported": false,
+        "core_clock_error": null,
+        "memory_clock_error": "NVML P-State memory clock range: NotSupported",
+    }]);
+    let record = evaluate(pstate, &run_result(row_unsupported, 0, true, None));
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+    let row_supported = json!([{
+        "pstate": "P0",
+        "min_core_mhz": 345,
+        "max_core_mhz": 1980,
+        "min_memory_mhz": 0,
+        "max_memory_mhz": 0,
+        "core_clock_supported": true,
+        "memory_clock_supported": true,
+    }]);
+    let record = evaluate(pstate, &run_result(row_supported, 0, true, None));
+    assert_eq!(record.verdict, "SUSPICIOUS");
+    assert!(record.verdict_reason.contains("0/0"));
+
+    // Full 11-bit event-reason output: Board Limit / Reliability are decoded,
+    // raw mask and provenance are preserved in selected fields.
+    let throttle = probe("info.get-throttle-reasons");
+    let payload = json!({
+        "supported": true,
+        "reasons": [
+            {"name": "GPU Idle", "active": false},
+            {"name": "Board Limit", "active": false},
+            {"name": "Reliability", "active": true},
+        ],
+        "active_mask": 0x400,
+        "active_mask_hex": "0x0000000000000400",
+        "unknown_active_bits": 0,
+        "unknown_active_bits_hex": "0x0000000000000000",
+        "reason_source": "nvmlDeviceGetCurrentClocksEventReasons",
+        "violation": {
+            "entries": [
+                {"name": "Pwr", "seconds": null, "error": "NVML violation_status Pwr: NotSupported"}
+            ],
+            "since": null,
+        },
+        "reason_bit_limitation": "all 11 known bits decoded",
+    });
+    let record = evaluate(throttle, &run_result(payload, 0, true, None));
+    assert_eq!(record.verdict, "OK", "{}", record.verdict_reason);
+    assert_eq!(record.selected_fields["active_mask"], json!(0x400));
+    assert_eq!(
+        record.selected_fields["reason_source"],
+        json!("nvmlDeviceGetCurrentClocksEventReasons")
+    );
+    assert_eq!(record.selected_fields["unknown_active_bits"], json!(0));
+    assert!(
+        record.selected_fields["violation"]["entries"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("NotSupported"))
     );
 }
 

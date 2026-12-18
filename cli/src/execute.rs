@@ -1197,7 +1197,13 @@ pub(super) fn exec_sync_vfp_memory_pstate(target: &GpuTarget<'_>) -> CliResult<V
 }
 
 pub(super) fn exec_get_pstate_freq_range(target: &GpuTarget<'_>) -> CliResult<Value> {
-    let pstates = run(target, QueryPstates)?.output;
+    let pstates = match run(target, QueryPstates) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(json!({"supported": false, "reason": reason}));
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(Value::Array(
         pstates
             .into_iter()
@@ -1208,6 +1214,10 @@ pub(super) fn exec_get_pstate_freq_range(target: &GpuTarget<'_>) -> CliResult<Va
                     "max_core_mhz": pstate.max_core_mhz,
                     "min_memory_mhz": pstate.min_memory_mhz,
                     "max_memory_mhz": pstate.max_memory_mhz,
+                    "core_clock_supported": pstate.core_clock_supported,
+                    "memory_clock_supported": pstate.memory_clock_supported,
+                    "core_clock_error": pstate.core_clock_error,
+                    "memory_clock_error": pstate.memory_clock_error,
                 })
             })
             .collect(),
@@ -1370,7 +1380,13 @@ pub(super) fn exec_get_p_state_lock(
 pub(super) fn exec_get_supported_legacy_application_freq(
     target: &GpuTarget<'_>,
 ) -> CliResult<Value> {
-    let clocks = run(target, QuerySupportedApplicationsClocks)?.output;
+    let clocks = match run(target, QuerySupportedApplicationsClocks) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(json!({"supported": false, "reason": reason}));
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(Value::Array(
         clocks
             .into_iter()
@@ -1425,15 +1441,28 @@ pub(super) fn exec_get_fan_info(
             }
             Ok(value)
         }
-        BackendAdapter::Nvml => {
-            let fan = run(target, QueryFanInfo)?.output;
-            Ok(json!({
-                "count": fan.count,
-                "min_percent": fan.min_speed,
-                "max_percent": fan.max_speed,
-                "current_percent": fan.current_speed,
-            }))
-        }
+        BackendAdapter::Nvml => match run(target, QueryFanInfo) {
+            Ok(report) => {
+                let fan = report.output;
+                let mut value = json!({
+                    "count": fan.count,
+                    "min_percent": fan.min_speed,
+                    "max_percent": fan.max_speed,
+                    "current_percent": fan.current_speed,
+                });
+                if fan.count == 0 {
+                    value["note"] = json!(
+                        "NVML reports 0 fans (fanless/passive GPU or no NVML fan surface exposed) — \
+                         count 0 is a successful query, not an error"
+                    );
+                }
+                Ok(value)
+            }
+            Err(nvoc_core::Error::Unsupported(reason)) => {
+                Ok(json!({"supported": false, "reason": reason}))
+            }
+            Err(err) => Err(err.into()),
+        },
     }
 }
 
@@ -1823,9 +1852,16 @@ pub(super) fn exec_set_power_mode(
 }
 
 pub(super) fn exec_get_throttle_reasons(target: &GpuTarget<'_>) -> CliResult<Value> {
-    let reasons = run(target, QueryThrottleReasons)?.output;
+    let status = match run(target, QueryThrottleReasons) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(json!({"supported": false, "reason": reason}));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let reasons_json = Value::Array(
-        reasons
+        status
+            .reasons
             .into_iter()
             .map(|item| json!({"name": item.name, "active": item.active}))
             .collect(),
@@ -1833,25 +1869,56 @@ pub(super) fn exec_get_throttle_reasons(target: &GpuTarget<'_>) -> CliResult<Val
     // NVML violation status is queried off the same NVML handle and
     // appends the driver's cumulative per-policy violation times
     // (the "how long was each modality limiting" breakdown). It is
-    // best-effort: if the device exposes no violation counters we
-    // still return the throttle-reason snapshot.
+    // best-effort: per-policy failures keep their root NVML error instead of
+    // being rendered as zero seconds, and no violation report at all still
+    // leaves the throttle-reason snapshot intact.
     let violation = run(target, QueryViolationStatus)?.output;
     let violation_json = violation.map(|report| {
         json!({
             "entries": report.entries.iter().map(|entry| {
-                json!({
-                    "name": entry.name,
-                    "seconds": entry.violation_time_ns as f64 / 1_000_000_000.0,
-                })
+                match &entry.error {
+                    Some(error) => json!({
+                        "name": entry.name,
+                        "seconds": Value::Null,
+                        "error": error,
+                    }),
+                    None => json!({
+                        "name": entry.name,
+                        "seconds": entry.violation_time_ns as f64 / 1_000_000_000.0,
+                    }),
+                }
             }).collect::<Vec<_>>(),
             "since": format_reference_time(report.reference_time_us),
         })
     });
-    Ok(json!({
+    let reason_bit_limitation = if let Some(fallback) = &status.fallback_reason {
+        format!(
+            "NVML nvmlDeviceGetCurrentClocksEventReasons was unavailable ({fallback}); fell back to \
+             nvmlDeviceGetCurrentClocksThrottleReasons, which decodes the 9 legacy bits and omits \
+             Board Limit (0x200) and Reliability (0x400); the violation entries Brd-Lim/Rel carry \
+             cumulative policy counters, not current-state bits"
+        )
+    } else {
+        "NVML nvmlDeviceGetCurrentClocksEventReasons decoded all 11 known reason bits (including \
+         Board Limit 0x200 and Reliability 0x400); the violation entries Brd-Lim/Rel carry \
+         cumulative policy counters, not current-state bits"
+            .to_string()
+    };
+    let mut value = json!({
+        "supported": true,
         "reasons": reasons_json,
+        "active_mask": status.active_mask,
+        "active_mask_hex": format!("0x{:016X}", status.active_mask),
+        "unknown_active_bits": status.unknown_active_bits,
+        "unknown_active_bits_hex": format!("0x{:016X}", status.unknown_active_bits),
+        "reason_source": status.source,
         "violation": violation_json,
-        "reason_bit_limitation": "NVML's legacy nvmlDeviceGetCurrentClocksThrottleReasons exposes 9 bits and omits Board Limit and Reliability reasons shown by newer nvidia-smi builds; the violation entries Brd-Lim/Rel carry cumulative policy counters, not current-state bits",
-    }))
+        "reason_bit_limitation": reason_bit_limitation,
+    });
+    if let Some(fallback) = &status.fallback_reason {
+        value["fallback_reason"] = json!(fallback);
+    }
+    Ok(value)
 }
 
 pub(super) fn exec_get_public_power_limit(
@@ -1999,7 +2066,13 @@ pub(super) fn exec_get_public_gpc_rail_volt_boost(target: &GpuTarget<'_>) -> Cli
 }
 
 pub(super) fn exec_get_autoboost_status(target: &GpuTarget<'_>) -> CliResult<Value> {
-    let state = run(target, QueryAutoBoost)?.output;
+    let state = match run(target, QueryAutoBoost) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(json!({"supported": false, "reason": reason}));
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(json!({
         "enabled": state.enabled,
         "default_enabled": state.default_enabled,
@@ -2011,7 +2084,13 @@ pub(super) fn exec_get_autoboost_support(
     invocation: &Invocation,
 ) -> CliResult<Value> {
     let api_type = parse_api_restriction_api(&invocation.positionals[0])?;
-    let state = run(target, QueryApiRestriction { api_type })?.output;
+    let state = match run(target, QueryApiRestriction { api_type }) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(json!({"supported": false, "reason": reason}));
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(json!({
         "api": api_restriction_api_label(state.api_type),
         "restricted": state.restricted,
@@ -2669,19 +2748,11 @@ pub(super) fn exec_get_rm_info(target: &GpuTarget<'_>) -> CliResult<Value> {
         "sm_count": info.sm_count,
         "num_tpc": info.num_tpc,
     });
-    // Unified-memory SoCs (e.g. GB10/GB20B) leave the discrete FB RAM
-    // fields unpopulated while L2/GR counts are still valid — explain
-    // the nulls instead of implying a failed decode.
-    if info.ram_size_kb.is_none()
-        && info.bus_width.is_none()
-        && info.ram_type.is_none()
-        && info.ram_vendor.is_none()
-        && (info.l2_cache_size.is_some() || info.sm_count.is_some() || info.num_tpc.is_some())
-    {
-        out["fb_ram_note"] = json!(
-            "FB_INFO RAM size/bus width/type/vendor are unpopulated on this \
-                     unified-memory SoC; L2 cache, ROP, SM and TPC counts remain valid"
-        );
+    // Unified-memory SoCs and some discrete/server configurations leave the
+    // FB RAM fields null while L2/GR counts remain valid — explain the nulls
+    // without assuming one platform family.
+    if let Some(note) = nvoc_core::rm::fb_ram_note(&info) {
+        out["fb_ram_note"] = json!(note);
     }
     Ok(out)
 }
@@ -5609,16 +5680,66 @@ pub(super) fn exec_get_vbios(target: &GpuTarget<'_>, invocation: &Invocation) ->
     }
 }
 
+/// Pure FreqsEnum sweep selector ceiling. `None` means the sweep must be
+/// skipped (fail-closed on unverified Hopper/unknown/unreadable architecture)
+/// unless the caller explicitly opted in via `NVOC_FREQ_ENUM_SWEEP`.
+pub(super) fn freqs_enum_sweep_max(blocked: bool, override_max: Option<u8>) -> Option<u8> {
+    match override_max {
+        Some(max) => Some(max.min(31)),
+        None if blocked => None,
+        None => Some(9),
+    }
+}
+
 pub(super) fn exec_get_private_freq_domain_status(
     target: &GpuTarget<'_>,
     invocation: &Invocation,
 ) -> CliResult<Value> {
-    // with a domain argument: detailed single-domain measure — the
-    // raw second-sample {counter, timestamp, extra} plus the
-    // accepted protocol form (V1 0x10020 / V2 0x20020), for
-    // counter-unit calibration (Pascal M) and forensics
+    // with a domain argument: direct-first safe MEASURE_FREQ (0x527FC458,
+    // RM 0x20809006), then (only where the architecture guard permits)
+    // the detailed counter-based measure with raw second-sample forensics.
     if let Some(pos) = invocation.positionals.first() {
         let domain_bit = parse_clk_domain(pos)?;
+        let direct = run(target, QueryNvapiClkDomainFreqDirect { domain_bit })?
+            .output
+            .filter(|d| d.freq_khz > 0);
+        if let Some(d) = direct {
+            nvoc_core::clear_status_error();
+            return Ok(json!({
+                "supported": true,
+                "source": "direct_measure",
+                "domain_bit": domain_bit,
+                "domain": format!("{:?}", d.domain),
+                "freq_khz": d.freq_khz,
+                "freq_mhz": (f64::from(d.freq_khz) * 1000.0).round() / 1_000_000.0,
+                "mem_scale_divisor": d.mem_scale_divisor,
+            }));
+        }
+        // Direct path yielded nothing. Never enter the counter-based detail
+        // read when nvapi-rs marks the counter MEASURE family blocked
+        // (GB10/SoC, unverified Hopper/GH100, unknown/unreadable arch).
+        let counter_blocked = run(target, QueryNvapiCounterMeasureBlocked)
+            .map(|r| r.output)
+            .unwrap_or(true);
+        if counter_blocked {
+            nvoc_core::clear_status_error();
+            let arch = run(target, QueryNvapiArchInfo)
+                .ok()
+                .map(|r| format!("{:?}", r.output.arch))
+                .unwrap_or_else(|| "unreadable architecture".to_string());
+            return Ok(json!({
+                "supported": false,
+                "domain_bit": domain_bit,
+                "source": "blocked",
+                "reason": format!(
+                    "direct MEASURE_FREQ (0x527FC458, RM 0x20809006) returned no frequency \
+                     for this domain and the counter-based MEASURE_FREQ detail \
+                     (0xFB8F61EC, RM 0x20809018) is intentionally blocked on {arch} \
+                     (GB10/SoC PMU halt hazard, unverified Hopper/GH100, or unknown/ \
+                     unreadable architecture); refusing the counter read"
+                ),
+            }));
+        }
         let detail = run(target, QueryNvapiClkDomainFreqDetail { domain_bit })?.output;
         return Ok(match detail {
             Some(d) => json!({
@@ -5717,60 +5838,73 @@ pub(super) fn exec_get_private_freq_domain_status(
     } else {
         None
     };
-    // Legal-frequency enumeration (FreqsEnum 0x40BDDB36, MHz):
-    // ≤7 points = the domain's pstate-bin table; ≥8 points = the
-    // full legal range on the domain's minimum granularity (tracks
-    // applied OC). The documented selector window is 0..=9 (the
-    // ClkDomains CONTROL mask); 10..=31 is an unattributed research
-    // sweep — pre-Ada/GRID handler bounds are unverified and an
-    // out-of-table selector can stall RM. Default 0..=9;
-    // NVOC_FREQ_ENUM_SWEEP raises the ceiling for deliberate probe
-    // work.
-    let sweep_max = std::env::var("NVOC_FREQ_ENUM_SWEEP")
+    // Legal-frequency enumeration (FreqsEnum 0x40BDDB36, RM 0x2080901a,
+    // MHz): ≤7 points = pstate-bin table; ≥8 points = full legal range.
+    // Selector sweeps are unverified on Hopper/GH100 (first-live H100; the
+    // 580 shim handler 0x37af0 does not validate selectors) and unknown or
+    // unreadable architectures, so fail closed by default. The legacy
+    // 0..=9 sweep only runs on architectures with prior live coverage;
+    // NVOC_FREQ_ENUM_SWEEP is the explicit bisection opt-in (and raises the
+    // ceiling to at most 31).
+    let override_max = std::env::var("NVOC_FREQ_ENUM_SWEEP")
         .ok()
-        .and_then(|raw| raw.parse::<u8>().ok())
-        .unwrap_or(9)
-        .min(31);
-    let freq_ranges: Vec<Value> = (0u8..=sweep_max)
-        .filter_map(|sel| {
-            match run(target, QueryNvapiClkDomainFreqsEnum { selector: sel }) {
-                Ok(report) => {
-                    let fe = report.output?;
-                    let pts = &fe.freqs_mhz;
-                    let domain = freqs_enum_selector_name(sel);
-                    if pts.len() >= 8 {
-                        // uniform-step range: report min/max/step; a
-                        // non-uniform grid degrades to the full table
-                        let step = pts[1].saturating_sub(pts[0]);
-                        let uniform = pts.windows(2).all(|w| w[1] - w[0] == step);
-                        Some(json!({
-                            "selector": sel,
-                            "domain": domain,
-                            "kind": "freq_range",
-                            "min_mhz": pts.first(),
-                            "max_mhz": pts.last(),
-                            "step_mhz": if uniform { Some(step) } else { None },
-                            "points": pts.len(),
-                        }))
-                    } else {
-                        Some(json!({
-                            "selector": sel,
-                            "domain": domain,
-                            "kind": "pstate_bins",
-                            "points_mhz": pts,
-                        }))
+        .and_then(|raw| raw.parse::<u8>().ok());
+    let enum_blocked = run(target, QueryNvapiFreqsEnumBlocked)
+        .map(|r| r.output)
+        .unwrap_or(true);
+    let sweep_max = freqs_enum_sweep_max(enum_blocked, override_max);
+    let mut freq_ranges_note: Option<String> = None;
+    let freq_ranges: Vec<Value> = match sweep_max {
+        None => {
+            freq_ranges_note = Some(
+                "FreqsEnum sweep (0x40BDDB36, RM 0x2080901a) skipped: architecture gate is \
+                 fail-closed for unverified Hopper/GH100, unknown or unreadable architectures; \
+                 set NVOC_FREQ_ENUM_SWEEP for an explicit bisection opt-in"
+                    .to_string(),
+            );
+            Vec::new()
+        }
+        Some(sweep_max) => (0u8..=sweep_max)
+            .filter_map(|sel| {
+                match run(target, QueryNvapiClkDomainFreqsEnum { selector: sel }) {
+                    Ok(report) => {
+                        let fe = report.output?;
+                        let pts = &fe.freqs_mhz;
+                        let domain = freqs_enum_selector_name(sel);
+                        if pts.len() >= 8 {
+                            // uniform-step range: report min/max/step; a
+                            // non-uniform grid degrades to the full table
+                            let step = pts[1].saturating_sub(pts[0]);
+                            let uniform = pts.windows(2).all(|w| w[1] - w[0] == step);
+                            Some(json!({
+                                "selector": sel,
+                                "domain": domain,
+                                "kind": "freq_range",
+                                "min_mhz": pts.first(),
+                                "max_mhz": pts.last(),
+                                "step_mhz": if uniform { Some(step) } else { None },
+                                "points": pts.len(),
+                            }))
+                        } else {
+                            Some(json!({
+                                "selector": sel,
+                                "domain": domain,
+                                "kind": "pstate_bins",
+                                "points_mhz": pts,
+                            }))
+                        }
                     }
+                    _ => None,
                 }
-                _ => None,
-            }
-        })
-        .collect();
+            })
+            .collect(),
+    };
     // The direct pass, FreqsEnum sweep, and batch fallback may leave
     // an unrelated shared status error behind; clear it so the
     // explained supported:false refusal (or measured result) does not
     // inherit a stale last_error from an optional enrichment read.
     nvoc_core::clear_status_error();
-    Ok(if domains.is_empty() {
+    let mut value = if domains.is_empty() {
         json!({
             "supported": false,
             "freqs": [],
@@ -5842,7 +5976,13 @@ pub(super) fn exec_get_private_freq_domain_status(
                            yielded none and the counter batch returned no result",
             }),
         }
-    })
+    };
+    if let Some(note) = freq_ranges_note
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("freq_ranges_note".to_string(), json!(note));
+    }
+    Ok(value)
 }
 
 pub(super) fn exec_set_private_vftable_point_offset(

@@ -3,6 +3,8 @@ pub mod dll_path;
 #[cfg(feature = "doctor")]
 pub mod doctor;
 #[cfg(feature = "doctor")]
+pub mod doctor_baselines;
+#[cfg(feature = "doctor")]
 pub(crate) mod doctor_matrix;
 mod error;
 mod gpu;
@@ -55,6 +57,8 @@ pub use doctor::{
     INTERFACE_VERSION_EX_ID, INTERFACE_VERSION_STRING_ID, NvapiDoctorEntry, NvapiDoctorMatrixEntry,
     NvapiDoctorMatrixSummary, NvapiDoctorReport, NvapiInterfaceClass, nvapi_doctor_report,
 };
+#[cfg(feature = "doctor")]
+pub use doctor_baselines::DoctorBaseline;
 pub use error::Error;
 pub use gpu::{GpuSelector, nvapi_interface_version};
 pub use gpu_type::{
@@ -69,21 +73,22 @@ pub use operation::{
     PrivateVfPairWrite, ProbeVoltageLimits, QueryApiRestriction, QueryAutoBoost, QueryClockOffset,
     QueryDisplays, QueryDomainVfpIndices, QueryDomainVfpPoints, QueryEdid, QueryFanInfo,
     QueryGpuInfo, QueryGpuSettings, QueryGpuStatus, QueryLegacyCoreOvervoltRanges,
-    QueryLegacyP0CoreMaxVoltageDelta, QueryNvapiAdcDevices, QueryNvapiBarInfo,
+    QueryLegacyP0CoreMaxVoltageDelta, QueryNvapiAdcDevices, QueryNvapiArchInfo, QueryNvapiBarInfo,
     QueryNvapiBoostLocks, QueryNvapiClkDomainFieldSlots, QueryNvapiClkDomainFreq,
     QueryNvapiClkDomainFreqDetail, QueryNvapiClkDomainFreqDirect, QueryNvapiClkDomainFreqsBatch,
     QueryNvapiClkDomainFreqsEnum, QueryNvapiClkDomains, QueryNvapiClkVfControl,
     QueryNvapiClkVfPoints, QueryNvapiCompactThermalPolicies, QueryNvapiComputeCaps,
-    QueryNvapiCoolerInfo, QueryNvapiCoreVoltageControl, QueryNvapiDNotifier,
-    QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit, QueryNvapiI2cRead,
-    QueryNvapiOcScannerIncomplete, QueryNvapiPStateLevels, QueryNvapiPStateLockStatus,
-    QueryNvapiPmgrVoltageArbiter, QueryNvapiPowerCeiling, QueryNvapiPowerChannels,
-    QueryNvapiPowerCommand, QueryNvapiPstates20Private, QueryNvapiRatedTdp,
-    QueryNvapiRegisterThermals, QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies,
-    QueryNvapiTargetTempPolicyIndex, QueryNvapiTgpWattRange, QueryNvapiThermalChannels,
-    QueryNvapiThermalInputs, QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings,
-    QueryNvapiThermalSim, QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices,
-    QueryNvapiVoltRails, QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
+    QueryNvapiCoolerInfo, QueryNvapiCoreVoltageControl, QueryNvapiCounterMeasureBlocked,
+    QueryNvapiDNotifier, QueryNvapiFanPolicyInfo, QueryNvapiFramerateLimit,
+    QueryNvapiFreqsEnumBlocked, QueryNvapiI2cRead, QueryNvapiOcScannerIncomplete,
+    QueryNvapiPStateLevels, QueryNvapiPStateLockStatus, QueryNvapiPmgrVoltageArbiter,
+    QueryNvapiPowerCeiling, QueryNvapiPowerChannels, QueryNvapiPowerCommand,
+    QueryNvapiPstates20Private, QueryNvapiRatedTdp, QueryNvapiRegisterThermals,
+    QueryNvapiTargetRemoveTdpFlags, QueryNvapiTargetTempPolicies, QueryNvapiTargetTempPolicyIndex,
+    QueryNvapiTgpWattRange, QueryNvapiThermalChannels, QueryNvapiThermalInputs,
+    QueryNvapiThermalPoliciesStatus, QueryNvapiThermalSettings, QueryNvapiThermalSim,
+    QueryNvapiTopRelsRatio, QueryNvapiVfeTables, QueryNvapiVoltDevices, QueryNvapiVoltRails,
+    QueryPowerControl, QueryPowerLimits, QueryPstateBaseVoltage, QueryPstates,
     QuerySupportedApplicationsClocks, QueryTdpTempLimits, QueryTemperatureThresholds,
     QueryThrottleReasons, QueryTopRelsRelations, QueryVbiosImage, QueryVbiosMxmVersion,
     QueryVbiosOemInfo, QueryVbiosOverrideStatus, QueryVbiosSecurityInfo, QueryVbiosStatusString,
@@ -131,7 +136,7 @@ pub use result::{
     PStateLevelsInfo, PowerLimits, PowerModeStatus, PstateBaseVoltage, PstateClockRange,
     SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
     TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
-    VbiosDirectPatchApply, VbiosDirectPatchEntry, VbiosImageReadout, VbiosOemInfo,
+    ThrottleStatus, VbiosDirectPatchApply, VbiosDirectPatchEntry, VbiosImageReadout, VbiosOemInfo,
     VbiosOverrideAdapterStatus, VbiosOverrideApply, VbiosOverrideClear, VbiosOverridePowerPatch,
     VbiosRomOverrideFragment, VbiosSecurityInfo, VfeTablesState, VfeVarWrite, ViolationEntry,
     ViolationStatusReport, VoltageBoostState, VoltageFrequencyCheck, VoltageLimits,

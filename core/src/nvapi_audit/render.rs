@@ -772,6 +772,30 @@ fn opt_i32_value(value: Option<i32>) -> Value {
     value.map_or(Value::Null, |v| Value::Number(v.into()))
 }
 
+/// Select the `nvidia-smi` row matching the resolved NVAPI GPU id (derived
+/// from `pci_bus_id` with domain awareness). Only a single-device host may
+/// fall back to its sole row when the selector does not map.
+fn selected_health_device<'a>(
+    health: &'a HealthReport,
+    gpu_selector: &str,
+) -> Option<&'a BTreeMap<String, String>> {
+    if let Some(target) = super::windows_events::parse_gpu_selector_id(gpu_selector) {
+        if let Some(device) = health.devices.iter().find(|device| {
+            device
+                .get("pci_bus_id")
+                .and_then(|bus| super::windows_events::parse_pci_bus_gpu_id(bus))
+                == Some(target)
+        }) {
+            return Some(device);
+        }
+    }
+    if health.devices.len() == 1 {
+        health.devices.first()
+    } else {
+        None
+    }
+}
+
 /// Capture `get-info`, `doctor`, driver version and host identity.
 pub(crate) fn capture_identity(
     exec: &dyn ProcessExecutor,
@@ -788,9 +812,7 @@ pub(crate) fn capture_identity(
     let platform = platform_string();
     let kernel = kernel_release();
     let nvrm_version_file = safe_read_text(Path::new("/proc/driver/nvidia/version"), 2000);
-    let mut driver_version = health
-        .devices
-        .first()
+    let mut driver_version = selected_health_device(health, gpu)
         .and_then(|device| device.get("driver_version"))
         .filter(|value| !value.is_empty())
         .cloned();
@@ -922,7 +944,7 @@ pub(crate) fn build_gpu_summary(
         .and_then(Value::as_object)
         .and_then(|map| map.get("output"))
         .and_then(Value::as_object);
-    let device = health.devices.first();
+    let device = selected_health_device(health, gpu_selector);
     let gpu_id = match info_map.and_then(|map| map.get("id")) {
         Some(Value::Number(number)) => {
             if let Some(value) = number.as_u64() {
@@ -1114,6 +1136,11 @@ pub fn render_markdown(report: &super::AuditReport) -> String {
         ("Host", Some(env.hostname.clone())),
         ("Uname", Some(env.uname.clone())),
         ("CLI", Some(runner.cli.clone())),
+        (
+            "Requested GPU selector",
+            runner.requested_gpu_selector.clone(),
+        ),
+        ("GPU selector source", runner.gpu_selector_source.clone()),
         ("CLI timeout (s)", Some(python_float_str(runner.timeout_s))),
         ("Xid guard", Some(runner.xid_guard_summary.clone())),
         ("Env stripped from child", Some(env_stripped)),
@@ -1260,6 +1287,59 @@ pub fn render_markdown(report: &super::AuditReport) -> String {
             "- interface_version: `{}`",
             render_json_value_opt(doctor.interface_version.as_ref())
         ));
+        if let Some(source) = doctor
+            .interface_version_source
+            .as_ref()
+            .filter(|value| python_truthy(value))
+        {
+            lines.push(format!(
+                "- interface_version_source: `{}`",
+                md_cell_str(&python_display_value(source), 120)
+            ));
+        }
+        if let Some(warning) = doctor
+            .interface_version_warning
+            .as_ref()
+            .filter(|value| python_truthy(value))
+        {
+            lines.push(format!(
+                "- interface_version_warning: `{}`",
+                md_cell_str(&python_display_value(warning), 300)
+            ));
+        }
+        if let Some(driver) = doctor
+            .driver_version
+            .as_ref()
+            .filter(|value| python_truthy(value))
+        {
+            if let Some(branch) = doctor
+                .build_branch
+                .as_ref()
+                .filter(|value| python_truthy(value))
+            {
+                lines.push(format!(
+                    "- driver_version: `{}` (build branch `{}`)",
+                    md_cell_str(&python_display_value(driver), 80),
+                    md_cell_str(&python_display_value(branch), 80)
+                ));
+            } else {
+                lines.push(format!(
+                    "- driver_version: `{}`",
+                    md_cell_str(&python_display_value(driver), 80)
+                ));
+            }
+        }
+        if let Some(matrix_baseline) = &doctor.matrix_baseline {
+            lines.push(format!(
+                "- matrix_baseline: `{}`{}",
+                md_cell_str(matrix_baseline, 80),
+                doctor
+                    .baseline_status
+                    .as_deref()
+                    .map(|status| format!(" ({})", md_cell_str(status, 40)))
+                    .unwrap_or_default()
+            ));
+        }
         if let Some(load_error) = doctor
             .load_error
             .as_ref()
@@ -1275,6 +1355,26 @@ pub fn render_markdown(report: &super::AuditReport) -> String {
                 "- matrix_summary: `{}`",
                 md_cell_str(&python_display_value(matrix), 400)
             ));
+            if let Some(object) = matrix.as_object() {
+                for key in [
+                    "matrix_baseline",
+                    "baseline_status",
+                    "baseline_expected",
+                    "baseline_resolved",
+                    "newer_surface_missing",
+                    "degraded_missing",
+                    "legacy_extra_expected",
+                    "legacy_extra_resolved",
+                    "legacy_extra_missing",
+                ] {
+                    if let Some(value) = object.get(key) {
+                        lines.push(format!(
+                            "- matrix_summary.{key}: `{}`",
+                            md_cell_str(&python_display_value(value), 500)
+                        ));
+                    }
+                }
+            }
         }
         lines.push(format!(
             "- entries: {} total, {} resolved, {} missing",

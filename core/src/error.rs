@@ -14,6 +14,11 @@ quick_error! {
         ParseFloat(err: ParseFloatError) {from()source(err)display("{}", err)}
         Str(err: &'static str) {from()display("{}", err)}
         FeatureUnsupportedErr{display("Feature unsupported")}
+        /// Capability/API refusal from the driver or library. Distinct from a
+        /// generic failure so CLI commands can report a structured
+        /// `supported:false` refusal and the audit classifier maps it to
+        /// UNSUPPORTED instead of ERROR.
+        Unsupported(reason: String) {display("not supported: {}", reason)}
         Custom(err: String) { from() display("{}", err) }  // Corrected syntax
     }
 }

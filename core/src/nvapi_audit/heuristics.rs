@@ -31,6 +31,14 @@ pub struct DoctorEntry {
 pub struct DoctorSummary {
     pub all_resolved: Option<Value>,
     pub interface_version: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_version_source: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_version_warning: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_branch: Option<Value>,
     pub load_error: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -42,6 +50,10 @@ pub struct DoctorSummary {
     pub matrix_drift: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_missing: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix_summary: Option<Value>,
     pub entry_count: usize,
@@ -69,6 +81,16 @@ impl DoctorSummary {
         if let Some(platform) = &self.platform {
             map.insert("platform".to_string(), json!(platform));
         }
+        for (key, value) in [
+            ("interface_version_source", &self.interface_version_source),
+            ("interface_version_warning", &self.interface_version_warning),
+            ("driver_version", &self.driver_version),
+            ("build_branch", &self.build_branch),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.to_string(), value.clone());
+            }
+        }
         if let Some(compat_ok) = self.compat_ok {
             map.insert("compat_ok".to_string(), json!(compat_ok));
         }
@@ -83,6 +105,12 @@ impl DoctorSummary {
         }
         if let Some(expected_missing) = &self.expected_missing {
             map.insert("expected_missing".to_string(), json!(expected_missing));
+        }
+        if let Some(matrix_baseline) = &self.matrix_baseline {
+            map.insert("matrix_baseline".to_string(), json!(matrix_baseline));
+        }
+        if let Some(baseline_status) = &self.baseline_status {
+            map.insert("baseline_status".to_string(), json!(baseline_status));
         }
         if let Some(matrix_summary) = &self.matrix_summary {
             map.insert("matrix_summary".to_string(), matrix_summary.clone());
@@ -102,6 +130,14 @@ pub struct DoctorInterfaces {
     pub rc: Option<i32>,
     pub all_resolved: Option<Value>,
     pub interface_version: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_version_source: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_version_warning: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_branch: Option<Value>,
     pub load_error: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -113,6 +149,10 @@ pub struct DoctorInterfaces {
     pub matrix_drift: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_missing: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix_summary: Option<Value>,
     pub entry_count: usize,
@@ -127,12 +167,18 @@ impl DoctorInterfaces {
             rc,
             all_resolved: summary.all_resolved.clone(),
             interface_version: summary.interface_version.clone(),
+            interface_version_source: summary.interface_version_source.clone(),
+            interface_version_warning: summary.interface_version_warning.clone(),
+            driver_version: summary.driver_version.clone(),
+            build_branch: summary.build_branch.clone(),
             load_error: summary.load_error.clone(),
             platform: summary.platform.clone(),
             compat_ok: summary.compat_ok,
             all_expected_resolved: summary.all_expected_resolved,
             matrix_drift: summary.matrix_drift,
             expected_missing: summary.expected_missing.clone(),
+            matrix_baseline: summary.matrix_baseline.clone(),
+            baseline_status: summary.baseline_status.clone(),
             matrix_summary: summary.matrix_summary.clone(),
             entry_count: summary.entry_count,
             resolved_count: summary.resolved_count,
@@ -145,12 +191,18 @@ impl DoctorInterfaces {
         DoctorSummary {
             all_resolved: self.all_resolved.clone(),
             interface_version: self.interface_version.clone(),
+            interface_version_source: self.interface_version_source.clone(),
+            interface_version_warning: self.interface_version_warning.clone(),
+            driver_version: self.driver_version.clone(),
+            build_branch: self.build_branch.clone(),
             load_error: self.load_error.clone(),
             platform: self.platform.clone(),
             compat_ok: self.compat_ok,
             all_expected_resolved: self.all_expected_resolved,
             matrix_drift: self.matrix_drift,
             expected_missing: self.expected_missing.clone(),
+            matrix_baseline: self.matrix_baseline.clone(),
+            baseline_status: self.baseline_status.clone(),
             matrix_summary: self.matrix_summary.clone(),
             entry_count: self.entry_count,
             resolved_count: self.resolved_count,
@@ -447,12 +499,18 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
         return DoctorSummary {
             all_resolved: None,
             interface_version: None,
+            interface_version_source: None,
+            interface_version_warning: None,
+            driver_version: None,
+            build_branch: None,
             load_error: None,
             platform: None,
             compat_ok: None,
             all_expected_resolved: None,
             matrix_drift: None,
             expected_missing: None,
+            matrix_baseline: None,
+            baseline_status: None,
             matrix_summary: None,
             entry_count: 0,
             resolved_count: 0,
@@ -496,9 +554,28 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
                 .map(python_display_value)
                 .collect::<Vec<String>>()
         });
+    let matrix_summary = root
+        .get("matrix_summary")
+        .filter(|value| !value.is_null())
+        .cloned();
+    let baseline_field = |key: &str| {
+        root.get(key)
+            .and_then(Value::as_str)
+            .or_else(|| {
+                matrix_summary
+                    .as_ref()
+                    .and_then(|summary| summary.get(key))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+    };
     DoctorSummary {
         all_resolved: get_opt(root, "all_resolved"),
         interface_version: get_opt(root, "interface_version"),
+        interface_version_source: get_opt(root, "interface_version_source"),
+        interface_version_warning: get_opt(root, "interface_version_warning"),
+        driver_version: get_opt(root, "driver_version"),
+        build_branch: get_opt(root, "build_branch"),
         load_error: get_opt(root, "load_error"),
         platform: root
             .get("platform")
@@ -508,10 +585,9 @@ pub fn summarize_doctor(parsed: &Value) -> DoctorSummary {
         all_expected_resolved: root.get("all_expected_resolved").and_then(Value::as_bool),
         matrix_drift: root.get("matrix_drift").and_then(Value::as_bool),
         expected_missing,
-        matrix_summary: root
-            .get("matrix_summary")
-            .filter(|value| !value.is_null())
-            .cloned(),
+        matrix_baseline: baseline_field("matrix_baseline"),
+        baseline_status: baseline_field("baseline_status"),
+        matrix_summary,
         entry_count: entries.len(),
         resolved_count,
         missing,
@@ -564,11 +640,23 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
             .as_ref()
             .is_some_and(|missing| !missing.is_empty());
         let all_expected_failed = summary.all_expected_resolved == Some(false);
+        let baseline_unverified = summary
+            .baseline_status
+            .as_deref()
+            .or_else(|| {
+                summary
+                    .matrix_summary
+                    .as_ref()
+                    .and_then(|matrix| matrix.get("baseline_status"))
+                    .and_then(Value::as_str)
+            })
+            .is_some_and(|status| status != "matched");
         if !load_error_present
             && version_present
             && !matrix_drift
             && !expected_missing
             && !all_expected_failed
+            && !baseline_unverified
         {
             return (
                 "OK".to_string(),
@@ -619,6 +707,20 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
     }
     if let Some(matrix_drift) = summary.matrix_drift {
         parts.push(format!("matrix_drift={matrix_drift}"));
+    }
+    if let Some(status) = summary
+        .baseline_status
+        .as_deref()
+        .or_else(|| {
+            summary
+                .matrix_summary
+                .as_ref()
+                .and_then(|matrix| matrix.get("baseline_status"))
+                .and_then(Value::as_str)
+        })
+        .filter(|status| *status != "matched")
+    {
+        parts.push(format!("baseline_status={status}"));
     }
     if parts.len() == 1 {
         return (
@@ -706,7 +808,7 @@ fn is_word_char(ch: char) -> bool {
 
 fn matches_unsupported_pattern(message: &str) -> bool {
     let lower = message.to_lowercase();
-    const NEEDLES: [&str; 20] = [
+    const NEEDLES: [&str; 26] = [
         "not supported",
         "not_supported",
         "notsupported",
@@ -727,6 +829,12 @@ fn matches_unsupported_pattern(message: &str) -> bool {
         "unavailable",
         "not present",
         "not exposed",
+        "functionnotfound",
+        "function not found",
+        "function symbol failed to load",
+        "couldn't be found in a shared library",
+        "failedtoloadsymbol",
+        "failed to load symbol",
     ];
     if NEEDLES.iter().any(|needle| lower.contains(needle)) {
         return true;

@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 /// Environment controls/overrides that must never reach a probed child.
 /// In addition to exact names, all `NVOC_*` variables are stripped.
-pub const DANGEROUS_ENV_EXACT: [&str; 8] = [
+pub const DANGEROUS_ENV_EXACT: [&str; 9] = [
+    "NVOC_ALLOW_COUNTER_MEASURE",
     "NVOC_GB10_ALLOW_COUNTER_MEASURE",
     "NVOC_GB10_DISABLE_DIRECT_MEASURE",
     "NVOC_ALLOW_VFE_VAR0_WRITE",

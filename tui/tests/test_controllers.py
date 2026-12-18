@@ -2197,6 +2197,11 @@ def test_overclock_xbar_supported_arch_heuristic() -> None:
     # Volta (server-card generation between P100 and T4) is allowed through.
     app_gv = _oc_app(codename="GV100")
     assert OverclockController(app_gv).xbar_supported() is True
+    # Hopper (H100/H200/H800) is allowed through by chip code and friendly name.
+    app_gh = _oc_app(codename="GH100")
+    assert OverclockController(app_gh).xbar_supported() is True
+    app_hopper = _oc_app(gpu_architecture="Hopper")
+    assert OverclockController(app_hopper).xbar_supported() is True
     # 9-series and below stay hidden.
     app_980 = _oc_app(gpu_name="NVIDIA GeForce GTX 980")
     assert OverclockController(app_980).xbar_supported() is False

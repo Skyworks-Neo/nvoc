@@ -45,6 +45,27 @@ pub fn collect(minor_number: u32) -> Result<RmGpuInfo, Error> {
     imp::collect(minor_number)
 }
 
+/// Explanatory note when FB_INFO RAM fields are absent while the GR/L2
+/// summary succeeded. Kept platform-neutral: unified-memory SoCs and some
+/// discrete/server configurations can omit these FB_INFO indices or return
+/// zero; the absence is not proof of a unified-memory design.
+pub fn fb_ram_note(info: &RmGpuInfo) -> Option<&'static str> {
+    if info.ram_size_kb.is_none()
+        && info.bus_width.is_none()
+        && info.ram_type.is_none()
+        && info.ram_vendor.is_none()
+        && (info.l2_cache_size.is_some() || info.sm_count.is_some() || info.num_tpc.is_some())
+    {
+        Some(
+            "FB_INFO RAM size/bus width/type/vendor are unavailable or unpopulated on this \
+             GPU/platform (e.g. unified-memory SoC or unsupported FB_INFO fields); L2 cache, \
+             ROP, SM and TPC counts remain valid",
+        )
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::ffi::c_void;
@@ -590,6 +611,20 @@ mod imp {
             assert_eq!(partial.ram_type, None);
             assert_eq!(partial.l2_cache_size, None);
             assert_eq!(partial.ram_vendor, None);
+        }
+
+        #[test]
+        fn fb_ram_note_is_platform_neutral_and_requires_gr_proof() {
+            let mut info = RmGpuInfo::default();
+            assert!(super::super::fb_ram_note(&info).is_none());
+            info.sm_count = Some(132);
+            info.l2_cache_size = Some(50 * 1024 * 1024);
+            let note = super::super::fb_ram_note(&info).expect("note for populated GR/L2");
+            assert!(note.contains("unavailable or unpopulated"), "{note}");
+            assert!(note.contains("GPU/platform"), "{note}");
+            assert!(!note.contains("unified-memory SoC;"), "{note}");
+            info.ram_size_kb = Some(80 * 1024 * 1024);
+            assert!(super::super::fb_ram_note(&info).is_none());
         }
     }
 }

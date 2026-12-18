@@ -111,14 +111,13 @@ pub(crate) fn parse_gpu_selector_id(selector: &str) -> Option<u32> {
     }
 }
 
-/// Derive the NVAPI/event GPU id (`pci_bus * 256`) from an `nvidia-smi`
-/// `pci.bus_id` value such as `00000000:01:00.0`.
+/// Derive the NVAPI/event GPU id (`(domain << 16) | (bus << 8)`) from an
+/// `nvidia-smi` `pci.bus_id` value such as `00000000:01:00.0` or
+/// `0000000F:01:00.0` (GB10 domain 0xF → `0xF0100`).
 pub(crate) fn parse_pci_bus_gpu_id(pci_bus_id: &str) -> Option<u32> {
-    let mut parts = pci_bus_id.trim().split(':');
-    let _domain = parts.next()?;
-    let bus = parts.next()?.trim();
-    let bus = u32::from_str_radix(bus, 16).ok()?;
-    bus.checked_mul(256)
+    crate::target::GpuId::from_pci_str(pci_bus_id.trim())
+        .ok()
+        .map(|id| id.0)
 }
 
 /// Resolve the event-GPUID target from the `--gpu` selector and the
@@ -176,14 +175,18 @@ pub(crate) fn gpuid_matches(raw: &str, target: u32) -> bool {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
+    // Older payloads print only the bus-derived 16-bit handle (`0x100`) and
+    // cannot encode a PCI domain; when the resolved target carries a nonzero
+    // domain, also accept its legacy low-16-bit form (fail-closed over-match).
+    let legacy_target = (target > 0xFFFF).then_some(target & 0xFFFF);
     if let Ok(hex) = u32::from_str_radix(digits, 16) {
-        if hex == target {
+        if hex == target || legacy_target == Some(hex) {
             return true;
         }
     }
     if digits.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(dec) = digits.parse::<u32>() {
-            if dec == target {
+            if dec == target || legacy_target == Some(dec) {
                 return true;
             }
         }
@@ -660,9 +663,13 @@ mod tests {
         assert_eq!(parse_gpu_selector_id("256"), Some(256));
         assert_eq!(parse_pci_bus_gpu_id("00000000:01:00.0"), Some(0x100));
         assert_eq!(parse_pci_bus_gpu_id("0000:0A:00.0"), Some(0xA00));
+        assert_eq!(parse_pci_bus_gpu_id("0000000F:01:00.0"), Some(0xF0100));
         assert!(gpuid_matches("256", 256));
         assert!(gpuid_matches("100", 0x100));
+        assert!(gpuid_matches("100", 0xF0100));
+        assert!(gpuid_matches("256", 0xF0100));
         assert!(!gpuid_matches("abc", 0x100));
+        assert!(!gpuid_matches("200", 0xF0100));
     }
 
     #[test]

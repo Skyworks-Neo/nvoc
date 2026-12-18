@@ -1725,6 +1725,8 @@ def test_xbar_supported_arch_chip_codes() -> None:
     assert f("ad107m") is True  # Ada (40系 laptop)
     assert f("AD107M:A1") is True
     assert f("ga102") is True  # Ampere (30系)
+    assert f("gh100") is True  # Hopper (H100/H200/H800)
+    assert f("gh100:a1") is True
     assert f("gb202") is True  # Blackwell (50系)
     assert f("gp104") is True  # Pascal (10系) — Xbar offset live-verified
     assert f("gv100") is True  # Volta — allowed through alongside Pascal
@@ -1738,6 +1740,7 @@ def test_xbar_supported_arch_friendly_names() -> None:
     assert f("Turing") is True
     assert f("Ampere") is True
     assert f("Ada") is True
+    assert f("Hopper") is True
     assert f("Blackwell") is True
     assert f("Pascal") is True  # Xbar offset live-verified on Pascal
     assert f("Volta") is True

@@ -180,14 +180,15 @@ pub fn bdf_for_minor(root: &Path, minor: u32) -> Result<String, Error> {
 /// sysfs ROM dump（`echo 1 > …/rom` → 读 → `echo 0 > …/rom`；需 root）。
 pub fn read_sysfs_rom(root: &Path, bdf: &str) -> Result<Vec<u8>, Error> {
     let rom = root.join("sys/bus/pci/devices").join(bdf).join("rom");
-    // Integrated/SoC GPUs (e.g. GB10) have no PCI option-ROM BAR, so the
-    // attribute does not exist at all. Say that instead of blaming root and
-    // reading back empty.
+    // Some GPUs/platforms expose no PCI option-ROM BAR (integrated/SoC parts,
+    // passive server cards, or firmware-restricted configurations), so the
+    // attribute does not exist at all. Keep the "no option-ROM" capability
+    // wording without assuming a specific SoC generation.
     if !rom.exists() {
         return Err(Error::from(format!(
-            "linux vbios: {bdf} exposes no option-ROM sysfs attribute (integrated/SoC GPU \
-             without a ROM BAR, e.g. GB10); the raw VBIOS image is not readable via \
-             pci-sysfs on this platform"
+            "linux vbios: {bdf} exposes no option-ROM sysfs attribute (no ROM BAR exposed: \
+             integrated/SoC GPU, platform or firmware restricted); the raw VBIOS image is \
+             not readable via pci-sysfs on this platform"
         )));
     }
     std::fs::write(&rom, "1").map_err(|e| {
@@ -2050,8 +2051,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// 集成/SoC GPU（GB10）没有 option-ROM BAR：`rom` 属性根本不存在。
-    /// 报平台缺口，而不是把 ENOENT 说成 root 权限问题。
+    /// 无 option-ROM BAR 的平台（集成/SoC、被动散热服务器卡或固件限制）
+    /// `rom` 属性不存在：报平台缺口，而不是把 ENOENT 说成 root 权限问题，
+    /// 也不绑定具体 SoC 型号。
     #[test]
     fn missing_rom_attribute_reports_platform_gap() {
         let root = temp_root("no-rom");
@@ -2059,7 +2061,8 @@ mod tests {
         let err = read_sysfs_rom(&root, "000f-01-00-0").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("no option-ROM sysfs attribute"), "{msg}");
-        assert!(msg.contains("GB10"), "{msg}");
+        assert!(msg.contains("no ROM BAR exposed"), "{msg}");
+        assert!(!msg.contains("GB10"), "{msg}");
         let _ = std::fs::remove_dir_all(root);
     }
 

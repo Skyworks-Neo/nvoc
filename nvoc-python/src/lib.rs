@@ -1305,6 +1305,28 @@ fn normalize_settings(target: &GpuTarget<'_>) -> PyResultValue {
                 ("max_core_mhz", u64_value(item.max_core_mhz as u64)),
                 ("min_memory_mhz", u64_value(item.min_memory_mhz as u64)),
                 ("max_memory_mhz", u64_value(item.max_memory_mhz as u64)),
+                (
+                    "core_clock_supported",
+                    bool_value(item.core_clock_supported),
+                ),
+                (
+                    "memory_clock_supported",
+                    bool_value(item.memory_clock_supported),
+                ),
+                (
+                    "core_clock_error",
+                    item.core_clock_error
+                        .as_deref()
+                        .map(text)
+                        .unwrap_or(Value::Null),
+                ),
+                (
+                    "memory_clock_error",
+                    item.memory_clock_error
+                        .as_deref()
+                        .map(text)
+                        .unwrap_or(Value::Null),
+                ),
             ]));
         }
         map.insert("supported_pstates".into(), Value::Array(labels));
@@ -1437,6 +1459,28 @@ fn normalize_pstates(target: &GpuTarget<'_>) -> PyResultValue {
                 ("max_core_mhz", u64_value(item.max_core_mhz as u64)),
                 ("min_memory_mhz", u64_value(item.min_memory_mhz as u64)),
                 ("max_memory_mhz", u64_value(item.max_memory_mhz as u64)),
+                (
+                    "core_clock_supported",
+                    bool_value(item.core_clock_supported),
+                ),
+                (
+                    "memory_clock_supported",
+                    bool_value(item.memory_clock_supported),
+                ),
+                (
+                    "core_clock_error",
+                    item.core_clock_error
+                        .as_deref()
+                        .map(text)
+                        .unwrap_or(Value::Null),
+                ),
+                (
+                    "memory_clock_error",
+                    item.memory_clock_error
+                        .as_deref()
+                        .map(text)
+                        .unwrap_or(Value::Null),
+                ),
             ])
         })
         .collect();
@@ -1503,9 +1547,9 @@ fn normalize_temperature_thresholds(target: &GpuTarget<'_>) -> PyResultValue {
 }
 
 fn normalize_throttle_reasons(target: &GpuTarget<'_>) -> PyResultValue {
-    let items = run(target, QueryThrottleReasons)
-        .map_err(to_py_err)?
-        .output
+    let status = run(target, QueryThrottleReasons).map_err(to_py_err)?.output;
+    let items = status
+        .reasons
         .into_iter()
         .map(|item| {
             value_object([

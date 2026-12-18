@@ -1340,12 +1340,12 @@ class OverclockTab:
 
         Three signals, in priority order:
         1. Chip codes from the codename or the arch string (gp104, tu106,
-           ga102, ad107, gb202 — optionally suffixed ":rev", "-B",
+           ga102, gh100, ad107, gb202 — optionally suffixed ":rev", "-B",
            " (process)"). The codename matters: on Ada the pynvoc ArchInfo
            enum has no AD variant and reports
            ``gpu_architecture = 'Unknown:400:7:161'``, while
            ``codename = 'AD107-B'`` carries the real chip code.
-        2. Friendly architecture names (Pascal, Turing, Ampere, Ada,
+        2. Friendly architecture names (Pascal, Turing, Ampere, Hopper, Ada,
            Blackwell) from the CLI human output.
         3. Marketing-name fallback: ``RTX 4060`` / ``GTX 1660`` / ``GTX
            1080`` — the model number >= 1000 means 10-series or newer
@@ -1356,12 +1356,20 @@ class OverclockTab:
             head = (
                 raw.lower().split("(", 1)[0].split(":", 1)[0].split("-", 1)[0].strip()
             )
-            if head.startswith(("gp", "gv", "tu", "ga", "ad", "gb")):
+            if head.startswith(("gp", "gv", "tu", "ga", "gh", "ad", "gb")):
                 return True
         # 2) friendly names.
         if any(
             name in arch_id.lower()
-            for name in ("pascal", "volta", "turing", "ampere", "ada", "blackwell")
+            for name in (
+                "pascal",
+                "volta",
+                "turing",
+                "ampere",
+                "hopper",
+                "ada",
+                "blackwell",
+            )
         ):
             return True
         # 3) marketing name: RTX/GTX + model number, 1000 = 10-series floor.

@@ -592,12 +592,18 @@ pub fn run_sanity_checks(
                     .get("max_core_mhz")
                     .and_then(value_number)
                     .unwrap_or(0.0);
+                let memory_clock_supported = map
+                    .get("memory_clock_supported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let min_mem_zero = map.get("min_memory_mhz").is_some_and(value_equals_zero);
                 let max_mem_zero = map.get("max_memory_mhz").is_some_and(value_equals_zero);
-                if max_core > 0.0 && min_mem_zero && max_mem_zero {
+                if memory_clock_supported && max_core > 0.0 && min_mem_zero && max_mem_zero {
                     add_reason(
                         &mut checks,
-                        "memory clock range decoded as 0/0 (N/A hidden as zero)".to_string(),
+                        "memory clock range reported supported but decoded as 0/0 \
+                         (N/A hidden as zero)"
+                            .to_string(),
                     );
                     break;
                 }
