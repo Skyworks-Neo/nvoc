@@ -1780,11 +1780,11 @@ pub(crate) fn run_with_deps(
         } else {
             AuditClock::now()
         };
-        let card_preflight_start = if index == 0 {
-            preflight_start
-        } else {
-            render::epoch_seconds_now()
-        };
+        // Keep the batch-level preflight timestamp for every card: on Windows
+        // the guard filters events by target GPU, so a card-2 TDR/FECS that
+        // occurred while card 1 was probing would otherwise fall between
+        // card 1's final scan and card 2's per-iteration preflight window.
+        let card_preflight_start = preflight_start;
         let mut card_report = if index == 0 {
             first_report
                 .take()

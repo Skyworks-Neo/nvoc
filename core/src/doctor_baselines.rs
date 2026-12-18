@@ -20,11 +20,12 @@
 //! `degraded_missing` surface gap (NVML UUID fallback covers it for most
 //! commands; forced `--nvapi get-gpu-list` keeps `uuid: null`).
 //!
-//! Driver versions other than 580.* / 620.* on Linux (e.g. 610.*, or a missing
+//! Driver versions other than the exact `580.173.02` / `620.73.04` manifests
+//! on Linux (including other 580.x/620.x patch levels, 610.*, or a missing
 //! version) have no repository baseline; they are marked `unverified` /
 //! `unmatched` and fail closed (`compat_ok=false`) without fabricating drift
 //! from the 620 matrix. The build branch (e.g. `r582_69` for driver
-//! 580.173.02) is never used to infer the driver major because the branch
+//! 580.173.02) is never used to infer the driver version because the branch
 //! number does not track the driver version.
 
 use crate::doctor::DoctorPlatform;

@@ -286,10 +286,11 @@ a new GPU/driver generation differs from a known baseline before the deep audit.
   `nvapi-audit`.
 - **All `NVOC_*` env stripped from child env**: every environment variable
   beginning with `NVOC_` is removed before spawning, covering dangerous
-  write/measurement overrides (`NVOC_GB10_ALLOW_COUNTER_MEASURE`,
-  `NVOC_GB10_DISABLE_DIRECT_MEASURE`, `NVOC_ALLOW_VFE_VAR0_WRITE`,
-  `NVOC_GB10_ALLOW_*`, `NVOC_GB10_DISABLE_*`) and behavior-changing probe
-  controls (`NVOC_FREQ_ENUM_SWEEP`, `NVOC_CLK_MASK_SEED`, `NVOC_NVAPI_PATH`,
+  write/measurement overrides (`NVOC_ALLOW_COUNTER_MEASURE`,
+  `NVOC_GB10_ALLOW_COUNTER_MEASURE`, `NVOC_GB10_DISABLE_DIRECT_MEASURE`,
+  `NVOC_ALLOW_VFE_VAR0_WRITE`, `NVOC_GB10_ALLOW_*`, `NVOC_GB10_DISABLE_*`) and
+  behavior-changing probe controls (`NVOC_ALLOW_FREQS_ENUM`,
+  `NVOC_FREQ_ENUM_SWEEP`, `NVOC_CLK_MASK_SEED`, `NVOC_NVAPI_PATH`,
   `NVOC_NVML_PATH`, `NVOC_LINUX_VBIOS_ROOT`, and any future `NVOC_*`).
   Stripped names are recorded in the report.
 - **GPU health check**: `nvidia-smi` and a `--query-gpu` call are checked for

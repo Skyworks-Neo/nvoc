@@ -2396,6 +2396,63 @@ fn run_windows_event_log_guard_ignores_other_gpu_event_for_index_selector() {
 }
 
 #[test]
+fn run_windows_multi_gpu_preflight_scan_covers_prior_card_runtime() {
+    let dir = TestDir::new("run-win-multi-preflight-start");
+    let mut options = meta_options(dir.path(), None);
+    options.gpu = None;
+    let source = FakeWindowsEvents::new(Vec::new());
+    let source_handle = source.clone();
+    let exec = FakeExecutor::new(|argv, _env| {
+        let first = argv.first().map(String::as_str).unwrap_or("");
+        if first == "nvidia-smi" {
+            return two_h100_smi_reply(argv);
+        }
+        if first.ends_with("journalctl") || first.ends_with("dmesg") {
+            panic!("Windows Event Log backend must not spawn journalctl/dmesg");
+        }
+        match command_of(argv) {
+            "get-gpu-list" => two_h100_gpu_list(),
+            "get-info" => {
+                // Widen card-1 runtime so a fresh per-card preflight start
+                // would visibly lag behind the batch preflight start.
+                std::thread::sleep(Duration::from_millis(25));
+                let gpu_id = gpu_arg(argv)
+                    .and_then(|raw| raw.strip_prefix("0x"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .unwrap_or(0);
+                ok_envelope(h100_info_output(gpu_id))
+            }
+            _ => fake_cli_reply(argv),
+        }
+    });
+    let deps = super::AuditDeps {
+        executor: &exec,
+        journalctl: None,
+        dmesg: None,
+        windows_events: Some(Arc::new(source)),
+    };
+    let batch = run_with_deps(&options, &deps).expect("windows multi-GPU run");
+    assert_eq!(
+        batch.outcomes.len(),
+        2,
+        "{:?}",
+        batch
+            .outcomes
+            .iter()
+            .map(|outcome| (&outcome.run_status, &outcome.abort_reason))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(batch.exit_code(), EXIT_OK);
+    let queries = source_handle.queries.lock().unwrap().clone();
+    // Query order per card: baseline refresh, preflight scan, 3 probes, final.
+    assert_eq!(queries.len(), 13, "{queries:?}");
+    assert_eq!(
+        queries[8].0, queries[2].0,
+        "card-2 preflight scan must start at the batch preflight timestamp: {queries:?}"
+    );
+}
+
+#[test]
 fn run_windows_event_log_guard_aborts_on_baseline_tdr() {
     let dir = TestDir::new("run-win-event-baseline");
     let mut options = meta_options(dir.path(), None);

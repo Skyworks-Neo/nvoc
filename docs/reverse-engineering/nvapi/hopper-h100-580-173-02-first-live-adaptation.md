@@ -81,7 +81,8 @@ remains the record of the initial (selector-blocked) run.
 2. `clock`/`info.get-throttle-reasons`/`get-pstate-freq-range`/fan commands:
    confirm NVML memory pstate support and throttle event mask vs `nvidia-smi`.
 3. `vfp` family: confirm direct measured values and FreqsEnum gate refusal;
-   do not enable the counter fallback or `NVOC_FREQ_ENUM_SWEEP`.
+   do not enable the counter fallback or FreqsEnum opt-ins
+   (`NVOC_FREQ_ENUM_SWEEP`, `NVOC_ALLOW_FREQS_ENUM`).
 4. Compare direct MEM readings vs NVML memory clock once approved, to verify
    the presumed HBM3 `mem_scale_divisor` (÷4) and VFP sparse-record layout
    assumptions before any change to those tables. Trust the measured comparison

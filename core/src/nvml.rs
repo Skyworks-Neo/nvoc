@@ -147,7 +147,10 @@ fn raw_nvml_throttle_mask(
         Ok(mask)
     } else {
         let err = NvmlError::from(rc);
-        Err(format_nvml_error(&format!("{symbol_name} failed"), &err))
+        Err(format_nvml_query_error(
+            &format!("{symbol_name} failed"),
+            &err,
+        ))
     }
 }
 
