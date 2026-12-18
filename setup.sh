@@ -19,7 +19,8 @@ fi
 # trigger a second download, and keep the repo-required components present.
 if command -v rustup >/dev/null 2>&1; then
     echo "[bootstrap] ensuring latest stable Rust toolchain (minimal + clippy + rustfmt)..."
-    rustup toolchain install stable --profile minimal --component clippy --component rustfmt --default
+    rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+    rustup default stable
 fi
 
 if ! command -v uv >/dev/null 2>&1; then

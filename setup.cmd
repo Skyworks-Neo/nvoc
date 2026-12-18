@@ -85,9 +85,14 @@ rem fetch a second, different toolchain.
 where rustup >nul 2>nul
 if errorlevel 1 goto :check_uv_tool
 echo [bootstrap] ensuring latest stable Rust toolchain (minimal + clippy + rustfmt)...
-rustup toolchain install stable --profile minimal --component clippy --component rustfmt --default
+rustup toolchain install stable --profile minimal --component clippy --component rustfmt
 if errorlevel 1 (
     echo [bootstrap] failed to install/update the latest stable Rust toolchain.
+    exit /b 1
+)
+rustup default stable
+if errorlevel 1 (
+    echo [bootstrap] failed to set the stable Rust toolchain as default.
     exit /b 1
 )
 :check_uv_tool
