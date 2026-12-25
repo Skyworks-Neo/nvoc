@@ -15,7 +15,7 @@ use cli_stressor_rs::{
 };
 
 use super::atomic::build_atomic_kernel;
-use super::device::query_device_info_for_index;
+use super::device::{ensure_cuda_driver_available, query_device_info_for_index};
 use super::gemm::GemmPathConfig;
 use super::gemm_lt::{LtLane, LtOptions, LtShapeKey};
 use super::verify_kernels::VerifyEngine;
@@ -163,6 +163,8 @@ impl CudaBackend {
                 println!("[CUDA] lib provision: preloaded from {}", dir.display());
             }
         }
+        ensure_cuda_driver_available()?;
+        ensure_cuda_runtime_libraries_available()?;
         unsafe {
             let res = cuda_sys::cuInit(0);
             if res as u32 != 0 {
@@ -175,7 +177,9 @@ impl CudaBackend {
         // Record the loaded CUDA library versions up front: FP8/FP4 kernel
         // availability varies by cublasLt build (e.g. zero E5M2 candidates on
         // Ada in some builds), so the matrix-collection record needs the exact
-        // driver/cublasLt/nvrtc versions alongside every reading.
+        // driver/cublasLt/nvrtc versions alongside every reading. cublas and
+        // cublasLt are required above; NVRTC is optional and guarded here so
+        // its absence does not panic inside cudarc's dynamic loader either.
         let mut driver_api_ver: i32 = 0;
         let (lt_ver, cudart_ver) = unsafe {
             cuda_sys::cuDriverGetVersion(&mut driver_api_ver);
@@ -184,13 +188,23 @@ impl CudaBackend {
                 cudarc::cublas::sys::cublasGetCudartVersion(),
             )
         };
-        let (nvrtc_major, nvrtc_minor) = unsafe {
-            let (mut mj, mut mn): (i32, i32) = (0, 0);
-            cudarc::nvrtc::sys::nvrtcVersion(&mut mj, &mut mn);
-            (mj, mn)
+        let nvrtc_present = unsafe { cudarc::nvrtc::sys::is_culib_present() };
+        let (nvrtc_major, nvrtc_minor) = if nvrtc_present {
+            unsafe {
+                let (mut mj, mut mn): (i32, i32) = (0, 0);
+                cudarc::nvrtc::sys::nvrtcVersion(&mut mj, &mut mn);
+                (mj, mn)
+            }
+        } else {
+            (0, 0)
+        };
+        let nvrtc_version = if nvrtc_present {
+            format!("{nvrtc_major}.{nvrtc_minor}")
+        } else {
+            "unavailable".to_string()
         };
         println!(
-            "[CUDA] versions: driver-api={driver_api_ver} cublasLt={lt_ver} cublas-cudart={cudart_ver} nvrtc={nvrtc_major}.{nvrtc_minor}"
+            "[CUDA] versions: driver-api={driver_api_ver} cublasLt={lt_ver} cublas-cudart={cudart_ver} nvrtc={nvrtc_version}"
         );
         let ctx = CudaContext::new(gpu_index as usize)
             .map_err(|err| BackendError::Other(err.to_string()))?;
@@ -269,7 +283,6 @@ impl CudaBackend {
         // — it comes from a CUDA toolkit, pip CUDA wheels, or app bundles. A
         // machine without one silently loses ALL SDC detection, so say so
         // loudly before any of the per-component warnings fire.
-        let nvrtc_present = (unsafe { cudarc::nvrtc::sys::is_culib_present() }) as bool;
         if !nvrtc_present {
             println!(
                 "Warning: NVRTC is not available on this machine — the ride-on-load verification engine, atomic, intalu, and --gpu-generate are DISABLED: the stress will run WITHOUT SDC detection."
@@ -960,6 +973,55 @@ impl Backend for CudaBackend {
 // `lane_count` methods are defined in the sibling submodules (`gemm`,
 // `mem_ops`, `atomic`, `lanes`) as additional `impl CudaBackend` blocks. They
 // share the struct via the `pub(super)` fields/helpers above.
+
+fn missing_cuda_runtime_libraries(
+    cublas_present: bool,
+    cublaslt_present: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !cublas_present {
+        missing.push("cublas");
+    }
+    if !cublaslt_present {
+        missing.push("cublasLt");
+    }
+    missing
+}
+
+/// Check the runtime libraries the backend always handles before any version
+/// query or handle creation. cudarc's dynamic loader panics on a missing
+/// library; surface an actionable error instead so the CLI exits cleanly.
+fn ensure_cuda_runtime_libraries_available() -> Result<(), BackendError> {
+    let cublas_present = unsafe { cudarc::cublas::sys::is_culib_present() };
+    let cublaslt_present = unsafe { cudarc::cublaslt::sys::is_culib_present() };
+    let missing = missing_cuda_runtime_libraries(cublas_present, cublaslt_present);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(BackendError::Other(format!(
+        "required CUDA runtime libraries not found: {}. The display driver alone ships nvcuda but not cublas/cublasLt; install the CUDA toolkit/runtime and add its bin directory to PATH, or preload the libraries with --cuda-lib-version <VER> / --cuda-lib-dir <DIR>",
+        missing.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_cuda_runtime_libraries;
+
+    #[test]
+    fn reports_missing_cuda_runtime_libraries() {
+        assert!(missing_cuda_runtime_libraries(true, true).is_empty());
+        assert_eq!(missing_cuda_runtime_libraries(false, true), vec!["cublas"]);
+        assert_eq!(
+            missing_cuda_runtime_libraries(true, false),
+            vec!["cublasLt"]
+        );
+        assert_eq!(
+            missing_cuda_runtime_libraries(false, false),
+            vec!["cublas", "cublasLt"]
+        );
+    }
+}
 
 /// Paths of the loaded CUDA stack DLLs (driver / cublasLt / cublas / nvrtc —
 /// any version suffix cudarc's candidate list happened to match). The DLL

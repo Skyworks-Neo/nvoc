@@ -83,7 +83,21 @@ pub(super) fn fetch_l2_cache_bytes(device: i32) -> Option<u64> {
     Some(l2 as u64)
 }
 
+/// Verify the CUDA driver library is loadable before issuing any driver FFI.
+/// cudarc's dynamic loader panics when a library cannot be found; turn that
+/// into a normal error with remediation instead.
+pub(super) fn ensure_cuda_driver_available() -> Result<(), BackendError> {
+    if !unsafe { cuda_sys::is_culib_present() } {
+        return Err(BackendError::Other(
+            "CUDA driver library (nvcuda.dll / libcuda.so.1) not found; install or update the NVIDIA driver and make sure it is on the library search path"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn enumerate_cuda_devices() -> Result<Vec<CudaDeviceEnumInfo>, BackendError> {
+    ensure_cuda_driver_available()?;
     unsafe {
         let res = cuda_sys::cuInit(0);
         if res as u32 != 0 {
