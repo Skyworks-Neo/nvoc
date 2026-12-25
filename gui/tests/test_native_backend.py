@@ -271,6 +271,7 @@ def test_private_freq_status_blocked_arch_does_not_fabricate_live_point() -> Non
     """H100/GB10/unknown architectures make nvapi-rs refuse the counter
     fallback (query_clk_domain_freq -> supported:false); the backend must
     surface the direct refusal and never invent a freq_khz/live point."""
+
     class BlockedArchNative:
         def __init__(self) -> None:
             self.calls: list[tuple] = []
