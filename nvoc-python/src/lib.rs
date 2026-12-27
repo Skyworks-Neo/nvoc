@@ -1534,9 +1534,14 @@ fn normalize_cooler_info(target: &GpuTarget<'_>) -> PyResultValue {
                     ("max", u64_value(c.max as u64)),
                     ("current", u64_value(c.current as u64)),
                     (
+                        "current_level_percent",
+                        u64_value(c.current_level_percent as u64),
+                    ),
+                    (
                         "current_pwm_percent",
                         u64_value(c.current_pwm_percent as u64),
                     ),
+                    ("public_level_percent", option_u32(c.public_level_percent)),
                 ])
             })
             .collect(),
@@ -1626,10 +1631,19 @@ fn normalize_legacy_overvolt_ranges(
 }
 
 fn normalize_pstate_base_voltage(target: &GpuTarget<'_>, pstate: PState) -> PyResultValue {
-    let voltage = run(target, QueryPstateBaseVoltage { pstate })
-        .map_err(to_py_err)?
-        .output;
+    let voltage = match run(target, QueryPstateBaseVoltage { pstate }) {
+        Ok(report) => report.output,
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            return Ok(value_object([
+                ("supported", bool_value(false)),
+                ("pstate", text(pstate)),
+                ("reason", text(reason)),
+            ]));
+        }
+        Err(err) => return Err(to_py_err(err)),
+    };
     Ok(value_object([
+        ("supported", bool_value(true)),
         ("pstate", text(voltage.pstate)),
         (
             "voltage_domain",
@@ -3496,13 +3510,12 @@ fn query_private_vftable(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                                     // generation-dependent slot mapping)
                                     ("volt_offset_uV", Value::from(p.volt_offset_uV)),
                                     // EXTENDED-section per-domain currents,
-                                    // POSITIONAL slots 0..7 (record+
-                                    // 0x74+8*(pos−1) freq MHz / +4 volt µV;
-                                    // nonzero only where the record's
-                                    // extension markers are set). Slot
-                                    // attribution is layout-dependent —
-                                    // Turing single-block: 1=XBAR 3=SYS
-                                    // 5=MSD 7=unknown.
+                                    // POSITIONAL slots 0..3 (record+
+                                    // 0x74+0x10*k freq MHz / +4 volt µV) —
+                                    // V/F-curve records only. Pstate-bin
+                                    // rows move their slot-0 pair to
+                                    // pstate_bin_ext (mem = PCIe gen mode,
+                                    // disp = Hub MHz), never domain currents.
                                     (
                                         "domain_freq_mhz",
                                         Value::Array(
@@ -3516,6 +3529,15 @@ fn query_private_vftable(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                                         "domain_volt_uV",
                                         Value::Array(
                                             p.domain_volts_uV
+                                                .iter()
+                                                .map(|&x| Value::from(x))
+                                                .collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "pstate_bin_ext",
+                                        Value::Array(
+                                            p.pstate_bin_ext
                                                 .iter()
                                                 .map(|&x| Value::from(x))
                                                 .collect(),

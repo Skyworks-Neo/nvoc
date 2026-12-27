@@ -171,7 +171,7 @@ cat /proc/driver/nvidia/params | grep -E 'EnableGpuFirmware|Registry'
 # GPU 信息
 cat /proc/driver/nvidia/gpus/$BDF/information
 nvidia-smi -q -d POWER,TEMPERATURE,CLOCK,PERFORMANCE
-nvidia-smi --query-gpu=power.min,power.max,power.limit,power.default_limit \
+nvidia-smi --query-gpu=power.min_limit,power.max_limit,power.limit,power.default_limit \
   --format=csv,noheader
 
 # override 日志（每次写后必看）
@@ -456,3 +456,57 @@ sudo nvoc-cli reset-vbios-payload --mode reload   # 或手动 rmmod/modprobe
 9. **二手卡**：先确认 flash 里不是矿卡/魔改 BIOS；以实测 dump 为基线。
 10. **Secure Boot**：自编译模块未签名；关 SB 或 MOK，否则模块加载失败。
 11. **托管 VM**：ROM 可见性、模块加载权限、恢复权限都要在 P0/P2 先确认。
+
+## 11. 2026-12-27 本机完整 VBIOS 校验记录
+
+本机 PCI ROM BAR / `pci-sysfs` 只能读出 131,584 B（0x20200），恰好覆盖
+legacy 0xEC00 + EFI 0x11600 两张镜像，缺少后续 NPDS/E0 数据镜像（所以
+`get-vbios --verbose` 报 "no VP table"、payload 构建报 `power_p2:
+unsupported power budget version`）。同 SKU/同 VBIOS 版本的 1 MiB 完整
+programmer dump 可补齐：
+
+- 来源：`http://10.0.88.188:23333/OS-tool/超频工具/NVIDIA!/VBIOS/NVIDIA.RTX2080Ti.11264.180829.rom`
+- 大小 1,047,040 B（0xFFA00），SHA256
+  `ae4831d80ceaf29e8d941fb8ad1562c7bc646853653579e09b879e6299c46fbb`
+- 容器：NVGI v3 双 bank（secondary_base 0x7A000，两 bank 逐字节相同，
+  0 diffs），尾部 RFFS v1/RFRD v2 + JFFS InfoROM @0xFA000
+- 身份：NVGI `xve_sub_vendor=0x10de` / `xve_subsystem_id=0x12a4`，PCIR
+  `10de:1e07`，VBIOS 版本 `90.02.0B.00.0E` —— 与本机 `nvidia-smi`
+  （`90.02.0B.00.0E`，subsystem `10de:12a4`）一致
+- **本地字节级锚点**：候选文件偏移 `0x28600..0x48800` 的 131,584 B 与本机
+  sysfs dump 完全逐字节相同（SHA256
+  `2024e943c7168cc234400e463813ad5e19d4656400cd3edb65e911bca4eebe80`），
+  因此候选不是"另一张 2080 Ti 的近似 ROM"，其 legacy+EFI 与本机现卡一致
+- **完整性**：第一 bank 镜像链 legacy(0x28600,0xEC00) → EFI(0x37200,0x11600)
+  → E0 NPDS(0x48800,0xC200) → E0 NPDS(0x54A00,0x22E00) →
+  0x70 NPDS(0x77800,0x1C00)；链上每个镜像 additive checksum 均 0；
+  `get-vbios --verbose` 无 warnings，`dual_bank.identical=true`
+- **NPDS 数据交叉验证**：候选 P2 功率预算 min/default/max =
+  100/260/320 W，与本机 `nvidia-smi` 当前值完全一致；memory 7000 MHz
+  与实卡一致
+- **payload 预演**：`set-vbios-payload --image <candidate> --power-max-w 320
+  --dry-run` 通过（first-bank cut 0xA2600，tail trimmed 168,448 B，
+  payload 496,640 B = 0x79400，SHA256 前缀 1466816dd35ae256），不再触发
+  missing-NPDS/`power_p2` 报错；仍为 dry-run，未写固件/conf、未卸载驱动
+- 结论：在当前驱动不卸载的前提下，这是本机可用的完整 VBIOS 基线。
+- **2026-12-27 非破坏性预置（未 reload）**：
+  - 源码工作副本 `/home/dolphin/ogm-620.70.10-vbios`（从
+    `/usr/src/nvidia-620.70.10` 复制）已应用 10 处补丁（4 个文件），
+    `make modules` 产出 5 个 `.ko`；`nvidia.ko` 41 MB，SHA256
+    `005ecb2beedfceb0a240199296d3dab560b9f3c9fb1adbccc0c276538a545300`，
+    vermagic `6.12.122+deb13-cloud-amd64 SMP preempt mod_unload modversions`，
+    `modinfo -F vbios_override_per_gpu` = 1。
+  - 5 个模块已装到 `/usr/lib/modules/6.12.122+deb13-cloud-amd64/updates/vbios-override/`
+    并 `depmod -a`；未执行 `--reload` / rmmod / modprobe。当前运行中的
+    nvidia 仍是 stock（`/sys/module/nvidia/srcversion` =
+    `B34D2F0D7F516B8BB1728C1`；磁盘 patched = `ED2DBF0E96D1BC92B5399E9`），
+    且 1 个进程 `llama-server` PID 1577 占用 GPU（~1802 MiB）。
+  - 已用 `set-vbios-payload --image <候选> --power-max-w 320 --mode none`
+    预置 payload/conf（**stock 等价、无字节改动**）：payload
+    `/lib/firmware/nvidia/nvoc/0000:01:00.0-1466816dd35ae256.bin`（496,640 B，
+    SHA256 `1466816dd35ae256...` = 候选 `[0:0x79400]`），conf
+    `/etc/modprobe.d/nvoc-vbios.conf`（在下次 nvidia 加载时生效）。
+  - `get-vbios-payload-status` 现在会提示 installed srcversion 与 loaded
+    不同、需要 reload；kernel log 尚无 `vbios_override` 行。真正上卡仍待
+    用户批准后 reload / hot-apply（见
+    `linux-vbios-runtime-override-eval.md`）。

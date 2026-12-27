@@ -13,20 +13,26 @@
 //!   absent on 580 (`LINUX_580_ABSENT_FROM_620`).
 //!
 //! The 96 `LinuxAbsent` matrix rows are expected absent on Linux for both
-//! 580 and 620. The 620 baseline therefore stays 592 required matrix rows;
-//! the 580 baseline requires 543 shared matrix rows plus the 4 legacy extras
-//! (547 total), reports the 48 newer Unwrapped rows as informational
+//! 580 and 620. The 620.73.04 baseline therefore stays 592 required matrix
+//! rows; the 580 baseline requires 543 shared matrix rows plus the 4 legacy
+//! extras (547 total), reports the 48 newer Unwrapped rows as informational
 //! `newer_surface_missing`, and reports `NvAPI_GPU_GetUUID` as the known
 //! `degraded_missing` surface gap (NVML UUID fallback covers it for most
 //! commands; forced `--nvapi get-gpu-list` keeps `uuid: null`).
 //!
-//! Driver versions other than the exact `580.173.02` / `620.73.04` manifests
-//! on Linux (including other 580.x/620.x patch levels, 610.*, or a missing
-//! version) have no repository baseline; they are marked `unverified` /
-//! `unmatched` and fail closed (`compat_ok=false`) without fabricating drift
-//! from the 620 matrix. The build branch (e.g. `r582_69` for driver
-//! 580.173.02) is never used to infer the driver version because the branch
-//! number does not track the driver version.
+//! The exact Linux `620.70.10` shim is a second 620-generation manifest
+//! (RTX 2080 Ti / Turing validation host; QI table statically parsed at the
+//! same table layout: 596 entries = all 592 required matrix rows plus the 4
+//! legacy extras, 0 unexpected present, 96 `LinuxAbsent` absent). Its
+//! baseline therefore requires 592 matrix IDs + 4 legacy extras = 596.
+//!
+//! Driver versions other than the exact `580.173.02` / `620.73.04` /
+//! `620.70.10` manifests on Linux (including other 580.x/620.x patch levels,
+//! 610.*, or a missing version) have no repository baseline; they are marked
+//! `unverified` / `unmatched` and fail closed (`compat_ok=false`) without
+//! fabricating drift from the 620 matrix. The build branch (e.g. `r582_69`
+//! for driver 580.173.02) is never used to infer the driver version because
+//! the branch number does not track the driver version.
 
 use crate::doctor::DoctorPlatform;
 
@@ -90,7 +96,8 @@ pub const LINUX_580_ABSENT_FROM_620: &[u32] = &[
 pub const DEGRADED_GET_UUID_ID: u32 = 0xDC95_673D;
 
 /// Legacy `NvAPI_Unnamed_*` IDs present in the Linux 580.173.02 (and R610.74)
-/// QI table but absent from the 620 matrix. Sorted ascending by ID.
+/// QI table and the 620.70.10 shim but absent from the 620 matrix. Sorted
+/// ascending by ID.
 pub const LINUX_580_LEGACY_EXTRA: &[(&str, u32)] = &[
     ("NvAPI_Unnamed_49D79D13", 0x49D7_9D13),
     ("NvAPI_Unnamed_5F46AFE7", 0x5F46_AFE7),
@@ -112,6 +119,9 @@ pub enum DoctorBaseline {
     /// Linux 620.73.04 — exact generated matrix baseline (other 620.x patch
     /// levels are unmatched and fail closed).
     Linux620,
+    /// Linux 620.70.10 — exact Turing-host shim manifest: the full 592-row
+    /// matrix surface plus the 4 legacy extras (596 total).
+    Linux620_70,
     /// Linux 610.* — recognized driver generation but no per-ID manifest in
     /// this repository; informational only, fail closed.
     Linux610Unverified,
@@ -130,6 +140,7 @@ impl DoctorBaseline {
         match self {
             Self::Linux580 => "linux-580.173.02",
             Self::Linux620 => "linux-620.73.04",
+            Self::Linux620_70 => "linux-620.70.10",
             Self::Linux610Unverified => "unverified",
             Self::Unmatched => "unmatched",
             Self::Windows => "windows",
@@ -139,7 +150,7 @@ impl DoctorBaseline {
     /// Baseline verification status: `matched`, `unverified` or `unmatched`.
     pub fn status(self) -> &'static str {
         match self {
-            Self::Linux580 | Self::Linux620 | Self::Windows => "matched",
+            Self::Linux580 | Self::Linux620 | Self::Linux620_70 | Self::Windows => "matched",
             Self::Linux610Unverified => "unverified",
             Self::Unmatched => "unmatched",
         }
@@ -147,12 +158,21 @@ impl DoctorBaseline {
 
     /// True when this baseline has concrete per-ID expectations.
     pub fn is_matched(self) -> bool {
-        matches!(self, Self::Linux580 | Self::Linux620 | Self::Windows)
+        matches!(
+            self,
+            Self::Linux580 | Self::Linux620 | Self::Linux620_70 | Self::Windows
+        )
     }
 
     /// True for the Linux 580 reference baseline.
     pub fn is_linux_580(self) -> bool {
         matches!(self, Self::Linux580)
+    }
+
+    /// True when the 4 legacy `NvAPI_Unnamed_*` extras are part of this
+    /// baseline's required QI surface.
+    pub fn expects_legacy_extras(self) -> bool {
+        matches!(self, Self::Linux580 | Self::Linux620_70)
     }
 }
 
@@ -160,11 +180,15 @@ impl DoctorBaseline {
 /// version. `build_branch` is accepted for diagnostics but intentionally not
 /// consulted: e.g. driver 580.173.02 reports branch `r582_69`.
 ///
-/// The 580/620 baselines are exact-version manifests: a different patch
-/// level within the same major (e.g. `580.65.06`) does not match the
-/// `linux-580.173.02` manifest and fails closed as `unmatched` rather than
-/// borrowing another release's per-ID expectations. Linux 610.x is reported as
-/// `unverified` (recognized generation, no manifest).
+/// The 580/620.x baselines are exact-version manifests: a different patch
+/// level within the same major (e.g. `580.65.06` or `620.73.05`) does not
+/// match a pinned manifest and fails closed as `unmatched` rather than
+/// borrowing another release's per-ID expectations. `620.73.04` expects the
+/// 592-row matrix (LinuxAbsent absent); `620.70.10` expects those 592 rows
+/// plus the 4 required legacy `NvAPI_Unnamed_*` extras (596 total). The build
+/// branch is recorded diagnostically and ignored (live Turing 620.70.10
+/// reports branch `r621_02`). Linux 610.x is reported as `unverified`
+/// (recognized generation, no manifest).
 pub fn baseline_for(
     platform: DoctorPlatform,
     driver_version: Option<&str>,
@@ -176,6 +200,7 @@ pub fn baseline_for(
     match driver_version.map(str::trim) {
         Some("580.173.02") => DoctorBaseline::Linux580,
         Some("620.73.04") => DoctorBaseline::Linux620,
+        Some("620.70.10") => DoctorBaseline::Linux620_70,
         Some(version) if version.starts_with("610.") => DoctorBaseline::Linux610Unverified,
         _ => DoctorBaseline::Unmatched,
     }
@@ -222,6 +247,14 @@ mod tests {
             baseline_for(DoctorPlatform::Linux, Some("620.73.04"), Some("r621_20")),
             DoctorBaseline::Linux620
         );
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("620.70.10"), Some("r621_02")),
+            DoctorBaseline::Linux620_70
+        );
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("620.70.10"), Some("r620_70")),
+            DoctorBaseline::Linux620_70
+        );
         // Same major but a different patch level must not borrow the pinned
         // per-ID manifest; it fails closed as unmatched.
         assert_eq!(
@@ -250,6 +283,7 @@ mod tests {
         );
         assert_eq!(DoctorBaseline::Linux580.id(), "linux-580.173.02");
         assert_eq!(DoctorBaseline::Linux620.id(), "linux-620.73.04");
+        assert_eq!(DoctorBaseline::Linux620_70.id(), "linux-620.70.10");
         assert_eq!(DoctorBaseline::Linux610Unverified.id(), "unverified");
         assert_eq!(DoctorBaseline::Unmatched.id(), "unmatched");
         assert_eq!(DoctorBaseline::Windows.id(), "windows");
@@ -257,6 +291,10 @@ mod tests {
         assert_eq!(DoctorBaseline::Linux610Unverified.status(), "unverified");
         assert_eq!(DoctorBaseline::Unmatched.status(), "unmatched");
         assert!(DoctorBaseline::Linux620.is_matched());
+        assert!(DoctorBaseline::Linux620_70.is_matched());
+        assert_eq!(DoctorBaseline::Linux620_70.status(), "matched");
+        assert!(DoctorBaseline::Linux620_70.expects_legacy_extras());
+        assert!(!DoctorBaseline::Linux620.expects_legacy_extras());
         assert!(!DoctorBaseline::Linux610Unverified.is_matched());
         assert!(!DoctorBaseline::Unmatched.is_matched());
     }

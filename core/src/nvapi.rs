@@ -70,9 +70,19 @@ pub fn query_pstate_base_voltage(
         .iter()
         .find(|v| v.voltage_domain == VoltageDomain::Core)
         .ok_or_else(|| {
-            Error::from(format!(
-                "{:?} Core baseVoltage entry not found — GPU may not support pstate voltage control",
-                target_pstate
+            // An empty baseVoltage table is a clean capability refusal, not
+            // an API error: Pstates20 reports numBaseVoltages=0 on Turing /
+            // GB10 / some Ada drivers (live RTX 2080 Ti / 620.70.10). Report
+            // it as Unsupported so the CLI emits a structured
+            // `supported:false` result instead of rc=1.
+            let detail = if target_ps.base_voltages.is_empty() {
+                "Pstates20 exposes no baseVoltage entries for this P-State"
+            } else {
+                "no Core baseVoltage entry is present"
+            };
+            Error::Unsupported(format!(
+                "{:?} Core baseVoltage entry not found — {} (the legacy GPC rail overvolt limit is not exposed by this driver)",
+                target_pstate, detail
             ))
         })?;
 
@@ -997,6 +1007,68 @@ pub fn set_pointwise_vfp_delta(
     Ok(())
 }
 
+/// Scope for private-table default inference when the public VFP
+/// `point_default` is empty.
+#[derive(Debug, Clone)]
+enum PrivateVfpDefaults {
+    /// Server/workstation Pascal: `default` field carries current and the
+    /// mode-0 control offset is on the 2× axis (`(default_mhz, mode, raw)`).
+    PascalFixed(HashMap<u16, (u32, u32, u32)>),
+    /// Turing (TU10x/TU11x + Tesla T4): private `freq_default_mhz` is the
+    /// stock default for the same absolute point index.
+    TuringStock(HashMap<u16, u32>),
+}
+
+/// Turing-generation GPU classes whose public VFP V3 omits `point_default`.
+fn is_turing_gpu_type(t: GpuType) -> bool {
+    matches!(
+        t,
+        GpuType::Desktop20Series
+            | GpuType::Mobile20Series
+            | GpuType::Desktop16Series
+            | GpuType::Mobile16Series
+            | GpuType::WorkstationTuring
+            | GpuType::ServerTuringTesla
+    )
+}
+
+/// Fill `point.default_frequency` when the driver left it 0: from the
+/// private table when it supplies a source for this index, else the generic
+/// `current − delta` fallback. A private entry of 0 kHz is not a source.
+fn infer_missing_vfp_default(
+    point: &mut ::nvapi::hi::VfPoint,
+    index: usize,
+    defaults: Option<&PrivateVfpDefaults>,
+) {
+    if point.default_frequency.0 != 0 {
+        return;
+    }
+    let idx = u16::try_from(index).ok();
+    let private_khz = match defaults {
+        Some(PrivateVfpDefaults::PascalFixed(map)) => {
+            idx.and_then(|i| map.get(&i)).map(|&(def_mhz, mode, raw)| {
+                // Pascal 2× axis: mode-0 value is 2× the real kHz → real
+                // offset kHz = raw / 2. Mode-1 (raw f-offset control) has no
+                // Pascal calibration — keep the private default as-is rather
+                // than applying the Ada g(def) prior to the wrong axis.
+                let offset_khz = if mode == 0 { raw / 2 } else { 0 };
+                (def_mhz as i64 * 1000 - offset_khz as i64).max(0) as u32
+            })
+        }
+        Some(PrivateVfpDefaults::TuringStock(map)) => idx
+            .and_then(|i| map.get(&i))
+            .map(|&mhz| mhz.saturating_mul(1000)),
+        None => None,
+    };
+    point.default_frequency = match private_khz {
+        Some(khz) => Kilohertz(khz),
+        None => {
+            let base = point.frequency.0 as i64 - point.delta.0 as i64;
+            Kilohertz(base.max(0) as u32)
+        }
+    };
+}
+
 pub fn query_domain_vf_points_indexed(
     gpu: &Gpu,
     domain: ClockDomain,
@@ -1009,45 +1081,65 @@ pub fn query_domain_vf_points_indexed(
     let points = curve.points.get(&domain).cloned().unwrap_or_default();
     let deltas = table.delta_points.get(&domain).cloned().unwrap_or_default();
 
-    // Pascal server/workstation default inference. On these cards the public
-    // VFP table is read-only (every point Fixed): the public `delta` stays 0
-    // even with an offset active (offsets reach the hardware only through the
-    // private SetControl), so the generic `current − delta` inference would
-    // just echo the OC'd current. There the TRUE stock default comes from the
-    // private table, where — Pascal semantics — the `default` field carries
-    // the CURRENT frequency (moves with the offset) and the mode-0 control
-    // offset sits on the 2× axis (raw 129300 = 64.65 MHz, live P100; GTX
-    // 1080 cross-check: public OC +f → private reads 2f):
+    // Private-table default inference for drivers whose public VFP default is
+    // empty.
+    //
+    // Pascal server/workstation: the public VFP table is read-only (every
+    // point Fixed) and `delta` stays 0 even with an offset active (offsets
+    // reach the hardware only through the private SetControl), so the generic
+    // `current − delta` inference would just echo the OC'd current. There the
+    // TRUE stock default comes from the private table, where — Pascal
+    // semantics — the `default` field carries the CURRENT frequency (moves
+    // with the offset) and the mode-0 control offset sits on the 2× axis (raw
+    // 129300 = 64.65 MHz, live P100; GTX 1080 cross-check: public OC +f →
+    // private reads 2f):
     //   true_default = private.freq_default − private_offset_raw / 2
-    // Scope: ServerPascal | WorkstationPascal (per the generation owner);
-    // consumer Pascal still infers via the working public delta, everything
-    // else keeps the generic path.
+    //
+    // Turing: public VFP V3 (0x21537AD4) returns `point_default = 0` for every
+    // point and copies the running curve into `point_overclocked`, so
+    // `current − delta` (delta 0) fabricates default == current (live RTX
+    // 2080 Ti / 620.70.10: 465..2040 instead of the true stock 405..1980,
+    // +60 MHz bias; memory bins already match). The private table's
+    // `freq_default_mhz` (+0x24) holds the stock default on the same absolute
+    // point index (graphics 0..127, memory 128..132). Use it verbatim.
     let private_defaults = if infer_missing_default {
-        let pascal_fixed = fetch_gpu_type(&gpu.info()?)
-            .is_ok_and(|t| matches!(t, GpuType::ServerPascal | GpuType::WorkstationPascal));
-        if pascal_fixed {
-            // Best-effort: a private-family read failure falls back to the
-            // generic current−delta inference below rather than failing the
-            // whole public query.
-            let (Ok(pts), Ok(ctrl)) = (
-                gpu.inner().clk_vf_points_private(),
-                gpu.inner().clk_vf_control_private(),
-            ) else {
-                return Err(Error::Custom(
-                    "private V/F table unavailable for Pascal default inference".into(),
-                ));
-            };
-            let mut map: HashMap<u16, (u32, u32, u32)> = HashMap::new();
-            for p in &ctrl.points {
-                map.insert(p.index, (0, p.mode, p.value));
+        let gpu_type = fetch_gpu_type(&gpu.info()?).ok();
+        match gpu_type {
+            Some(GpuType::ServerPascal | GpuType::WorkstationPascal) => {
+                // Best-effort: a private-family read failure falls back to
+                // the generic current−delta inference below rather than
+                // failing the whole public query.
+                match (
+                    gpu.inner().clk_vf_points_private(),
+                    gpu.inner().clk_vf_control_private(),
+                ) {
+                    (Ok(pts), Ok(ctrl)) => {
+                        let mut map: HashMap<u16, (u32, u32, u32)> = HashMap::new();
+                        for p in &ctrl.points {
+                            map.insert(p.index, (0, p.mode, p.value));
+                        }
+                        for p in &pts.points {
+                            let e = map.entry(p.index).or_insert((p.freq_default_mhz, 0, 0));
+                            e.0 = p.freq_default_mhz;
+                        }
+                        Some(PrivateVfpDefaults::PascalFixed(map))
+                    }
+                    _ => None,
+                }
             }
-            for p in &pts.points {
-                let e = map.entry(p.index).or_insert((p.freq_default_mhz, 0, 0));
-                e.0 = p.freq_default_mhz;
-            }
-            Some(map)
-        } else {
-            None
+            Some(t) if is_turing_gpu_type(t) => match gpu.inner().clk_vf_points_private() {
+                Ok(pts) => {
+                    let map: HashMap<u16, u32> = pts
+                        .points
+                        .iter()
+                        .filter(|p| p.freq_default_mhz > 0)
+                        .map(|p| (p.index, p.freq_default_mhz))
+                        .collect();
+                    (!map.is_empty()).then_some(PrivateVfpDefaults::TuringStock(map))
+                }
+                Err(_) => None,
+            },
+            _ => None,
         }
     } else {
         None
@@ -1072,22 +1164,8 @@ pub fn query_domain_vf_points_indexed(
                     default_frequency: point.default().map(|p| p.frequency).unwrap_or_default(),
                     delta,
                 };
-                if infer_missing_default && point.default_frequency.0 == 0 {
-                    if let Some((def_mhz, mode, raw)) =
-                        private_defaults.as_ref().and_then(|m| m.get(&(i as u16)))
-                    {
-                        // Pascal 2× axis: mode-0 value is 2× the real kHz →
-                        // real offset kHz = raw / 2. Mode-1 (raw f-offset
-                        // control) has no Pascal calibration — leave the
-                        // current as the default there rather than applying
-                        // the Ada g(def) prior to the wrong axis.
-                        let offset_khz = if *mode == 0 { raw / 2 } else { 0 };
-                        let default_khz = (*def_mhz as i64) * 1000 - offset_khz as i64;
-                        point.default_frequency = Kilohertz(default_khz.max(0) as u32);
-                    } else {
-                        let base = point.frequency.0 as i64 - point.delta.0 as i64;
-                        point.default_frequency = Kilohertz(base.max(0) as u32);
-                    }
+                if infer_missing_default {
+                    infer_missing_vfp_default(&mut point, i, private_defaults.as_ref());
                 }
                 result.push((i, point));
             }
@@ -1491,6 +1569,144 @@ pub fn set_legacy_clocks_nvapi(gpu: &Gpu, core_mhz: u32, mem_mhz: u32) -> Result
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod vfp_default_inference_tests {
+    use super::{PrivateVfpDefaults, infer_missing_vfp_default, is_turing_gpu_type};
+    use ::nvapi::hi::{Kilohertz, KilohertzDelta, Microvolts, VfPoint, VfPointType};
+    use std::collections::HashMap;
+
+    // Raw captures from the live RTX 2080 Ti / 620.70.10 audit:
+    // public VFP V3 GetStatus 0x21537AD4 (point_default empty, overclocked
+    // copy == current) + private VFP GetStatus 0x7FEE9032 (stock defaults).
+    const TURING_2080TI: &str = include_str!("../tests/fixtures/turing-2080ti-vfp.json");
+
+    fn load_defaults() -> PrivateVfpDefaults {
+        let doc: serde_json::Value = serde_json::from_str(TURING_2080TI).unwrap();
+        let mut map = HashMap::new();
+        for row in doc["private_vftable"].as_array().unwrap() {
+            let index = row[0].as_u64().unwrap() as u16;
+            let default_mhz = row[2].as_u64().unwrap() as u32;
+            map.insert(index, default_mhz);
+        }
+        PrivateVfpDefaults::TuringStock(map)
+    }
+
+    #[test]
+    fn turing_public_vfp_defaults_use_private_stock_curve() {
+        let defaults = load_defaults();
+        let doc: serde_json::Value = serde_json::from_str(TURING_2080TI).unwrap();
+        let mut graphics = Vec::new();
+        let mut memory = Vec::new();
+        for row in doc["public_v3"].as_array().unwrap() {
+            let index = row[0].as_u64().unwrap() as usize;
+            let domain = row[1].as_str().unwrap();
+            let freq_khz = row[3].as_u64().unwrap() as u32;
+            let public_default = row[4].as_u64().unwrap() as u32;
+            let delta_khz = row[5].as_u64().unwrap() as u32;
+            let voltage_uv = row[6].as_u64().unwrap() as u32;
+            // The live V3 status leaves the default plane empty.
+            assert_eq!(public_default, 0);
+            assert_eq!(delta_khz, 0);
+            let mut point = VfPoint {
+                point_type: VfPointType::Prog,
+                voltage: Microvolts(voltage_uv),
+                frequency: Kilohertz(freq_khz),
+                delta: KilohertzDelta(delta_khz as i32),
+                default_frequency: Kilohertz(public_default),
+            };
+            infer_missing_vfp_default(&mut point, index, Some(&defaults));
+            // Inference must never move the configured/current frequency.
+            assert_eq!(point.frequency.0, freq_khz);
+            match domain {
+                "graphics" => graphics.push((index, point)),
+                "memory" => memory.push((index, point)),
+                other => panic!("unexpected domain {other}"),
+            }
+        }
+        assert_eq!(graphics.len(), 128);
+        assert_eq!(memory.len(), 5);
+        // Boundary values reconciled against the private table:
+        // current 465..2040 MHz, stock default 405..1980 MHz.
+        assert_eq!(graphics[0].1.frequency.0, 465_000);
+        assert_eq!(graphics[0].1.default_frequency.0, 405_000);
+        assert_eq!(graphics[127].1.frequency.0, 2_040_000);
+        assert_eq!(graphics[127].1.default_frequency.0, 1_980_000);
+        for ((index, point), _) in graphics.iter().zip(0..) {
+            assert!(
+                point.frequency.0 > point.default_frequency.0,
+                "graphics point {index} should keep the +60 MHz current/default gap"
+            );
+            assert_eq!(point.frequency.0 - point.default_frequency.0, 60_000);
+        }
+        // Memory bins already have matching public/private values.
+        assert_eq!(memory[0].1.frequency.0, 405_000);
+        assert_eq!(memory[0].1.default_frequency.0, 405_000);
+        assert_eq!(memory[4].1.frequency.0, 7_000_000);
+        assert_eq!(memory[4].1.default_frequency.0, 7_000_000);
+    }
+
+    #[test]
+    fn missing_private_entry_falls_back_to_current_minus_delta() {
+        let defaults = PrivateVfpDefaults::TuringStock(HashMap::new());
+        let mut point = VfPoint {
+            point_type: VfPointType::Prog,
+            voltage: Microvolts(900_000),
+            frequency: Kilohertz(1_800_000),
+            delta: KilohertzDelta(-50_000),
+            default_frequency: Kilohertz(0),
+        };
+        infer_missing_vfp_default(&mut point, 3, Some(&defaults));
+        assert_eq!(point.default_frequency.0, 1_850_000);
+        // A present default is never overwritten.
+        let mut present = point;
+        present.default_frequency = Kilohertz(1_900_000);
+        infer_missing_vfp_default(&mut present, 3, Some(&defaults));
+        assert_eq!(present.default_frequency.0, 1_900_000);
+    }
+
+    #[test]
+    fn pascal_fixed_inference_still_applies_half_axis_offset() {
+        let mut map = HashMap::new();
+        map.insert(5u16, (1_900u32, 0u32, 129_300u32));
+        map.insert(6u16, (1_900u32, 1u32, 129_300u32));
+        let defaults = PrivateVfpDefaults::PascalFixed(map);
+        let mut mode0 = VfPoint {
+            point_type: VfPointType::Fixed,
+            voltage: Microvolts(1_000_000),
+            frequency: Kilohertz(1_927_500),
+            delta: KilohertzDelta(0),
+            default_frequency: Kilohertz(0),
+        };
+        let mut mode1 = mode0.clone();
+        infer_missing_vfp_default(&mut mode0, 5, Some(&defaults));
+        assert_eq!(mode0.default_frequency.0, 1_900_000 - 129_300 / 2);
+        infer_missing_vfp_default(&mut mode1, 6, Some(&defaults));
+        assert_eq!(mode1.default_frequency.0, 1_900_000);
+    }
+
+    #[test]
+    fn turing_scope_covers_tu10x_tu11x_but_not_ampere() {
+        for t in [
+            super::GpuType::Desktop20Series,
+            super::GpuType::Mobile20Series,
+            super::GpuType::Desktop16Series,
+            super::GpuType::Mobile16Series,
+            super::GpuType::WorkstationTuring,
+            super::GpuType::ServerTuringTesla,
+        ] {
+            assert!(is_turing_gpu_type(t), "{t:?}");
+        }
+        for t in [
+            super::GpuType::Desktop30Series,
+            super::GpuType::Desktop40Series,
+            super::GpuType::Desktop10Series,
+            super::GpuType::ServerPascal,
+        ] {
+            assert!(!is_turing_gpu_type(t), "{t:?}");
+        }
+    }
 }
 
 #[cfg(test)]

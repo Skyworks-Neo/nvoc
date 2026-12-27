@@ -161,6 +161,29 @@ def test_slots_beyond_dynamic_roster_dropped() -> None:
     ]
 
 
+def test_fabric_relations_fail_closed_and_drive_roster() -> None:
+    pts = [
+        _pt(i, [(100 + i, 450000), (300 + i, 600000), (500 + i, 800000)])
+        for i in range(12)
+    ]
+    clk = {"segments": [_seg("gpc", 0, 11)], "points": pts}
+    # Unavailable driver relation: no guessed SYS/EXT curves.
+    assert (
+        _extract_ext_curves({
+            **clk,
+            "fabric_relations": {"table_available": False, "roster": [], "edges": []},
+        })
+        == []
+    )
+    assert _extract_ext_curves({**clk, "fabric_relations": "bad"}) == []
+    # Available relation drives slot labels and drops out-of-roster slots.
+    out = _extract_ext_curves({
+        **clk,
+        "fabric_relations": {"table_available": True, "roster": ["xbar"], "edges": []},
+    })
+    assert [(e["slot"], e["label"]) for e in out] == [(0, "XBAR")]
+
+
 def test_build_curves_populates_and_guards_overlays() -> None:
     tab = VFCurveTab.__new__(VFCurveTab)
     tab._curves = {}

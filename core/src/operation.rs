@@ -7,9 +7,10 @@ use super::result::{
     CompactPolicyStatusEntry, DNotifierInfo, DNotifierLevel, DisplayInfo, EdidData,
     FanCurvePointReadout, FanCurveReadout, FanCurvesReadout, FanInfo, NvapiCoolerInfoEntry,
     NvapiFanPercentResult, NvapiFanPolicyEntry, NvapiFanPolicyInfo, NvapiFanRpmResult,
-    NvapiPStateNativeLock, NvapiPerfFreqCap, OperationKind, OperationReport, OvervoltApplied,
-    PStateLevelEntry, PStateLevelsInfo, PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage,
-    PstateClockRange, SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
+    NvapiPStateLockEntry, NvapiPStateLockStatus, NvapiPStateNativeLock, NvapiPerfFreqCap,
+    OperationKind, OperationReport, OvervoltApplied, PStateLevelEntry, PStateLevelsInfo,
+    PowerCeilingInfo, PowerModeStatus, PstateBaseVoltage, PstateClockRange,
+    SupportedApplicationClocks, TargetOutcome, TargetTempPolicy, TdpTempLimits,
     TemperatureThreshold, ThermalPolicyStatusEntry, ThermalSensorReading, ThrottleReason,
     ThrottleStatus, VbiosImageReadout, VfeTablesState, VfeVarWrite, ViolationEntry,
     ViolationStatusReport, VoltageBoostState, VoltageFrequencyCheck,
@@ -140,6 +141,25 @@ impl GpuOperation for QueryGpuInfo {
         {
             info.uuid = low_nvml::query_nvml_uuid(nvml, target.id.0);
         }
+        // GetMemoryInfo/GetMemoryInfoEx are QI-absent on Linux libnvidia-api
+        // (live 620.70.10: memory=null). Fill the NVAPI shape from NVML's
+        // memory_info when the native read failed, preserving the native
+        // error and tagging the provenance (`memory_source`).
+        if info.memory.is_none() {
+            if let Ok(nvml) = target.nvml()
+                && let Some(mem) = low_nvml::query_nvml_memory_info(nvml, target.id.0)
+            {
+                info.memory = Some(mem);
+                info.memory_source = Some("nvml".to_string());
+            } else if info.memory_error.is_none() {
+                info.memory_error = Some(
+                    "NvAPI_GPU_GetMemoryInfo returned no data and the NVML memory_info fallback is unavailable"
+                        .to_string(),
+                );
+            }
+        } else if info.memory_source.is_none() {
+            info.memory_source = Some("nvapi".to_string());
+        }
         // Linux libnvidia-api doesn't implement GetGPUType/GetSystemType/
         // GetFoundry (-3/-104) — derive what we can from our own card
         // knowledge instead of reporting "Unknown" (see gpu_type.rs).
@@ -235,7 +255,16 @@ impl GpuOperation for QueryGpuStatus {
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target.nvapi()?.status().map_err(Error::from)
+        let mut status = target.nvapi()?.status().map_err(Error::from)?;
+        // Linux libnvidia-api GetMemoryInfo is QI-null; fill the status
+        // memory block from NVML so get-status/pynvoc do not serialize null.
+        if status.memory.is_none()
+            && let Ok(nvml) = target.nvml()
+            && let Some(mem) = low_nvml::query_nvml_memory_info(nvml, target.id.0)
+        {
+            status.memory = Some(mem);
+        }
+        Ok(status)
     }
 }
 
@@ -624,6 +653,7 @@ fn nvapi_cooler_info_entries(
     infos: Vec<::nvapi::PrivateCoolerInfo>,
     policies: &std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy>,
     default_policies: &std::collections::BTreeMap<::nvapi::FanCoolerId, CoolerPolicy>,
+    statuses: &std::collections::BTreeMap<::nvapi::FanCoolerId, ::nvapi::CoolerStatus>,
 ) -> Vec<NvapiCoolerInfoEntry> {
     infos
         .into_iter()
@@ -636,7 +666,11 @@ fn nvapi_cooler_info_entries(
                 min: c.min,
                 max: c.max,
                 current: c.current,
+                current_level_percent: c.current_level_percent,
                 current_pwm_percent: c.current_pwm_percent,
+                public_level_percent: public_id
+                    .and_then(|id| statuses.get(&id))
+                    .map(|s| s.current_level.0),
                 control_policy: public_id
                     .and_then(|id| policies.get(&id))
                     .map(|p| p.value().repr() as u32),
@@ -682,10 +716,17 @@ impl GpuOperation for QueryNvapiCoolerInfo {
                 .into_iter()
                 .map(|(id, cooler)| (id, cooler.info.default_policy))
                 .collect();
+        // Public status gives the tach/public fan-speed level integer percent
+        // (e.g. 41 on Turing) alongside the private dword20 level (40.54% →
+        // 40) and dword24 PWM duty (31.11% → 31). Best-effort: capability-
+        // gated cards yield None.
+        let statuses: std::collections::BTreeMap<::nvapi::FanCoolerId, ::nvapi::CoolerStatus> =
+            target.nvapi()?.inner().cooler_status().unwrap_or_default();
         Ok(nvapi_cooler_info_entries(
             infos,
             &policies,
             &default_policies,
+            &statuses,
         ))
     }
 }
@@ -2488,22 +2529,104 @@ impl GpuOperation for QueryNvapiAdcDevices {
     }
 }
 
+/// Per-counter capability probe result: native value + provenance, with the
+/// original NVAPI refusal status/error preserved even when the RM fallback
+/// supplied the value (`total_sm_count` / `total_tpc_count`).
+#[derive(Clone, Debug)]
+pub struct NvapiComputeCapCounter {
+    pub value: Option<u32>,
+    /// `"nvapi"` or `"rm"` when `value` is present; None when unavailable.
+    pub source: Option<String>,
+    /// Native NVAPI status code when the counter call failed (-3 QI absent,
+    /// -104 NotSupported, ...), kept for provenance even after RM fill.
+    pub status_code: Option<i32>,
+    pub status_name: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Full `compute_caps` report: the legacy name → value map plus per-counter
+/// provenance and an `any_supported` flag (false when EVERY counter is
+/// unavailable, so get-info does not present a fully-unavailable section as
+/// supported).
+#[derive(Clone, Debug, Default)]
+pub struct NvapiComputeCapsReport {
+    pub values: std::collections::BTreeMap<String, Option<u32>>,
+    pub counters: std::collections::BTreeMap<String, NvapiComputeCapCounter>,
+    pub any_supported: bool,
+}
+
 /// Compute/topology capability counters (GPU-Z 2.71 audit gap-fill,
-/// `docs/reverse-engineering/gpu-z/gpuz-sensor-audit.md` §9): BTree of
-/// counter name → raw u32 (`None` where the board refuses the counter).
-/// Consumed as a best-effort `compute_caps` section of get-info.
+/// `docs/reverse-engineering/gpu-z/gpuz-sensor-audit.md` §9): per-counter
+/// values with refusal status/reason, plus RM `SM_ORDER` fallback for
+/// `total_sm_count`/`total_tpc_count` when the NVAPI counter is absent or
+/// refused. Consumed as the `compute_caps` section of get-info.
 pub struct QueryNvapiComputeCaps;
 
 impl GpuOperation for QueryNvapiComputeCaps {
-    type Output = std::collections::BTreeMap<String, Option<u32>>;
+    type Output = NvapiComputeCapsReport;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryNvapiComputeCaps
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        let caps = target.nvapi()?.compute_caps().map_err(Error::from)?;
-        Ok(caps.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        let mut report = NvapiComputeCapsReport::default();
+        for (name, probe) in target.nvapi()?.compute_caps_detailed() {
+            let status_code = probe.status_code;
+            report.counters.insert(
+                name.to_string(),
+                NvapiComputeCapCounter {
+                    value: probe.value,
+                    source: probe.value.map(|_| "nvapi".to_string()),
+                    status_code,
+                    status_name: status_code.map(nvapi_status_name),
+                    error: probe.error,
+                },
+            );
+        }
+        // RM fallback for the two topology counters NVAPI leaves absent or
+        // refuses on Linux/Turing (live 620.70.10: GetTotalTPCCount QI NULL,
+        // GetTotalSMCount -104; GR_GET_GLOBAL_SM_ORDER reports 34 TPC / 68 SM).
+        #[cfg(feature = "rm")]
+        {
+            let needs_rm = ["total_sm_count", "total_tpc_count"].iter().any(|name| {
+                report
+                    .counters
+                    .get(*name)
+                    .is_some_and(|c| c.value.is_none())
+            });
+            if needs_rm
+                && let Ok(nvml) = target.nvml()
+                && let Ok(minor) = low_nvml::query_nvml_minor_number(nvml, target.id.0)
+                && let Ok(rm) = crate::rm::collect(minor)
+            {
+                for (name, fallback) in [
+                    ("total_sm_count", rm.sm_count),
+                    ("total_tpc_count", rm.num_tpc),
+                ] {
+                    if let (Some(value), Some(counter)) = (fallback, report.counters.get_mut(name))
+                        && counter.value.is_none()
+                    {
+                        counter.value = Some(value);
+                        counter.source = Some("rm".to_string());
+                    }
+                }
+            }
+        }
+        for counter in report.counters.values_mut() {
+            if counter.value.is_none() && counter.error.is_none() {
+                // Defensive: an unavailable counter must always explain itself.
+                counter.error =
+                    Some("counter unavailable (no NVAPI value and no fallback source)".to_string());
+            }
+        }
+        report.values = report
+            .counters
+            .iter()
+            .map(|(name, counter)| (name.clone(), counter.value))
+            .collect();
+        report.any_supported = report.counters.values().any(|c| c.value.is_some());
+        Ok(report)
     }
 }
 
@@ -4042,7 +4165,7 @@ impl GpuOperation for QueryNvapiClkDomainFieldSlots {
                     let (pf, pv) = if control_type == 0x0F {
                         (Some(1), Some(3))
                     } else {
-                        (None, Some(1))
+                        (None, Some(0))
                     };
                     (control_type, f, v, pf, pv, "legacy-v1-record-type-fallback")
                 }
@@ -4053,7 +4176,7 @@ impl GpuOperation for QueryNvapiClkDomainFieldSlots {
         let ambiguity_note = if blackwell {
             "slots resolved from runtime record type 0x0F under the normal route (privateId!=0): freq=VALUES[2], volt=VALUES[4]. The privateId==0 GPC-class layout uses freq=VALUES[1], volt=VALUES[3] and is NOT auto-detected — pass --slot N to target a raw dword explicitly"
         } else {
-            "slots resolved from runtime record type (non-0x0F) under the normal route (privateId!=0): freq=VALUES[0], volt=VALUES[1]. A privateId==0 layout moves freq to rec+264 (before VALUES[], not addressable via --slot) and is NOT auto-detected — pass --slot N only if the layout was verified"
+            "slots resolved from runtime record type (non-0x0F) under the normal route (privateId!=0): freq=VALUES[0], volt=VALUES[1]. A privateId==0 layout moves freq to rec+264 (before VALUES[], not addressable via --slot) and volt to VALUES[0] and is NOT auto-detected — pass --slot N only if the layout was verified"
         };
         Ok(Some(ClkDomainFieldSlotsInfo {
             bit: self.domain_bit,
@@ -5049,14 +5172,29 @@ impl GpuOperation for QueryNvapiPStateLevels {
 pub struct QueryNvapiPStateLockStatus;
 
 impl GpuOperation for QueryNvapiPStateLockStatus {
-    type Output = Option<Vec<u8>>;
+    type Output = Option<NvapiPStateLockStatus>;
 
     fn kind(&self) -> OperationKind {
         OperationKind::QueryNvapiPStateLockStatus
     }
 
     fn run(&self, target: &GpuTarget<'_>) -> Result<Self::Output, Error> {
-        target.nvapi()?.pstate_lock_status().map_err(Error::from)
+        Ok(target
+            .nvapi()?
+            .pstate_lock_status_detailed()
+            .map_err(Error::from)?
+            .map(|status| NvapiPStateLockStatus {
+                locked_pstates: status.locked_pstates,
+                entries: status
+                    .entries
+                    .into_iter()
+                    .map(|e| NvapiPStateLockEntry {
+                        entry_type: e.entry_type,
+                        pstate: e.pstate,
+                        locked: e.locked,
+                    })
+                    .collect(),
+            }))
     }
 }
 
@@ -9177,6 +9315,7 @@ mod tests {
             min: 100,
             max: 3000,
             current: 1500,
+            current_level_percent: 50,
             current_pwm_percent: 50,
         }
     }
@@ -9210,6 +9349,7 @@ mod tests {
             vec![private_cooler(0), private_cooler(1)],
             &policies,
             &default_policies,
+            &BTreeMap::new(),
         );
 
         assert_eq!(entries.len(), 2);
@@ -9242,6 +9382,7 @@ mod tests {
             vec![private_cooler(0), private_cooler(2)],
             &policies,
             &default_policies,
+            &BTreeMap::new(),
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].index, 0);
@@ -9258,7 +9399,12 @@ mod tests {
 
         let infos = vec![private_cooler(0), private_cooler(1)];
 
-        let entries = nvapi_cooler_info_entries(infos.clone(), &BTreeMap::new(), &BTreeMap::new());
+        let entries = nvapi_cooler_info_entries(
+            infos.clone(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         for entry in &entries {
             assert_eq!(entry.control_policy, None);
             assert_eq!(entry.default_policy, None);
@@ -9267,10 +9413,41 @@ mod tests {
         // Partial public readback: Cooler1 resolves, missing Cooler2 stays None.
         let policies = BTreeMap::from([(FanCoolerId::Cooler1, CoolerPolicy::Manual)]);
         let default_policies = BTreeMap::from([(FanCoolerId::Cooler1, CoolerPolicy::Default)]);
-        let entries = nvapi_cooler_info_entries(infos, &policies, &default_policies);
+        let entries =
+            nvapi_cooler_info_entries(infos, &policies, &default_policies, &BTreeMap::new());
         assert_eq!(entries[0].control_policy, Some(1));
         assert_eq!(entries[0].default_policy, Some(32));
         assert_eq!(entries[1].control_policy, None);
         assert_eq!(entries[1].default_policy, None);
+    }
+
+    #[test]
+    fn cooler_info_exposes_private_level_and_public_level_distinct_from_pwm() {
+        use ::nvapi::FanCoolerId;
+        use std::collections::BTreeMap;
+
+        let status = |level: u32| ::nvapi::CoolerStatus {
+            current_level: Percentage(level),
+            current_level_range: ::nvapi::Range {
+                min: Percentage(0),
+                max: Percentage(100),
+            },
+            active: true,
+            current_tach: Some(::nvapi::Rpm(1500)),
+        };
+        let statuses = BTreeMap::from([
+            (FanCoolerId::Cooler1, status(41)),
+            (FanCoolerId::Cooler2, status(42)),
+        ]);
+        let entries = nvapi_cooler_info_entries(
+            vec![private_cooler(0), private_cooler(1)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &statuses,
+        );
+        assert_eq!(entries[0].current_level_percent, 50);
+        assert_eq!(entries[0].current_pwm_percent, 50);
+        assert_eq!(entries[0].public_level_percent, Some(41));
+        assert_eq!(entries[1].public_level_percent, Some(42));
     }
 }

@@ -1105,6 +1105,24 @@ def test_extract_ext_curves_ampere_xbar_block() -> None:
     ]
 
 
+def test_extract_ext_curves_fabric_relations_fail_closed_and_roster() -> None:
+    pts = [_ext_pt(i, [(100 + i, 450000), (300 + i, 600000)]) for i in range(12)]
+    clk = {"segments": [_ext_seg("gpc", 0, 11)], "points": pts}
+    assert (
+        extract_ext_curves({
+            **clk,
+            "fabric_relations": {"table_available": False, "roster": [], "edges": []},
+        })
+        == []
+    )
+    assert extract_ext_curves({**clk, "fabric_relations": "bad"}) == []
+    out = extract_ext_curves({
+        **clk,
+        "fabric_relations": {"table_available": True, "roster": ["xbar"], "edges": []},
+    })
+    assert [(e["slot"], e["label"]) for e in out] == [(0, "XBAR")]
+
+
 def test_extract_ext_curves_rejects_garbage_and_strays() -> None:
     # Wrong-unit volts never plot…
     pts = [_ext_pt(i, [(100 + i, 450000000)]) for i in range(12)]

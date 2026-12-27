@@ -374,6 +374,52 @@ pub fn query_nvml_memory_kib(nvml: &Nvml, gpu_id: u32) -> Option<(u64, u64, u64)
     Some((mem.used / 1024, mem.total / 1024, mem.free / 1024))
 }
 
+/// Synthesize the NVAPI `GetMemoryInfo` shape from NVML `(used, total, free)`
+/// KiB. NVAPI's dedicated-memory total maps to NVML total; both NVAPI
+/// "available" fields use NVML free, while system/shared/eviction counters
+/// have no NVML counterpart and stay 0 (the caller records provenance via
+/// `memory_source`). Pure so the mapping is unit-tested.
+pub fn memory_info_from_nvml(
+    used_kib: u64,
+    total_kib: u64,
+    free_kib: u64,
+) -> ::nvapi::hi::MemoryInfo {
+    let _ = used_kib;
+    let clamp = |v: u64| v.min(u32::MAX as u64) as u32;
+    ::nvapi::hi::MemoryInfo {
+        dedicated: ::nvapi::hi::Kibibytes(clamp(total_kib)),
+        dedicated_available: ::nvapi::hi::Kibibytes(clamp(free_kib)),
+        system: ::nvapi::hi::Kibibytes(0),
+        shared: ::nvapi::hi::Kibibytes(0),
+        dedicated_available_current: ::nvapi::hi::Kibibytes(clamp(free_kib)),
+        dedicated_evictions_size: ::nvapi::hi::Kibibytes(0),
+        dedicated_evictions: 0,
+    }
+}
+
+/// NVML `memory_info` fallback for GPU platforms where NVAPI
+/// `GetMemoryInfo` is QI-absent (Linux libnvidia-api).
+pub fn query_nvml_memory_info(nvml: &Nvml, gpu_id: u32) -> Option<::nvapi::hi::MemoryInfo> {
+    let (used_kib, total_kib, free_kib) = query_nvml_memory_kib(nvml, gpu_id)?;
+    Some(memory_info_from_nvml(used_kib, total_kib, free_kib))
+}
+
+#[cfg(test)]
+mod memory_fallback_tests {
+    use super::memory_info_from_nvml;
+
+    #[test]
+    fn nvml_memory_maps_total_and_free_into_memory_info() {
+        let info = memory_info_from_nvml(3_000_000, 11_534_336, 8_534_336);
+        assert_eq!(info.dedicated.0, 11_534_336);
+        assert_eq!(info.dedicated_available.0, 8_534_336);
+        assert_eq!(info.dedicated_available_current.0, 8_534_336);
+        assert_eq!(info.system.0, 0);
+        assert_eq!(info.shared.0, 0);
+        assert_eq!(info.dedicated_evictions, 0);
+    }
+}
+
 /// Query the current and maximum PCIe link generation, as a thin wrapper
 /// over [`query_nvml_pcie_telemetry`]. Returns `(current, max)`.
 pub fn query_nvml_pcie_link_gen(nvml: &Nvml, gpu_id: u32) -> (Option<u32>, Option<u32>) {

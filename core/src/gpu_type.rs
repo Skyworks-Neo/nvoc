@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::error::Error;
-use crate::{ClkVfDomainHint, ClkVfPointsPrivate, ClkVfSegmentKind};
+use crate::{ClkVfDomainHint, ClkVfPointPrivate, ClkVfPointsPrivate, ClkVfSegmentKind};
 
 // ─────────────────────────────── GpuType 枚举 ───────────────────────────────
 
@@ -1478,8 +1478,12 @@ impl FabricTree {
     /// the reader gates that layout, see `nvapi-rs` `blackwell_layout`)
     /// reports the relation as UNKNOWN (empty roster/edges,
     /// `table_available() == false`) instead of treating zeroed ext data as
-    /// "declares no edges". Giving those cards their true edges is a separate
-    /// change.
+    /// "declares no edges". The same fail-closed rule applies when populated
+    /// curve ext slots belong to an owner that has no fabric WRITE domain
+    /// (Turing's GPC-only table: 4 populated slots on 128 GPC points): we can
+    /// see the slots but cannot derive which fabric rows ride the owner, so
+    /// claiming `edges: []` would turn an unmodeled relation into permission
+    /// to write raw. Giving those cards true edges is a separate change.
     pub fn from_table(table: Option<&ClkVfPointsPrivate>) -> Self {
         match table {
             // Blackwell sparse records gate the ext/fabric slots: zeroed ext
@@ -1487,6 +1491,9 @@ impl FabricTree {
             // (empty roster/edges, table_available false) rather than a bogus
             // roster-minus-owners artifact like ["host"].
             Some(t) if t.fabric_ext_unavailable => Self::default(),
+            // Populated ext slots under an unmodeled owner (GPC on Turing)
+            // cannot be mapped to a master domain — fail closed.
+            Some(t) if has_unmodeled_populated_ext_owner(t) => Self::default(),
             Some(t) => {
                 let (roster, edges) = derive_structure(t);
                 Self {
@@ -1641,6 +1648,41 @@ impl FabricTree {
             out.push(d);
         }
     }
+}
+
+/// True when a `vf_curve` segment whose domain has no fabric WRITE bit
+/// (`FabricDomain::from_hint == None`: GPC / GpcPreOc / GpcOc / PwrUproc /
+/// Unknown) carries populated ext slots on ≥ [`MIN_SLOT_POINTS`] of its
+/// points. Such slots are observable but the master domain cannot be
+/// modeled in the fabric WRITE universe, so the whole relation is UNKNOWN
+/// (fail closed) rather than reported as "declares no edges".
+fn has_unmodeled_populated_ext_owner(table: &ClkVfPointsPrivate) -> bool {
+    table
+        .segments
+        .iter()
+        .filter(|s| s.kind == ClkVfSegmentKind::VfCurve)
+        .filter(|s| FabricDomain::from_hint(s.domain_hint).is_none())
+        .any(|s| {
+            table
+                .points
+                .iter()
+                .filter(|p| {
+                    p.bank == s.bank
+                        && s.start_index as usize <= p.index as usize
+                        && p.index as usize <= s.end_index as usize
+                })
+                .filter(|p| {
+                    (0..roster_slot_count(p))
+                        .any(|k| p.domain_freqs_mhz[k] > 0 && p.domain_volts_uV[k] > 0)
+                })
+                .count()
+                >= MIN_SLOT_POINTS
+        })
+}
+
+/// Number of ext slots present on a point (4 on the modern record).
+fn roster_slot_count(p: &ClkVfPointPrivate) -> usize {
+    p.domain_freqs_mhz.len().min(p.domain_volts_uV.len())
 }
 
 /// Read the attachment structure out of an unfiltered private V/F table:
@@ -1833,11 +1875,33 @@ mod fabric_tests {
     }
 
     #[test]
-    fn turing_gpc_slots_are_not_fabric_edges() {
-        // The only main block is GPC's and GPC has no fabric WRITE bit: the
-        // whole pool is roster, nothing is attached, and a Core offset never
-        // re-parks a fabric record.
+    fn turing_gpc_slots_report_unknown_relation_fail_closed() {
+        // The only main block is GPC's and GPC has no fabric WRITE bit. Its
+        // 128 curve points carry four populated ext slots, but with no
+        // representable owner the table cannot declare which fabric rows (if
+        // any) ride GPC — report UNKNOWN (empty roster/edges, table_available
+        // false) instead of the misleading "available, no edges" that would
+        // let front-ends write raw. ext1 == main current here, so labelling
+        // slot1 SYS is unverified anyway.
         let tree = FabricTree::from_table(Some(&turing_table()));
+        assert!(!tree.table_available());
+        assert!(tree.roster().is_empty());
+        assert!(!tree.has_edges());
+        assert!(tree.parents(FabricDomain::Sys).is_empty());
+        assert!(tree.edges().is_empty());
+    }
+
+    #[test]
+    fn unmodeled_owner_without_populated_ext_stays_empty_relation() {
+        // Same GPC-only shape but with all ext slots zero: nothing is
+        // populated to be unmodeled, so the table genuinely attaches nothing.
+        let mut t = turing_table();
+        for p in t.points.iter_mut() {
+            p.domain_freqs_mhz = [0; 4];
+            p.domain_volts_uV = [0; 4];
+        }
+        let tree = FabricTree::from_table(Some(&t));
+        assert!(tree.table_available());
         assert_eq!(
             tree.roster(),
             [
@@ -1848,11 +1912,6 @@ mod fabric_tests {
             ]
         );
         assert!(!tree.has_edges());
-        let plan = tree.plan(
-            &own(&[(1, 50_000)]),
-            &targets(&[(FabricDomain::Sys, 30_000)]),
-        );
-        assert_eq!(plan, vec![(3, 30_000)]);
     }
 
     #[test]

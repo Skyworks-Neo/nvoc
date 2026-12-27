@@ -432,6 +432,17 @@ fn failure_hint(tail: &str) -> Option<&'static str> {
              first (it rebuilds the environment on uv's Tcl/Tk-bundled python \
              automatically), then rebuild",
         )
+    } else if tail.contains("Python shared library") && tail.contains("was not found") {
+        // Debian/Ubuntu ship the interpreter without the shared libpython that
+        // PyInstaller needs for the embedded interpreter; the split package is
+        // named after the interpreter's minor version (e.g. libpython3.13).
+        Some(
+            "the environment's Python lacks the shared libpython PyInstaller needs; on \
+             Debian/Ubuntu install the matching `libpython3.<minor>` package (see the log \
+             line above, e.g. `apt install libpython3.13`), or switch the environment to \
+             uv's bundled Python (`uv python install <version> && uv venv --clear \
+             --python <version>`, then re-run `cargo xtask setup`)",
+        )
     } else if tail.contains("ModuleNotFoundError") {
         Some(
             "a dependency is missing from the uv environment; re-run `cargo xtask setup` \
@@ -479,6 +490,11 @@ mod tests {
         let hint = super::failure_hint("ModuleNotFoundError: No module named 'customtkinter'")
             .expect("missing module recognized");
         assert!(hint.contains("cargo xtask setup"));
+        let hint = super::failure_hint(
+            "ERROR: Python shared library ('libpython3.13.so.1.0') was not found!",
+        )
+        .expect("missing shared library recognized");
+        assert!(hint.contains("libpython3.13"));
         assert_eq!(super::failure_hint("linker crashed; core dumped"), None);
     }
 

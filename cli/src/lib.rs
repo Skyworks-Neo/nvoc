@@ -865,7 +865,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 Command::GetFanInfo,
                 CommandSpec {
                     adapters: &BOTH_BACKENDS,
-                    ..CommandSpec::new("get-fan-info", Group::Fan, "Read fan/cooler info (NVML: count + min/max percent; fanless/passive GPUs report count 0 with a note, NVML NotSupported returns structured supported:false; NVAPI: per-cooler info via private FanCoolerGetInfo)")
+                    ..CommandSpec::new("get-fan-info", Group::Fan, "Read fan/cooler info (NVML: count + min/max percent; fanless/passive GPUs report count 0 with a note, NVML NotSupported returns structured supported:false; NVAPI: per-cooler info via private FanCoolerGetInfo/GetStatus — current_level_percent matches public/NVML fan speed, current_pwm_percent is the distinct PWM duty, public_level_percent is the public status level)")
                 },
             ),
             (
@@ -1040,7 +1040,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 CommandSpec {
                     options: Box::leak(Box::new(["domain", "indexed", "infer-missing-field", "output-csv"])),
                     formatter: Some(output::format_vfp_output),
-                    ..CommandSpec::new("get-public-vftable", Group::Vfp, "Read the public V-F curve table: default dumps all domains (graphics points plus the trailing memory entries, e.g. index 127..131 on 30/40 series); --domain gpc|memory narrows to one segment; --output-csv PATH writes the single-domain curve as CSV (voltage,frequency,delta,default_frequency). Faithful read by default (driver-reported default column, zeros included); --infer-missing-field derives the default as current − delta where the driver leaves it empty (Pascal/Turing)")
+                    ..CommandSpec::new("get-public-vftable", Group::Vfp, "Read the public V-F curve table: default dumps all domains (graphics points plus the trailing memory entries, e.g. index 127..131 on 30/40 series); --domain gpc|memory narrows to one segment; --output-csv PATH writes the single-domain curve as CSV (voltage,frequency,delta,default_frequency). Faithful read by default (driver-reported default column, zeros included); --infer-missing-field fills empty defaults from the private stock table on Pascal and Turing (Turing public V3 leaves point_default empty, so current − delta would echo the OC'd current)")
                 },
             ),
             (
@@ -3089,7 +3089,7 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
                     "legacy_extra_missing": summary.legacy_extra_missing,
                 },
                 "matrix": matrix,
-                "exit_basis": "exit 0 iff interface_version resolved, matrix baseline matched (580/620/Windows), and no unexpected matrix missing/present",
+                "exit_basis": "exit 0 iff interface_version resolved, matrix baseline matched (580/620.73.04/620.70.10/Windows), and no unexpected matrix missing/present",
             }))?
         }
         OutputFormat::Human => {
@@ -3137,7 +3137,7 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
             ));
             text.push(format!(
                 "Matrix baseline: {} ({}) — baseline expected {}/{}; newer-surface missing {}; \
-                 degraded missing {}; legacy 580 extras {}/{}",
+                 degraded missing {}; legacy extras {}/{}",
                 s.matrix_baseline.id(),
                 s.matrix_baseline.status(),
                 s.baseline_expected,
@@ -3160,7 +3160,7 @@ fn render_doctor_invocation(invocation: &Invocation) -> CliResult<RunOutput> {
             }
             if !s.legacy_extra_missing.is_empty() {
                 text.push(format!(
-                    "Legacy 580 extras missing: {}",
+                    "Legacy extras missing: {}",
                     s.legacy_extra_missing.join(", ")
                 ));
             }
@@ -4036,7 +4036,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
             .long("infer-missing-field")
             .action(ArgAction::SetTrue)
             .global(true)
-            .help("Fill driver-unmaintained VFP fields (public: default = current − delta on Pascal/Turing; private: PASCAL ONLY — voltage from the public grid + default/current semantic remap; Turing's private table is fully populated)"),
+            .help("Fill driver-unmaintained VFP fields (public: empty defaults come from the private stock table on Pascal/Turing; private: PASCAL ONLY — voltage from the public grid + default/current semantic remap; Turing's private table is fully populated)"),
         "indexed" => Arg::new("indexed")
             .long("indexed")
             .action(ArgAction::SetTrue)
@@ -5807,8 +5807,10 @@ fn get_vfp(target: &GpuTarget<'_>, invocation: &Invocation) -> CliResult<Value> 
         None => vec![ClockDomain::Graphics, ClockDomain::Memory],
     };
     let indexed = option_bool(invocation, "indexed", true)?;
-    // Faithful read by default; the flag opts into deriving the default as
-    // current − delta where the driver leaves it empty (Pascal/Turing).
+    // Faithful read by default; the flag opts into filling empty defaults
+    // from the private stock table on Pascal and Turing (Turing's public V3
+    // point_default is empty and delta is 0, so current − delta would echo
+    // the OC'd current).
     let infer_missing_default = option_bool(invocation, "infer-missing-field", false)?;
 
     let mut points = Vec::new();
@@ -9690,7 +9692,7 @@ fn clk_domain_slot_plan_for_type(
     if entry_type == 0x0F {
         (Some(2), 4, Some(1), Some(3))
     } else {
-        (Some(0), 1, None, Some(1))
+        (Some(0), 1, None, Some(0))
     }
 }
 
@@ -9698,7 +9700,7 @@ fn clk_domain_ambiguity_for_type(entry_type: u8) -> &'static str {
     if entry_type == 0x0F {
         "record type 0x0F: freq=VALUES[2]/volt=VALUES[4] assumes the normal route (privateId!=0); the privateId==0 GPC-class layout is freq=VALUES[1]/volt=VALUES[3] and is NOT auto-detected — pass --slot N to target a raw dword explicitly"
     } else {
-        "non-0x0F record: freq=VALUES[0]/volt=VALUES[1] assumes the normal route (privateId!=0); a privateId==0 layout moves freq to rec+264 (before VALUES[], not addressable via --slot) and is NOT auto-detected"
+        "non-0x0F record: freq=VALUES[0]/volt=VALUES[1] assumes the normal route (privateId!=0); a privateId==0 layout moves freq to rec+264 (before VALUES[], not addressable via --slot) and volt to VALUES[0] and is NOT auto-detected"
     }
 }
 
@@ -10025,10 +10027,11 @@ struct PowerRailsSummary {
 
 fn power_rails_confidence_legend() -> Value {
     json!({
-        "measured": "plain key; included in power_rails_sum_w",
-        "inferred": "~ suffix; disambiguated from shared offset; included in sum",
+        "measured": "plain key; fixed-slot channel reading (0x08 + 12*bit)",
+        "inferred": "~ suffix; disambiguated reading (legacy heuristic)",
         "ambiguous": "? suffix; excluded from sum (shared full-board offset)",
         "unavailable": "omitted",
+        "sum": "power_rails_sum_w includes only the driver-declared total channel (is_total_channel=true); component/aggregate rails are listed for detail"
     })
 }
 
@@ -10056,7 +10059,11 @@ fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRail
             })
             .unwrap_or_else(|| confidence_value.to_string());
         let confidence_key = confidence_name.to_ascii_lowercase();
-        let contributes = matches!(confidence_key.as_str(), "measured" | "inferred") && mw != 0;
+        let trusted = matches!(confidence_key.as_str(), "measured" | "inferred") && mw != 0;
+        let contributes = match r.get("is_total_channel").and_then(Value::as_bool) {
+            Some(is_total) => is_total && trusted,
+            None => trusted,
+        };
         if contributes {
             sum_w += watts;
         }
@@ -10494,13 +10501,9 @@ fn normalize_gpu_uuid(raw: &str) -> String {
 /// GetCurrentPCIEDownstreamWidth 0 on an integrated SoC while sysfs reports
 /// the real link width).
 #[cfg(target_os = "linux")]
-fn linux_sysfs_pci_attrs(target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Option<u32>) {
-    let Ok(nvml) = target.nvml() else {
-        return (None, None);
-    };
-    let Ok(count) = nvml.device_count() else {
-        return (None, None);
-    };
+fn linux_sysfs_pci_path(target: &nvoc_core::GpuTarget<'_>) -> Option<String> {
+    let nvml = target.nvml().ok()?;
+    let count = nvml.device_count().ok()?;
     let mut addr = None;
     for i in 0..count {
         let Ok(dev) = nvml.device_by_index(i) else {
@@ -10520,10 +10523,19 @@ fn linux_sysfs_pci_attrs(target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Opt
             break;
         }
     }
-    let Some(pci) = addr else {
+    addr.map(|pci| format!("/sys/bus/pci/devices/{pci}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_sysfs_pci_path(_target: &nvoc_core::GpuTarget<'_>) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_sysfs_pci_attrs(target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Option<u32>) {
+    let Some(base) = linux_sysfs_pci_path(target) else {
         return (None, None);
     };
-    let base = format!("/sys/bus/pci/devices/{pci}");
     let irq = std::fs::read_to_string(format!("{base}/irq"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
@@ -10537,6 +10549,333 @@ fn linux_sysfs_pci_attrs(target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Opt
 #[cfg(not(target_os = "linux"))]
 fn linux_sysfs_pci_attrs(_target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Option<u32>) {
     (None, None)
+}
+
+/// Linux sysfs PCIe link capability/state for one PCI function
+/// (`max_link_speed`/`max_link_width`/`current_link_speed`/`current_link_width`).
+/// Speeds are stored in MT/s (sysfs reports e.g. `"8.0 GT/s PCIe"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SysfsPciLink {
+    pub max_speed_mts: Option<u32>,
+    pub max_gen: Option<u32>,
+    pub max_width: Option<u32>,
+    pub current_speed_mts: Option<u32>,
+    pub current_gen: Option<u32>,
+    pub current_width: Option<u32>,
+}
+
+impl SysfsPciLink {
+    fn is_empty(&self) -> bool {
+        self.max_speed_mts.is_none()
+            && self.max_width.is_none()
+            && self.current_speed_mts.is_none()
+            && self.current_width.is_none()
+    }
+}
+
+/// PCIe per-lane data rate (MT/s) → generation for the speeds sysfs can
+/// report. Unknown/nonstandard rates map to None rather than a guess.
+fn pcie_speed_mts_to_gen(speed_mts: u32) -> Option<u32> {
+    match speed_mts {
+        2500 => Some(1),
+        5000 => Some(2),
+        8000 => Some(3),
+        16000 => Some(4),
+        32000 => Some(5),
+        64000 => Some(6),
+        _ => None,
+    }
+}
+
+fn pcie_gen_to_speed_mts(generation: u32) -> Option<u32> {
+    match generation {
+        1 => Some(2500),
+        2 => Some(5000),
+        3 => Some(8000),
+        4 => Some(16000),
+        5 => Some(32000),
+        6 => Some(64000),
+        _ => None,
+    }
+}
+
+/// Parse a Linux sysfs `*_link_speed` value (`"2.5 GT/s PCIe"`,
+/// `"8.0 GT/s"`, `"16.0 GT/s PCIe"`) into MT/s. Returns None for
+/// `Unknown`/malformed values.
+fn parse_sysfs_link_speed(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    let mut parts = text.split_whitespace();
+    let number = parts.next()?;
+    let value: f64 = number.parse().ok()?;
+    let rest = text[number.len()..].trim().to_ascii_lowercase();
+    if !(rest.starts_with("gt/s") || rest.starts_with("gb/s")) {
+        return None;
+    }
+    let mts = (value * 1000.0).round();
+    if mts.is_finite() && mts > 0.0 && mts <= 1_000_000.0 {
+        Some(mts as u32)
+    } else {
+        None
+    }
+}
+
+fn read_sysfs_u32(base: &str, file: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("{base}/{file}"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+}
+
+fn read_sysfs_link(base: &str) -> SysfsPciLink {
+    let max_speed_mts = std::fs::read_to_string(format!("{base}/max_link_speed"))
+        .ok()
+        .and_then(|s| parse_sysfs_link_speed(&s));
+    let current_speed_mts = std::fs::read_to_string(format!("{base}/current_link_speed"))
+        .ok()
+        .and_then(|s| parse_sysfs_link_speed(&s));
+    SysfsPciLink {
+        max_speed_mts,
+        max_gen: max_speed_mts.and_then(pcie_speed_mts_to_gen),
+        max_width: read_sysfs_u32(base, "max_link_width"),
+        current_speed_mts,
+        current_gen: current_speed_mts.and_then(pcie_speed_mts_to_gen),
+        current_width: read_sysfs_u32(base, "current_link_width"),
+    }
+}
+
+type PcieSysfsTopology = (String, SysfsPciLink, Option<(String, SysfsPciLink)>);
+
+/// PCI class code upper byte: 0x06 = bridge device (e.g. 0x060400 PCI-to-PCI
+/// bridge, 0x060000 host bridge).
+#[cfg(target_os = "linux")]
+fn pci_class_is_bridge(class: u32) -> bool {
+    class >> 16 == 0x06
+}
+
+/// Read the target GPU's sysfs PCIe link attributes plus its upstream PCI
+/// bridge (if the canonical sysfs parent is a PCI bridge class 0x06xxxx).
+#[cfg(target_os = "linux")]
+fn linux_sysfs_pcie_topology(target: &nvoc_core::GpuTarget<'_>) -> Option<PcieSysfsTopology> {
+    let base = linux_sysfs_pci_path(target)?;
+    let gpu_bdf = Path::new(&base)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())?;
+    let gpu_link = read_sysfs_link(&base);
+    if gpu_link.is_empty() {
+        return None;
+    }
+    let upstream = std::fs::canonicalize(&base)
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .and_then(|parent| {
+            let class_raw = std::fs::read_to_string(parent.join("class")).ok()?;
+            let class = u32::from_str_radix(class_raw.trim().trim_start_matches("0x"), 16).ok()?;
+            if !pci_class_is_bridge(class) {
+                return None;
+            }
+            let bdf = parent.file_name()?.to_string_lossy().into_owned();
+            let link = read_sysfs_link(&parent.to_string_lossy());
+            (!link.is_empty()).then_some((bdf, link))
+        });
+    Some((gpu_bdf, gpu_link, upstream))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_sysfs_pcie_topology(_target: &nvoc_core::GpuTarget<'_>) -> Option<PcieSysfsTopology> {
+    None
+}
+
+/// Compare one GetPCIEInfo record's B-side max capability against a sysfs
+/// link's max speed/gen/width. Returns Some(true/false) when at least one
+/// field could be compared, None when there is no usable sysfs data.
+fn pcie_record_matches_link(
+    record: &serde_json::Map<String, Value>,
+    link: &SysfsPciLink,
+) -> Option<bool> {
+    let expected_gen = link
+        .max_gen
+        .or_else(|| link.max_speed_mts.and_then(pcie_speed_mts_to_gen));
+    let expected_speed = link
+        .max_speed_mts
+        .or_else(|| link.max_gen.and_then(pcie_gen_to_speed_mts));
+    let expected_width = link.max_width;
+    if expected_gen.is_none() && expected_speed.is_none() && expected_width.is_none() {
+        return None;
+    }
+    let rec_gen = record
+        .get("gen_b")
+        .and_then(Value::as_u64)
+        .filter(|&g| g != 0xFFFF_FFFF);
+    let rec_speed = record.get("speed_max").and_then(Value::as_u64);
+    let rec_width = record.get("width_max").and_then(Value::as_u64);
+    let mut compared = false;
+    if let Some(expected) = expected_gen.map(u64::from)
+        && let Some(actual) = rec_gen
+    {
+        compared = true;
+        if actual != expected {
+            return Some(false);
+        }
+    }
+    if let Some(expected) = expected_speed.map(u64::from)
+        && let Some(actual) = rec_speed
+    {
+        compared = true;
+        if actual != expected {
+            return Some(false);
+        }
+    }
+    if let Some(expected) = expected_width.map(u64::from)
+        && let Some(actual) = rec_width
+    {
+        compared = true;
+        if actual != expected {
+            return Some(false);
+        }
+    }
+    compared.then_some(true)
+}
+
+/// Label `get-info`'s `pcie_info.records` by topology role using Linux sysfs
+/// link capabilities. GetPCIEInfo's records are topology link entries (B side
+/// = endpoint max capability, A side = current state); record order is
+/// driver/topology-dependent (on PVE/QEMU the upstream root port precedes the
+/// GPU endpoint). Emits per-record `role` + match booleans and a top-level
+/// `pcie_link_roles` summary.
+pub(crate) fn annotate_pcie_link_roles(
+    value: &mut Value,
+    gpu_bdf: &str,
+    gpu_link: &SysfsPciLink,
+    upstream: Option<(&str, &SysfsPciLink)>,
+) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let Some(pcie) = map.get_mut("pcie_info").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(records) = pcie.get_mut("records").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut gpu_indices = Vec::new();
+    let mut upstream_indices = Vec::new();
+    let mut ambiguous_indices = Vec::new();
+    let mut unmatched_indices = Vec::new();
+    for (idx, record_value) in records.iter_mut().enumerate() {
+        let Some(record) = record_value.as_object_mut() else {
+            continue;
+        };
+        let gpu_match = pcie_record_matches_link(record, gpu_link);
+        let upstream_match = upstream.and_then(|(_, link)| pcie_record_matches_link(record, link));
+        let role = match (gpu_match, upstream_match) {
+            (Some(true), Some(true)) => {
+                ambiguous_indices.push(idx);
+                "gpu_endpoint_or_upstream_bridge"
+            }
+            (Some(true), _) => {
+                gpu_indices.push(idx);
+                "gpu_endpoint"
+            }
+            (_, Some(true)) => {
+                upstream_indices.push(idx);
+                "upstream_bridge"
+            }
+            _ => {
+                unmatched_indices.push(idx);
+                "unmatched"
+            }
+        };
+        record.insert("role".to_string(), json!(role));
+        record.insert("matches_gpu_max".to_string(), json!(gpu_match));
+        record.insert(
+            "matches_upstream_bridge_max".to_string(),
+            json!(upstream_match),
+        );
+    }
+    let link_json = |link: &SysfsPciLink| {
+        json!({
+            "max_speed_mts": link.max_speed_mts,
+            "max_gen": link.max_gen,
+            "max_width": link.max_width,
+            "current_speed_mts": link.current_speed_mts,
+            "current_gen": link.current_gen,
+            "current_width": link.current_width,
+        })
+    };
+    let mut roles = json!({
+        "gpu_bdf": gpu_bdf,
+        "gpu_link_sysfs": link_json(gpu_link),
+        "gpu_endpoint_record_indices": gpu_indices,
+        "upstream_bridge_record_indices": upstream_indices,
+        "ambiguous_record_indices": ambiguous_indices,
+        "unmatched_record_indices": unmatched_indices,
+        "role_basis": "record B-side max speed/gen/width compared with Linux sysfs max_link_* attributes",
+        "note": "GetPCIEInfo records are topology link entries: B-side fields are endpoint max capability and A-side fields are current/negotiated state. Record order is not guaranteed GPU-first; use record role labels and gpu_endpoint_record_indices rather than records[0] for GPU capability. Unmatched records are not assumed to be the GPU.",
+    });
+    if let Some((bdf, link)) = upstream {
+        roles["upstream_bdf"] = json!(bdf);
+        roles["upstream_link_sysfs"] = link_json(link);
+    }
+    map.insert("pcie_link_roles".to_string(), roles);
+}
+
+/// One PCI BAR parsed from Linux's `/sys/bus/pci/devices/<bdf>/resource`
+/// (lines 0..5 = BAR0..BAR5; line 6 is the expansion ROM and is excluded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SysfsBar {
+    pub index: u32,
+    pub base: u64,
+    pub size_bytes: u64,
+    pub flags: u64,
+}
+
+/// Parse the first six lines of a sysfs `resource` file, skipping empty /
+/// unassigned BARs (flags == 0 or end < start). Pure for unit tests.
+fn parse_sysfs_resource(text: &str) -> Vec<SysfsBar> {
+    fn hex(raw: &str) -> Option<u64> {
+        let s = raw.trim().trim_start_matches("0x");
+        (!s.is_empty())
+            .then(|| u64::from_str_radix(s, 16).ok())
+            .flatten()
+    }
+    let mut out = Vec::new();
+    for (line_idx, line) in text.lines().enumerate().take(6) {
+        let mut fields = line.split_whitespace();
+        let (Some(start_raw), Some(end_raw), Some(flags_raw)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Some(start), Some(end), Some(flags)) = (hex(start_raw), hex(end_raw), hex(flags_raw))
+        else {
+            continue;
+        };
+        if flags == 0 || end < start {
+            continue;
+        }
+        out.push(SysfsBar {
+            index: line_idx as u32,
+            base: start,
+            size_bytes: end - start + 1,
+            flags,
+        });
+    }
+    out
+}
+
+/// Sysfs BAR fallback for Linux where NvAPI_GPU_GetBarInfo (0xE4B701E3) is
+/// QI-absent. Reads the PCI `resource` file for the target's BDF.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_sysfs_bars(target: &nvoc_core::GpuTarget<'_>) -> Option<Vec<SysfsBar>> {
+    let base = linux_sysfs_pci_path(target)?;
+    let text = std::fs::read_to_string(format!("{base}/resource")).ok()?;
+    let bars = parse_sysfs_resource(&text);
+    (!bars.is_empty()).then_some(bars)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn linux_sysfs_bars(_target: &nvoc_core::GpuTarget<'_>) -> Option<Vec<SysfsBar>> {
+    None
 }
 
 /// True when an NVAPI error indicates the interface/implementation is absent
@@ -12368,13 +12707,14 @@ mod tests {
         );
         assert_eq!(
             clk_domain_slot_plan_for_type(0x0A),
-            (Some(0), 1, None, Some(1))
+            (Some(0), 1, None, Some(0))
         );
         assert!(
             clk_domain_ambiguity_for_type(0x0F).contains("privateId==0")
                 && clk_domain_ambiguity_for_type(0x0F).contains("VALUES[1]")
         );
         assert!(clk_domain_ambiguity_for_type(0x0A).contains("rec+264"));
+        assert!(clk_domain_ambiguity_for_type(0x0A).contains("VALUES[0]"));
         // Explicit --slot values are raw signed integers: no MHz/mV scaling.
         assert_eq!(parse_domain_raw_value("-50").unwrap(), -50);
         assert_eq!(parse_domain_raw_value("+7").unwrap(), 7);
@@ -13143,6 +13483,7 @@ mod fixer_regression_tests {
         for baseline in [
             nvoc_core::DoctorBaseline::Linux580,
             nvoc_core::DoctorBaseline::Linux620,
+            nvoc_core::DoctorBaseline::Linux620_70,
             nvoc_core::DoctorBaseline::Windows,
         ] {
             let mut matched = report(Some("r582_69"), vec![], vec![]);
@@ -13490,5 +13831,178 @@ mod fixer_regression_tests {
         assert_eq!(inv.command, Some(Command::GetPowerRails));
         assert!(!Command::GetPowerRails.is_mutating());
         assert_eq!(Command::GetPowerRails.name(), "get-power-rails");
+    }
+}
+
+#[cfg(test)]
+mod sysfs_bar_tests {
+    #[cfg(target_os = "linux")]
+    use super::pci_class_is_bridge;
+    use super::{
+        SysfsPciLink, annotate_pcie_link_roles, parse_sysfs_link_speed, parse_sysfs_resource,
+    };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pci_class_bridge_check_uses_upper_byte() {
+        assert!(pci_class_is_bridge(0x06_04_00)); // PCI-to-PCI bridge
+        assert!(pci_class_is_bridge(0x06_00_00)); // host bridge
+        assert!(!pci_class_is_bridge(0x03_00_00)); // VGA controller
+        assert!(!pci_class_is_bridge(0x00_06_04)); // wrong alignment
+    }
+
+    #[test]
+    fn parses_assigned_bars_and_skips_unassigned_and_rom() {
+        // Live /sys/bus/pci/devices/0000:01:00.0/resource on the RTX 2080 Ti:
+        // BAR0 16 MiB, BAR1 256 MiB, BAR2/4 unassigned, BAR3 32 MiB,
+        // BAR5 I/O 128 B, line 6 expansion ROM (must not be a BAR).
+        let text = "80000000 80ffffff 40200\n\
+                    380000000000 38000fffffff 14220c\n\
+                    0 0 0\n\
+                    380010000000 380011ffffff 14220c\n\
+                    0 0 0\n\
+                    8000 807f 40101\n\
+                    81080000 810fffff 46200\n";
+        let bars = parse_sysfs_resource(text);
+        assert_eq!(
+            bars.iter().map(|b| b.index).collect::<Vec<_>>(),
+            vec![0, 1, 3, 5]
+        );
+        let b0 = &bars[0];
+        assert_eq!(b0.base, 0x8000_0000);
+        assert_eq!(b0.size_bytes, 16 * 1024 * 1024);
+        assert_eq!(b0.flags, 0x40200);
+        let b1 = &bars[1];
+        assert_eq!(b1.base, 0x3800_0000_0000);
+        assert_eq!(b1.size_bytes, 256 * 1024 * 1024);
+        assert_eq!(bars[2].size_bytes, 32 * 1024 * 1024);
+        assert_eq!(bars[3].index, 5);
+        assert_eq!(bars[3].base, 0x8000);
+        assert_eq!(bars[3].size_bytes, 128);
+        // Malformed lines are ignored rather than panicking.
+        assert!(parse_sysfs_resource("garbage\n").is_empty());
+        assert!(parse_sysfs_resource("0 0 0\n").is_empty());
+    }
+
+    #[test]
+    fn parses_sysfs_link_speeds_and_ignores_unknown() {
+        assert_eq!(parse_sysfs_link_speed("2.5 GT/s PCIe\n"), Some(2500));
+        assert_eq!(parse_sysfs_link_speed("5.0 GT/s PCIe"), Some(5000));
+        assert_eq!(parse_sysfs_link_speed("8.0 GT/s PCIe"), Some(8000));
+        assert_eq!(parse_sysfs_link_speed("16.0 GT/s PCIe"), Some(16000));
+        assert_eq!(parse_sysfs_link_speed("32 GT/s"), Some(32000));
+        assert_eq!(parse_sysfs_link_speed("Unknown"), None);
+        assert_eq!(parse_sysfs_link_speed("8.0"), None);
+        assert_eq!(parse_sysfs_link_speed("0 GT/s"), None);
+    }
+
+    #[test]
+    fn annotate_pcie_roles_distinguishes_upstream_root_port_from_gpu_endpoint() {
+        use serde_json::json;
+        // Live PVE/TU102 V4 shape: records 0/3 = QEMU root port (gen4 x32),
+        // records 1/2/4 = RTX 2080 Ti (gen3 x16); A side = current gen1 x16.
+        let record = |max_speed: u32, max_gen: u32, max_width: u32| {
+            json!({
+                "speed_max": max_speed,
+                "gen_b": max_gen,
+                "width_max": max_width,
+                "flags_b": 1,
+                "speed_a": 2500,
+                "gen_a": 1,
+                "width_a": 16,
+                "flags_a": 0,
+            })
+        };
+        let mut value = json!({
+            "pcie_info": {
+                "version": 4,
+                "stamp": 0x400B4,
+                "records": [
+                    record(16000, 4, 32),
+                    record(8000, 3, 16),
+                    record(8000, 3, 16),
+                    record(16000, 4, 32),
+                    record(8000, 3, 16),
+                ],
+            },
+        });
+        let gpu = SysfsPciLink {
+            max_speed_mts: Some(8000),
+            max_gen: Some(3),
+            max_width: Some(16),
+            current_speed_mts: Some(2500),
+            current_gen: Some(1),
+            current_width: Some(16),
+        };
+        let upstream = SysfsPciLink {
+            max_speed_mts: Some(16000),
+            max_gen: Some(4),
+            max_width: Some(32),
+            current_speed_mts: Some(2500),
+            current_gen: Some(1),
+            current_width: Some(16),
+        };
+        annotate_pcie_link_roles(
+            &mut value,
+            "0000:01:00.0",
+            &gpu,
+            Some(("0000:00:1c.0", &upstream)),
+        );
+        let records = value["pcie_info"]["records"].as_array().unwrap();
+        let roles: Vec<&str> = records
+            .iter()
+            .map(|r| r["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "upstream_bridge",
+                "gpu_endpoint",
+                "gpu_endpoint",
+                "upstream_bridge",
+                "gpu_endpoint"
+            ]
+        );
+        assert_eq!(records[0]["matches_gpu_max"], json!(false));
+        assert_eq!(records[1]["matches_gpu_max"], json!(true));
+        let summary = &value["pcie_link_roles"];
+        assert_eq!(summary["gpu_bdf"], json!("0000:01:00.0"));
+        assert_eq!(summary["upstream_bdf"], json!("0000:00:1c.0"));
+        assert_eq!(summary["gpu_endpoint_record_indices"], json!([1, 2, 4]));
+        assert_eq!(summary["upstream_bridge_record_indices"], json!([0, 3]));
+        assert_eq!(summary["unmatched_record_indices"], json!([]));
+        assert_eq!(summary["gpu_link_sysfs"]["max_gen"], json!(3));
+
+        // Identical GPU/upstream capability cannot distinguish the roles:
+        // both matches are reported and indices are ambiguous, not guessed GPU.
+        let same = SysfsPciLink {
+            max_speed_mts: Some(8000),
+            max_gen: Some(3),
+            max_width: Some(16),
+            ..Default::default()
+        };
+        let mut twin = json!({
+            "pcie_info": {
+                "records": [record(8000, 3, 16)],
+            },
+        });
+        annotate_pcie_link_roles(
+            &mut twin,
+            "0000:01:00.0",
+            &same,
+            Some(("0000:00:1c.0", &same)),
+        );
+        assert_eq!(
+            twin["pcie_info"]["records"][0]["role"],
+            json!("gpu_endpoint_or_upstream_bridge")
+        );
+        assert_eq!(
+            twin["pcie_link_roles"]["ambiguous_record_indices"],
+            json!([0])
+        );
+        assert_eq!(
+            twin["pcie_link_roles"]["gpu_endpoint_record_indices"],
+            json!([])
+        );
     }
 }

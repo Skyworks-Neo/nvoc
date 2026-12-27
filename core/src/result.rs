@@ -887,6 +887,23 @@ pub enum NvapiPStateNativeLock {
     PstateAndFreq { pstate: u8, freq_khz: u32 },
 }
 
+/// One raw `{type, pstate}` entry from ClientPStateLimitStatus
+/// (0x9962C97C). `locked` is true only for verified lock types
+/// (0x1A/0x7B/0x7E); non-lock rows such as Turing 0x54 stay `locked:false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvapiPStateLockEntry {
+    pub entry_type: u8,
+    pub pstate: u8,
+    pub locked: bool,
+}
+
+/// Detailed P-State lock status: filtered locked P-States plus raw entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvapiPStateLockStatus {
+    pub locked_pstates: Vec<u8>,
+    pub entries: Vec<NvapiPStateLockEntry>,
+}
+
 /// GPU frequency perf-cap request (the ref tool `-gpuclk:<MHz>` SETTER,
 /// PerfLimitsSetStatus NDA 0x32CA4983). Core-level mirror of
 /// [`::nvapi::hi::PerfFreqCap`]: clamps the perf max/min frequency to a cap
@@ -900,7 +917,7 @@ pub enum NvapiPerfFreqCap {
 }
 
 /// Per-cooler info aggregated from the private FanCoolers family (NDA):
-/// presence mask + control type/min/max + status current speed/PWM.
+/// presence mask + control type/min/max + status current speed/level/PWM.
 /// Speed fields are in the DRIVER's scale (may be the 0..65536 duty grid
 /// rather than physical RPM — 2070 desktop observed); surface everything
 /// so the caller can see the actual grid.
@@ -912,7 +929,16 @@ pub struct NvapiCoolerInfoEntry {
     pub min: u32,
     pub max: u32,
     pub current: u32,
+    /// Fan-speed level percent from private FanCoolerGetStatus dword 20
+    /// (Q16.16 × 100 / 65536, clamped). Matches public
+    /// ClientFanCoolersGetStatus level / NVML fan speed on live Turing.
+    pub current_level_percent: u32,
+    /// PWM duty percent from private FanCoolerGetStatus dword 24 (Q16.16
+    /// × 100 / 65536, clamped); distinct from `current_level_percent`.
     pub current_pwm_percent: u32,
+    /// Public ClientFanCoolersGetStatus current level percent for the same
+    /// ordinal cooler (None when the public family is capability-gated).
+    pub public_level_percent: Option<u32>,
     /// Raw NV_COOLER_POLICY currently in force (None where the public
     /// GetCoolerSettings readback is capability-gated). Answers "which mode
     /// am I in": 1=Manual (level pinned), 8=TemperatureContinuous (duty

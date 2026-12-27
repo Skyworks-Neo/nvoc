@@ -215,8 +215,9 @@ not per-probe fields. `runner.script` identifies the native implementation
   `UNSUPPORTED`; `OK` requires the platform-aware gate (`compat_ok: true` when
   present, plus non-null `interface_version`, no `load_error`, no
   `expected_missing`, a matched driver baseline (`baseline_status=matched`,
-  e.g. Linux 580.173.02 = 543 shared + 4 legacy expected, 620 = 592; 610 and
-  unmatched fail closed with no fake drift), and all expected interfaces
+  e.g. Linux 580.173.02 = 543 shared + 4 legacy = 547, 620.73.04 = 592,
+  620.70.10 = 592 matrix + 4 required legacy extras = 596; 610 and unmatched
+  fail closed with no fake drift), and all expected interfaces
   resolved); legacy `all_resolved: false` alone is informational outside Linux
   because curated Linux-only IDs remain absent. Real
   `expected_missing`/`matrix_drift`, `load_error`, or null `interface_version`

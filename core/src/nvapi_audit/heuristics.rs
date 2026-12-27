@@ -662,7 +662,10 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
                         .and_then(Value::as_str)
                 })
                 .is_some_and(|id| {
-                    !matches!(id, "linux-580.173.02" | "linux-620.73.04" | "windows")
+                    !matches!(
+                        id,
+                        "linux-580.173.02" | "linux-620.73.04" | "linux-620.70.10" | "windows"
+                    )
                 });
         if !load_error_present
             && version_present
@@ -731,7 +734,12 @@ pub fn judge_doctor(summary: &DoctorSummary) -> (String, String) {
                 .and_then(|matrix| matrix.get("matrix_baseline"))
                 .and_then(Value::as_str)
         })
-        .filter(|id| !matches!(*id, "linux-580.173.02" | "linux-620.73.04" | "windows"))
+        .filter(|id| {
+            !matches!(
+                *id,
+                "linux-580.173.02" | "linux-620.73.04" | "linux-620.70.10" | "windows"
+            )
+        })
     {
         parts.push(format!("matrix_baseline={id}"));
     }

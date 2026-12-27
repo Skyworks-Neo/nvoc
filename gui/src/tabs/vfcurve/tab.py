@@ -213,7 +213,22 @@ def _extract_ext_curves(clk_data) -> List[dict]:
             freqs.append(f)
     out: List[dict] = []
     main_domains = {d for _, _, _, d in ranges}
-    roster = [nm for nm in _EXT_POOL if nm.lower() not in main_domains]
+    # The driver's own ext relation wins when present: fail closed if the
+    # table could not derive it (Turing's populated GPC slots are not a
+    # fabricated SYS curve), else follow its roster order verbatim.
+    if "fabric_relations" in clk_data:
+        relations = clk_data.get("fabric_relations")
+        if (
+            not isinstance(relations, dict)
+            or relations.get("table_available") is not True
+        ):
+            return []
+        raw_roster = relations.get("roster")
+        if not isinstance(raw_roster, list):
+            return []
+        roster = [item.upper() for item in raw_roster if isinstance(item, str) and item]
+    else:
+        roster = [nm for nm in _EXT_POOL if nm.lower() not in main_domains]
     for (owner, k), (volts, freqs) in series.items():
         label = roster[k] if k < len(roster) else None
         if label is None:

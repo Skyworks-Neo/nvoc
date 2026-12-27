@@ -51,10 +51,37 @@ fn run_cmd(mut cmd: Command, what: &str) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Resolve a helper tool the way a root/login shell would: honor `PATH`
+/// first, then fall back to the standard sbin/bin directories. Debian's
+/// non-login `PATH` omits `/usr/sbin` and `/sbin`, where kmod installs
+/// `modinfo`, `depmod`, `rmmod`, and `modprobe`; without this fallback
+/// `build-vbios-module` failed its modinfo marker check as user `dolphin`
+/// even though the binaries were present.
+fn resolve_tool(prog: &str) -> PathBuf {
+    if prog.contains('/') {
+        return PathBuf::from(prog);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(prog);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for dir in ["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let candidate = Path::new(dir).join(prog);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(prog)
+}
+
 fn run_args(prog: &str, args: &[&str], what: &str) -> Result<String, Error> {
     run_cmd(
         {
-            let mut c = Command::new(prog);
+            let mut c = Command::new(resolve_tool(prog));
             c.args(args);
             c
         },
@@ -1388,10 +1415,22 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
         notes.push("modinfo nvidia failed — driver not installed or in PATH?".to_string());
     } else if !patched_module {
         notes.push(
-            "loaded nvidia module metadata lacks vbios_override_per_gpu — run \
+            "installed nvidia module metadata lacks vbios_override_per_gpu — run \
              build-vbios-module first"
                 .to_string(),
         );
+    } else if let Some(disk_src) = modinfo
+        .as_ref()
+        .and_then(|t| t.lines().find(|l| l.starts_with("srcversion:")))
+        .and_then(|l| l.split_whitespace().nth(1))
+        && let Ok(loaded_src) = std::fs::read_to_string(root.join("sys/module/nvidia/srcversion"))
+        && loaded_src.trim() != disk_src
+    {
+        notes.push(format!(
+            "installed nvidia.ko srcversion {disk_src} differs from loaded module {} — \
+             reload required to activate the patched module",
+            loaded_src.trim()
+        ));
     }
 
     let gpus = discover_gpus(root)?;
@@ -1495,7 +1534,7 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
     let power_summary = run_args(
         "nvidia-smi",
         &[
-            "--query-gpu=index,pci.bus_id,name,power.min,power.max,power.limit,power.default_limit",
+            "--query-gpu=index,pci.bus_id,name,power.min_limit,power.max_limit,power.limit,power.default_limit",
             "--format=csv,noheader",
         ],
         "nvidia-smi power query",
@@ -2127,14 +2166,23 @@ mod tests {
         );
         assert_eq!(st.payloads[0].sha_matches_name, Some(true));
         assert!(st.payloads[0].referenced && !st.payloads[0].stale);
-        // Windows 测试机没有 modinfo：要么"补丁判据缺失"要么"modinfo 失败"。
-        assert!(
-            st.notes.iter().any(
-                |n| n.contains("vbios_override_per_gpu") || n.contains("modinfo nvidia failed")
-            ),
-            "{:?}",
-            st.notes
-        );
+        // 宿主可能没有 modinfo，也可能已装带补丁的模块（Linux CI/开发机）；
+        // 仅在查找失败或已装模块缺 marker 时要求出现对应 note。
+        if st.module_path.is_none() {
+            assert!(
+                st.notes.iter().any(|n| n.contains("modinfo nvidia failed")),
+                "{:?}",
+                st.notes
+            );
+        } else if !st.patched_module {
+            assert!(
+                st.notes
+                    .iter()
+                    .any(|n| n.contains("vbios_override_per_gpu")),
+                "{:?}",
+                st.notes
+            );
+        }
         let out = reset_vbios_payload(&root, None, ApplyMode::Reload, true).unwrap();
         assert!(out.dry_run);
         assert!(root.join(CONF_REL).is_file(), "dry-run must not delete");
@@ -2263,5 +2311,19 @@ mod tests {
             st.notes
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_tool_prefers_path_then_sbin_fallbacks() {
+        // A path-qualified program is returned untouched.
+        assert_eq!(resolve_tool("/bin/sh"), PathBuf::from("/bin/sh"));
+        // Standard binaries resolve to an existing file even when PATH is
+        // missing the sbin directories.
+        assert!(resolve_tool("sh").is_file());
+        // Missing tools retain their name so the spawn error names the tool.
+        assert_eq!(
+            resolve_tool("nvoc-definitely-missing-tool"),
+            PathBuf::from("nvoc-definitely-missing-tool")
+        );
     }
 }

@@ -161,7 +161,7 @@ fn expected_resolution_for_baseline(
                 expected_resolution(id, classification, platform)
             }
         }
-        DoctorBaseline::Linux620 | DoctorBaseline::Windows => {
+        DoctorBaseline::Linux620 | DoctorBaseline::Linux620_70 | DoctorBaseline::Windows => {
             expected_resolution(id, classification, platform)
         }
         DoctorBaseline::Linux610Unverified | DoctorBaseline::Unmatched => {
@@ -270,23 +270,27 @@ pub struct NvapiDoctorMatrixSummary {
     /// Selected driver-version baseline for this summary.
     pub matrix_baseline: DoctorBaseline,
     /// Total baseline-required IDs (`shim_total + legacy_extra_expected`):
-    /// 547 on Linux 580 (543 shared matrix + 4 legacy), 592 on Linux 620,
-    /// 589 on Windows; 0 when no baseline is matched.
+    /// 547 on Linux 580 (543 shared matrix + 4 legacy), 592 on Linux
+    /// 620.73.04, 596 on Linux 620.70.10 (592 matrix + 4 legacy), 589 on
+    /// Windows; 0 when no baseline is matched.
     pub baseline_expected: usize,
-    /// Baseline-required IDs that resolved (547 / 592 / 589 when healthy;
-    /// 0 when no baseline is matched).
+    /// Baseline-required IDs that resolved (547 / 592 / 596 / 589 when
+    /// healthy; 0 when no baseline is matched).
     pub baseline_resolved: usize,
     /// 620-matrix rows absent from the Linux 580 shim (48 informational
     /// Unwrapped IDs; excludes `NvAPI_GPU_GetUUID`, reported as degraded).
     pub newer_surface_missing: Vec<&'static str>,
     /// Known degraded 580 surface gaps: `NvAPI_GPU_GetUUID` by default.
     pub degraded_missing: Vec<&'static str>,
-    /// Legacy 580-only IDs expected to resolve (4 on Linux 580; 0 on 620 /
-    /// Windows / unknown baselines).
+    /// Legacy `NvAPI_Unnamed_*` extras expected to resolve (4 on Linux 580
+    /// and Linux 620.70.10; 0 on Linux 620.73.04 / Windows / unknown
+    /// baselines).
     pub legacy_extra_expected: usize,
-    /// Legacy 580-only IDs that resolved (informational on 620 / Windows).
+    /// Legacy extras that resolved (informational on Linux 620.73.04 /
+    /// Windows).
     pub legacy_extra_resolved: usize,
-    /// Expected legacy 580-only IDs that did NOT resolve (Linux 580 drift).
+    /// Expected legacy extras that did NOT resolve (drift on Linux 580 and
+    /// Linux 620.70.10).
     pub legacy_extra_missing: Vec<&'static str>,
 }
 
@@ -718,7 +722,7 @@ fn summarize_matrix(
         if resolved {
             summary.legacy_extra_resolved += 1;
         }
-        if baseline.is_linux_580() {
+        if baseline.expects_legacy_extras() {
             summary.legacy_extra_expected += 1;
             if resolved {
                 summary.baseline_resolved += 1;
@@ -1042,6 +1046,73 @@ mod tests {
             Some("NvAPI_GetInterfaceVersionString")
         );
         assert!(report.expected_missing().is_empty());
+    }
+
+    #[test]
+    fn report_linux620_70_baseline_matches_full_matrix_plus_legacy_extras() {
+        let resolver = |id: u32| {
+            LINUX_580_LEGACY_EXTRA
+                .iter()
+                .any(|&(_, legacy_id)| legacy_id == id)
+                || MATRIX
+                    .binary_search_by_key(&id, |row| row.1)
+                    .ok()
+                    .map(|i| MATRIX[i].3.expected_on_linux620())
+                    .unwrap_or(false)
+        };
+        let report = build_report_for_platform(
+            resolution_with_driver(Some("620.70.10")),
+            DoctorPlatform::Linux,
+            resolver,
+        );
+        assert_eq!(report.platform, DoctorPlatform::Linux);
+        assert_eq!(
+            report.matrix_summary.matrix_baseline,
+            DoctorBaseline::Linux620_70
+        );
+        assert_eq!(
+            report.matrix_summary.matrix_baseline.id(),
+            "linux-620.70.10"
+        );
+        assert_eq!(report.matrix_summary.matrix_baseline.status(), "matched");
+        assert!(!report.matrix_drift());
+        assert!(report.all_expected_resolved());
+        assert_eq!(report.matrix_summary.total, 688);
+        assert_eq!(report.matrix_summary.resolved, 592);
+        assert_eq!(report.matrix_summary.wrapped, 192);
+        assert_eq!(report.matrix_summary.unwrapped, 400);
+        assert_eq!(report.matrix_summary.linux_absent, 96);
+        assert_eq!(report.matrix_summary.shim_total, 592);
+        assert_eq!(report.matrix_summary.shim_resolved, 592);
+        assert_eq!(report.matrix_summary.linux_absent_resolved, 0);
+        assert_eq!(report.matrix_summary.baseline_expected, 596);
+        assert_eq!(report.matrix_summary.baseline_resolved, 596);
+        assert_eq!(report.matrix_summary.legacy_extra_expected, 4);
+        assert_eq!(report.matrix_summary.legacy_extra_resolved, 4);
+        assert!(report.matrix_summary.legacy_extra_missing.is_empty());
+        assert!(report.matrix_summary.unexpected_missing.is_empty());
+        assert!(report.matrix_summary.unexpected_present.is_empty());
+        assert!(report.expected_missing().is_empty());
+        assert_eq!(report.matrix_missing().len(), 96);
+
+        // A missing legacy extra is real drift on the 620.70.10 manifest.
+        let missing_legacy = build_report_for_platform(
+            resolution_with_driver(Some("620.70.10")),
+            DoctorPlatform::Linux,
+            |id| {
+                if id == 0x49D7_9D13 {
+                    return false;
+                }
+                resolver(id)
+            },
+        );
+        assert!(missing_legacy.matrix_drift());
+        assert!(!missing_legacy.all_expected_resolved());
+        assert_eq!(
+            missing_legacy.matrix_summary.unexpected_missing,
+            vec!["NvAPI_Unnamed_49D79D13"]
+        );
+        assert_eq!(missing_legacy.matrix_summary.baseline_resolved, 595);
     }
 
     #[test]

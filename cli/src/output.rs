@@ -3375,6 +3375,7 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
     // and the bottom summary share one attribution.
     let roster: Option<Vec<String>> = object
         .get("fabric_relations")
+        .filter(|f| f.get("table_available").and_then(Value::as_bool) == Some(true))
         .and_then(|f| f.get("roster"))
         .and_then(Value::as_array)
         .map(|list| {
@@ -3417,6 +3418,12 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
         > = std::collections::HashMap::new();
         let mut group_volt_off: std::collections::HashSet<Option<usize>> =
             std::collections::HashSet::new();
+        let bin_ext_pair = |point: &Value| -> Option<(f64, f64)> {
+            let be = point.get("pstate_bin_ext")?.as_object()?;
+            let value = be.get("value").and_then(Value::as_f64)?;
+            let volt = be.get("volt_uV").and_then(Value::as_f64)?;
+            Some((value, volt))
+        };
         for point in points {
             let group = seg_of(point);
             if let Some(dc) = point.get("domain_currents").and_then(Value::as_object) {
@@ -3427,6 +3434,9 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
                 {
                     group_ext.entry(group).or_default().insert(k);
                 }
+            }
+            if bin_ext_pair(point).is_some() {
+                group_ext.entry(group).or_default().insert(0);
             }
             if point
                 .get("volt_offset_mv")
@@ -3451,6 +3461,20 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
                 let has_volt_off = group_volt_off.contains(&matching_segment);
                 let seg = matching_segment.and_then(|i| segments.map(|s| &s[i]));
                 push_pvfp_header(&mut lines, seg, &ext_slots, roster.as_deref(), has_volt_off);
+            }
+            // pstate-bin ext slot 0 (mem = PCIe gen mode, disp = Hub MHz)
+            if let Some((f, v)) = bin_ext_pair(point) {
+                let owner = matching_segment
+                    .and_then(|i| segments.map(|s| &s[i]))
+                    .and_then(|seg| seg.get("domain").and_then(Value::as_str))
+                    .unwrap_or("?")
+                    .to_string();
+                let e = ext_stats.entry((owner, 0)).or_insert((0, f, f, v, v));
+                e.0 += 1;
+                e.1 = e.1.min(f);
+                e.2 = e.2.max(f);
+                e.3 = e.3.min(v);
+                e.4 = e.4.max(v);
             }
             // extended-section slots, attributed by the owning segment's
             // domain (roster-minus-owner packing — see clk_vfp_status)
@@ -3550,19 +3574,24 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
             ));
             let dc = point.get("domain_currents").and_then(Value::as_object);
             for k in &ext_slots {
-                let (f, v) = dc
-                    .and_then(|o| o.get(&k.to_string()))
-                    .and_then(Value::as_array)
-                    .and_then(|pair| {
-                        match (
-                            pair.first().and_then(Value::as_f64),
-                            pair.get(1).and_then(Value::as_f64),
-                        ) {
-                            (Some(f), Some(v)) => Some((f, v)),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or((0.0, 0.0));
+                let (f, v) = if *k == 0
+                    && let Some(pair) = bin_ext_pair(point)
+                {
+                    pair
+                } else {
+                    dc.and_then(|o| o.get(&k.to_string()))
+                        .and_then(Value::as_array)
+                        .and_then(|pair| {
+                            match (
+                                pair.first().and_then(Value::as_f64),
+                                pair.get(1).and_then(Value::as_f64),
+                            ) {
+                                (Some(f), Some(v)) => Some((f, v)),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or((0.0, 0.0))
+                };
                 if f == 0.0 && v == 0.0 {
                     cells.push(pvfp_cell(None, PVFP_W_VAL));
                     cells.push(pvfp_cell(None, PVFP_W_VAL));
@@ -3629,14 +3658,20 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
                     None => format!("ext{k}"),
                 }
             };
-            lines.push(nvoc_cli_common::color::stylize(
-                &format!(
+            let line = if *k == 0 && owner == "mem" {
+                format!(
+                    "      {owner} {tag}: {n} pts, mode {fmin:.0}..{fmax:.0}, v {:.1}..{:.1} mV",
+                    vmin / 1000.0,
+                    vmax / 1000.0
+                )
+            } else {
+                format!(
                     "      {owner} {tag}: {n} pts, f {fmin:.1}..{fmax:.1} MHz, v {:.1}..{:.1} mV",
                     vmin / 1000.0,
                     vmax / 1000.0
-                ),
-                false,
-            ));
+                )
+            };
+            lines.push(nvoc_cli_common::color::stylize(&line, false));
         }
     }
 

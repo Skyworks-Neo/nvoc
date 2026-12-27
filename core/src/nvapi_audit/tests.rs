@@ -169,6 +169,32 @@ fn catalog_fields_match_live_shapes() {
             ],
         ),
         (
+            "thermal-fan.get-fan-info",
+            &["count", "percent_semantics", "coolers"],
+        ),
+        (
+            "perf.get-autoboost-status",
+            &["supported", "enabled", "default_enabled", "reason"],
+        ),
+        (
+            "perf.get-autoboost-support",
+            &["supported", "api", "restricted", "reason"],
+        ),
+        (
+            "voltage.get-legacy-gpc-rail-overvolt-limit",
+            &[
+                "supported",
+                "pstate",
+                "reason",
+                "voltage_domain",
+                "editable",
+                "voltage_uv",
+                "delta_uv",
+                "min_delta_uv",
+                "max_delta_uv",
+            ],
+        ),
+        (
             "perf.profile-list",
             &[
                 "uuid",
@@ -215,6 +241,9 @@ fn catalog_fields_match_live_shapes() {
                 "requested_image_cap",
                 "driver_capped",
                 "warnings",
+                "image_readout_scope",
+                "image_chain",
+                "image_cap_note",
                 "security_flags",
                 "security_decoded",
                 "oem_info",
@@ -242,19 +271,29 @@ fn catalog_fields_match_live_shapes() {
         ),
         (
             "clock.get-pstate-lock",
-            &["supported", "locked_pstates", "pstates", "missing_domains"],
+            &[
+                "supported",
+                "locked_pstates",
+                "lock_entries",
+                "pstates",
+                "missing_domains",
+            ],
         ),
         (
             "perf.get-perf-policies",
             &[
-                "supported_raw",
                 "supported",
+                "supported_raw",
+                "limit_flags",
+                "limit_flags_raw",
+                "limits_note",
                 "active",
                 "active_raw",
-                "limit_flags",
-                "decrease_reasons",
+                "active_note",
                 "timer_ns",
                 "policy_timers_ns",
+                "decrease_reasons",
+                "decrease_reasons_available",
             ],
         ),
         (
@@ -1001,6 +1040,68 @@ fn judge_doctor_accepts_linux580_baseline_with_degraded_uuid_and_renders_fields(
 }
 
 #[test]
+fn judge_doctor_accepts_linux620_70_turing_baseline_and_ignores_branch() {
+    let payload = json!({
+        "all_resolved": false,
+        "interface_version": "r621_02 (driver 620.70.10)",
+        "interface_version_source": "NvAPI_SYS_GetDriverAndBranchVersionEx",
+        "interface_version_warning": null,
+        "driver_version": "620.70.10",
+        "build_branch": "r621_02",
+        "load_error": null,
+        "platform": "linux",
+        "compat_ok": true,
+        "all_expected_resolved": true,
+        "matrix_drift": false,
+        "expected_missing": [],
+        "matrix_summary": {
+            "total": 688,
+            "resolved": 592,
+            "shim_total": 592,
+            "shim_resolved": 592,
+            "wrapped": 192,
+            "unwrapped": 400,
+            "linux_absent": 96,
+            "linux_absent_resolved": 0,
+            "unexpected_missing": [],
+            "unexpected_present": [],
+            "matrix_baseline": "linux-620.70.10",
+            "baseline_status": "matched",
+            "baseline_expected": 596,
+            "baseline_resolved": 596,
+            "legacy_extra_expected": 4,
+            "legacy_extra_resolved": 4,
+            "legacy_extra_missing": [],
+        },
+        "entries": [
+            {"id": "0x0150E828", "name": "NvAPI_Initialize", "resolved": true},
+            {"id": "0x49D79D13", "name": "NvAPI_Unnamed_49D79D13", "resolved": true}
+        ],
+    });
+    let summary = summarize_doctor(&payload);
+    assert_eq!(summary.platform.as_deref(), Some("linux"));
+    assert_eq!(
+        summary.build_branch.as_ref().and_then(Value::as_str),
+        Some("r621_02")
+    );
+    assert_eq!(summary.matrix_baseline.as_deref(), Some("linux-620.70.10"));
+    assert_eq!(summary.baseline_status.as_deref(), Some("matched"));
+    let (verdict, reason) = judge_doctor(&summary);
+    assert_eq!(verdict, "OK", "{reason}");
+    assert!(reason.contains("compat_ok=true"), "{reason}");
+
+    // An unmatched 620.x patch level must fail closed even if the payload
+    // claims compat_ok=true; the r621_02 branch does not rescue it.
+    let mut unmatched = payload.clone();
+    unmatched["driver_version"] = json!("620.70.11");
+    unmatched["matrix_summary"]["matrix_baseline"] = json!("unmatched");
+    unmatched["matrix_summary"]["baseline_status"] = json!("unmatched");
+    let (verdict, reason) = judge_doctor(&summarize_doctor(&unmatched));
+    assert_eq!(verdict, "SUSPICIOUS", "{reason}");
+    assert!(reason.contains("baseline_status=unmatched"), "{reason}");
+}
+
+#[test]
 fn judge_doctor_rejects_unverified_baseline_despite_compat_ok_true() {
     for status in ["unverified", "unmatched"] {
         let payload = json!({
@@ -1491,6 +1592,34 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
         None,
     );
     assert!(checks.is_empty());
+    // Fixed-slot payloads list every rail in power_rails_w but only the
+    // declared total channel in power_rails_sum_w; the sanity check must use
+    // the declared sum rather than flagging component/input detail rails.
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({
+            "power_rails_w": {"InputNvvdd": 11.9, "InputTotalBoard": 29.9, "Output": 7.9},
+            "power_rails_sum_w": 29.924,
+            "power_draw_w": 34.388,
+        }),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({
+            "power_rails_w": {"InputTotalBoard": 60.0},
+            "power_rails_sum_w": 60.0,
+            "power_draw_w": 20.0,
+        }),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("power_rails_sum_w 60.00 W")),
+        "{checks:?}"
+    );
 
     // VBIOS payload null power_summary.
     let checks = run_sanity_checks(
@@ -4673,6 +4802,66 @@ fn numeric_sentinels_are_scoped_to_power_context_and_skip_indices() {
 }
 
 #[test]
+fn pstate_lock_sanity_rejects_unfiltered_nonlock_entry_and_accepts_filtered_shape() {
+    let lock = probe("clock.get-pstate-lock");
+    // Raw live Turing 620.70.10 shape: {type:0x54, pstate:0} is a non-lock row.
+    let filtered = json!({
+        "supported": true,
+        "locked_pstates": [],
+        "lock_entries": [
+            {"type": 0x54, "type_hex": "0x54", "pstate": 0, "locked": false}
+        ],
+        "pstates": [],
+        "missing_domains": [],
+    });
+    let checks = run_sanity_checks(lock, &filtered, None);
+    assert!(checks.is_empty(), "{checks:?}");
+
+    let with_real_lock = json!({
+        "supported": true,
+        "locked_pstates": [3],
+        "lock_entries": [
+            {"type": 0x54, "type_hex": "0x54", "pstate": 0, "locked": false},
+            {"type": 0x1A, "type_hex": "0x1A", "pstate": 3, "locked": true},
+        ],
+        "pstates": [],
+        "missing_domains": [],
+    });
+    let checks = run_sanity_checks(lock, &with_real_lock, None);
+    assert!(checks.is_empty(), "{checks:?}");
+
+    // Old-bug shape: phantom P0 lock from non-lock type 0x54.
+    let phantom = json!({
+        "supported": true,
+        "locked_pstates": [0],
+        "lock_entries": [
+            {"type": 0x54, "type_hex": "0x54", "pstate": 0, "locked": false}
+        ],
+        "pstates": [{"pstate": "P0", "locked": true}],
+        "missing_domains": [],
+    });
+    let checks = run_sanity_checks(lock, &phantom, None);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.contains("disagrees with lock_entries")),
+        "{checks:?}"
+    );
+    let mislabeled = json!({
+        "supported": true,
+        "locked_pstates": [0],
+        "lock_entries": [
+            {"type": 0x54, "type_hex": "0x54", "pstate": 0, "locked": true}
+        ],
+    });
+    let checks = run_sanity_checks(lock, &mislabeled, None);
+    assert!(
+        checks.iter().any(|c| c.contains("non-lock type 0x54")),
+        "{checks:?}"
+    );
+}
+
+#[test]
 fn pcie_info_sanity_accepts_sentinels_and_flags_shape_violations() {
     let info = probe("info.get-info");
     let record = |generation: u32| {
@@ -4741,6 +4930,67 @@ fn pcie_info_sanity_accepts_sentinels_and_flags_shape_violations() {
     bad_ltr["pcie_ltr"]["flags"] = json!(0x80);
     let checks = run_sanity_checks(info, &bad_ltr, None);
     assert!(checks.iter().any(|c| c.contains("bits 3..7")), "{checks:?}");
+
+    // Role-labeled topology: upstream root-port gen4 x32 may exceed the GPU
+    // max (NVML max_pcie_link_gen=3); only records labeled gpu_endpoint are
+    // cross-checked against the GPU capability.
+    let roles_output = json!({
+        "max_pcie_link_gen": 3,
+        "pcie_info": {
+            "stamp": 0x400B4,
+            "version": 4,
+            "records": [
+                {
+                    "speed_max": 16000, "gen_b": 4, "width_max": 32, "flags_b": 1,
+                    "speed_a": 2500, "gen_a": 1, "width_a": 16, "flags_a": 0,
+                    "role": "upstream_bridge",
+                },
+                {
+                    "speed_max": 8000, "gen_b": 3, "width_max": 16, "flags_b": 3,
+                    "speed_a": 2500, "gen_a": 1, "width_a": 16, "flags_a": 0,
+                    "role": "gpu_endpoint",
+                },
+                record(3), record(4), record(3),
+            ],
+            "trailer": {
+                "a4": 0, "a8": 0, "flags_ac": 0,
+                "flag_ac_bit0": false, "mode_b0": 0,
+            },
+            "trailer_may_be_zero": true,
+        },
+        "pcie_link_roles": {
+            "gpu_endpoint_record_indices": [1],
+            "upstream_bridge_record_indices": [0],
+            "ambiguous_record_indices": [],
+            "unmatched_record_indices": [2, 3, 4],
+        },
+    });
+    let checks = run_sanity_checks(probe("info.get-info"), &roles_output, None);
+    assert!(
+        !checks.iter().any(|c| c.contains("GetPCIEInfo")),
+        "{checks:?}"
+    );
+
+    let mut bad_gpu_role = roles_output.clone();
+    bad_gpu_role["pcie_link_roles"]["gpu_endpoint_record_indices"] = json!([3]);
+    let checks = run_sanity_checks(probe("info.get-info"), &bad_gpu_role, None);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.contains("GPU-endpoint records[3].gen_b=4")
+                && c.contains("max_pcie_link_gen=3")),
+        "{checks:?}"
+    );
+
+    let mut no_gpu_role = roles_output.clone();
+    no_gpu_role["pcie_link_roles"]["gpu_endpoint_record_indices"] = json!([]);
+    let checks = run_sanity_checks(probe("info.get-info"), &no_gpu_role, None);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.contains("gpu_endpoint_record_indices is empty")),
+        "{checks:?}"
+    );
 
     let status = probe("info.get-status");
     let checks = run_sanity_checks(

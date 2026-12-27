@@ -45,9 +45,9 @@ pub(super) fn installed_driver_version(root: &std::path::Path) -> Option<String>
 }
 
 /// Valid nvidia-smi power summary query (`power.min_limit` /
-/// `power.max_limit`; core's older `power.min`/`power.max` query fails with
-/// rc=2 on 620.73.04). CLI fallback for get-vbios-payload-status when the
-/// core status report returned None.
+/// `power.max_limit` / `power.limit` / `power.default_limit`). CLI fallback
+/// for get-vbios-payload-status when the core status report returned None;
+/// only invoked for the default root `/` (never for a fake/alternate root).
 fn query_valid_nvidia_smi_power_summary() -> Option<String> {
     let output = std::process::Command::new("nvidia-smi")
         .args([
@@ -525,18 +525,28 @@ fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliR
         "unavailable"
     };
     if st.power_summary.is_none() {
-        if let Some(summary) = query_valid_nvidia_smi_power_summary() {
-            st.power_summary = Some(summary);
-            power_summary_source = "cli-valid-fields";
-            st.notes.push(
-                "power_summary recovered with valid nvidia-smi power.min_limit/power.max_limit \
-                 fields (core status query used invalid power.min/power.max)"
-                    .to_string(),
-            );
+        if root == Path::new("/") {
+            if let Some(summary) = query_valid_nvidia_smi_power_summary() {
+                st.power_summary = Some(summary);
+                power_summary_source = "cli-valid-fields";
+                st.notes.push(
+                    "power_summary recovered with valid nvidia-smi power.min_limit/power.max_limit \
+                     fields (core status returned none)"
+                        .to_string(),
+                );
+            } else {
+                st.notes.push(
+                    "power_summary unavailable: nvidia-smi power-limit query failed even with valid \
+                     power.*_limit fields (driver may report N/A or nvidia-smi is absent)"
+                        .to_string(),
+                );
+            }
         } else {
+            // Never query the host's nvidia-smi when NVOC_LINUX_VBIOS_ROOT points
+            // at a fake/alternate machine tree.
             st.notes.push(
-                "power_summary unavailable: nvidia-smi power-limit query failed even with valid \
-                 power.*_limit fields (driver may report N/A or nvidia-smi is absent)"
+                "power_summary unavailable in the requested root; host nvidia-smi fallback \
+                 skipped because NVOC_LINUX_VBIOS_ROOT is not /"
                     .to_string(),
             );
         }

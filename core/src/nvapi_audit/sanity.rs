@@ -236,6 +236,57 @@ fn check_pcie_info_shape(map: &serde_json::Map<String, Value>, checks: &mut Vec<
             }
         }
     }
+    // Cross-check role-annotated GPU endpoint records against the NVML GPU
+    // capability. Records explicitly labeled upstream_bridge (e.g. PVE/QEMU
+    // root port gen4 x32) are allowed to exceed the GPU max; only records
+    // claimed to be the GPU endpoint must agree with max_pcie_link_gen.
+    if let Some(roles) = map.get("pcie_link_roles").and_then(Value::as_object) {
+        let records_len = pcie
+            .get("records")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let gpu_indices = roles
+            .get("gpu_endpoint_record_indices")
+            .and_then(Value::as_array);
+        let ambiguous_len = roles
+            .get("ambiguous_record_indices")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if records_len > 0 && gpu_indices.is_some_and(Vec::is_empty) && ambiguous_len == 0 {
+            add_reason(
+                checks,
+                "GetPCIEInfo records: no record matched the sysfs GPU link capability \
+                 (pcie_link_roles.gpu_endpoint_record_indices is empty)"
+                    .to_string(),
+            );
+        }
+        if let (Some(indices), Some(records)) =
+            (gpu_indices, pcie.get("records").and_then(Value::as_array))
+            && let Some(max_gen) = map.get("max_pcie_link_gen").and_then(Value::as_u64)
+        {
+            for idx in indices.iter().filter_map(Value::as_u64) {
+                let Some(gen_b) = records
+                    .get(idx as usize)
+                    .and_then(Value::as_object)
+                    .and_then(|record| record.get("gen_b"))
+                    .and_then(Value::as_u64)
+                else {
+                    continue;
+                };
+                if gen_b != 0xFFFF_FFFF && gen_b != max_gen {
+                    add_reason(
+                        checks,
+                        format!(
+                            "GetPCIEInfo GPU-endpoint records[{idx}].gen_b={gen_b} \
+                             disagrees with max_pcie_link_gen={max_gen}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn check_pcie_ltr_shape(map: &serde_json::Map<String, Value>, checks: &mut Vec<String>) {
@@ -308,6 +359,49 @@ pub fn run_sanity_checks(
                     );
                 }
             }
+        }
+    }
+
+    if command == "get-pstate-lock"
+        && let Value::Object(map) = output
+        && let Some(entries) = map.get("lock_entries").and_then(Value::as_array)
+    {
+        let reported: std::collections::BTreeSet<u64> = map
+            .get("locked_pstates")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let mut derived = std::collections::BTreeSet::new();
+        for entry in entries {
+            let Some(entry) = entry.as_object() else {
+                continue;
+            };
+            let locked = entry.get("locked").and_then(Value::as_bool) == Some(true);
+            let entry_type = entry.get("type").and_then(Value::as_u64);
+            let pstate = entry.get("pstate").and_then(Value::as_u64);
+            if locked {
+                if let Some(pstate) = pstate {
+                    derived.insert(pstate);
+                }
+                if let Some(entry_type) = entry_type
+                    && !matches!(entry_type, 0x1A | 0x7B | 0x7E)
+                {
+                    add_reason(
+                        &mut checks,
+                        format!(
+                            "get-pstate-lock lock_entries marks non-lock type {entry_type:#x} as locked"
+                        ),
+                    );
+                }
+            }
+        }
+        if reported != derived {
+            add_reason(
+                &mut checks,
+                format!(
+                    "get-pstate-lock locked_pstates {reported:?} disagrees with lock_entries locked flags {derived:?}"
+                ),
+            );
         }
     }
 
@@ -503,7 +597,20 @@ pub fn run_sanity_checks(
                 if !rails.is_empty() && draw > 0.0 {
                     let numeric: Vec<f64> = rails.values().filter_map(value_number).collect();
                     if !numeric.is_empty() {
-                        let sum: f64 = numeric.iter().sum();
+                        // With the fixed 12-byte PowerMonitor slot decoder,
+                        // `power_rails_w` lists every rail (components,
+                        // inputs, outputs) while only the driver-declared
+                        // total channel contributes to `power_rails_sum_w`.
+                        // Compare the declared sum when the CLI reports it and
+                        // fall back to summing the map for older payloads.
+                        let declared_sum = map
+                            .get("power_rails_sum_w")
+                            .and_then(value_number)
+                            .filter(|sum| *sum > 0.0);
+                        let (sum, label) = match declared_sum {
+                            Some(sum) => (sum, "power_rails_sum_w"),
+                            None => (numeric.iter().sum(), "power_rails_w sum"),
+                        };
                         // At idle P8 (~5 W on GB10) the two measured rails
                         // (InputMisc0 + OutputFbvdd) can exceed NVML draw by
                         // >1.5x; the rail telemetry is not a board-power sum
@@ -524,7 +631,7 @@ pub fn run_sanity_checks(
                             add_reason(
                                 &mut checks,
                                 format!(
-                                    "power_rails_w sum {sum:.2} W vs power_draw_w {draw:.2} W \
+                                    "{label} {sum:.2} W vs power_draw_w {draw:.2} W \
                                      ({} rails; possible duplicate/ambiguous rails)",
                                     numeric.len()
                                 ),

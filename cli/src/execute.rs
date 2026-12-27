@@ -405,6 +405,36 @@ pub(super) fn exec_get_info(target: &GpuTarget<'_>) -> CliResult<Value> {
             "uuid".to_string(),
             json!(uuid.as_deref().map(normalize_gpu_uuid)),
         );
+        // Memory provenance: GetMemoryInfo is QI-absent on Linux; core fills
+        // the object from NVML and records source/error explicitly.
+        let memory_supported = info.memory.is_some();
+        map.insert("memory_supported".to_string(), json!(memory_supported));
+        if !map.contains_key("memory_source") {
+            map.insert("memory_source".to_string(), Value::Null);
+        }
+        if !memory_supported && !map.contains_key("memory_error") {
+            map.insert(
+                "memory_error".to_string(),
+                json!("NvAPI_GPU_GetMemoryInfo unavailable and no NVML memory_info fallback returned data"),
+            );
+        }
+        // GetComputeCapabilities is QI-absent on Linux: do NOT present the
+        // default flags=0 word as a measured capability mask.
+        if !info.compute_capabilities_supported {
+            map.insert(
+                "compute_capabilities".to_string(),
+                json!({
+                    "flags": Value::Null,
+                    "note": "NvAPI_GPU_GetComputeCapabilities unavailable on this GPU/driver; flags=0 was a default, not a measurement",
+                }),
+            );
+            if !map.contains_key("compute_capabilities_error") {
+                map.insert(
+                    "compute_capabilities_error".to_string(),
+                    json!("NvAPI_GPU_GetComputeCapabilities unavailable on this GPU/driver"),
+                );
+            }
+        }
         // F9: per-section availability/error provenance instead of
         // relying on the thread-global last-error ledger (which a
         // later enrichment probe can overwrite with an unrelated
@@ -512,6 +542,12 @@ pub(super) fn exec_get_info(target: &GpuTarget<'_>) -> CliResult<Value> {
                 map.insert("connected_displays_error".to_string(), json!(e.to_string()));
             }
         }
+        // BAR topology: GetBarInfo 0xE4B701E3 is QI-absent on Linux. Try the
+        // native NVAPI call first; on absence/error fall back to the sysfs
+        // PCI `resource` BAR lines (BAR0..BAR5; expansion ROM excluded) and
+        // record provenance + the native refusal error.
+        let mut bar_native_error: Option<String> = None;
+        let mut bar_written = false;
         match run(target, QueryNvapiBarInfo) {
             Ok(report) => match report.output {
                 Some(bars) => {
@@ -528,25 +564,86 @@ pub(super) fn exec_get_info(target: &GpuTarget<'_>) -> CliResult<Value> {
                         ),
                     );
                     map.insert("bar_info_supported".to_string(), json!(true));
+                    map.insert("bar_info_source".to_string(), json!("nvapi"));
+                    bar_written = true;
                 }
                 None => {
-                    map.insert("bar_info_supported".to_string(), json!(false));
-                    map.insert(
-                        "bar_info_error".to_string(),
-                        json!(nvoc_core::last_status_error().unwrap_or_else(|| {
-                            "GetBarInfo unavailable on this GPU/driver".to_string()
-                        })),
-                    );
+                    bar_native_error = Some(nvoc_core::last_status_error().unwrap_or_else(|| {
+                        "GetBarInfo unavailable on this GPU/driver".to_string()
+                    }));
                 }
             },
             Err(e) => {
-                map.insert("bar_info_error".to_string(), json!(e.to_string()));
+                bar_native_error = Some(e.to_string());
             }
+        }
+        if !bar_written && let Some(bars) = linux_sysfs_bars(target) {
+            map.insert(
+                "bar_info".to_string(),
+                json!(
+                    bars.iter()
+                        .map(|b| json!({
+                            "bar": b.index,
+                            "size_mib": b.size_bytes / (1024 * 1024),
+                            "size_bytes": b.size_bytes,
+                            "base": format!("0x{:016x}", b.base),
+                            "flags": format!("0x{:x}", b.flags),
+                            "kind": if b.flags & 0x100 != 0 { "io" } else { "mem" },
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            map.insert("bar_info_supported".to_string(), json!(true));
+            map.insert("bar_info_source".to_string(), json!("linux_sysfs_resource"));
+            bar_written = true;
+        }
+        if bar_written {
+            if let Some(err) = bar_native_error {
+                map.insert("bar_info_native_error".to_string(), json!(err));
+            }
+        } else {
+            map.insert("bar_info".to_string(), Value::Null);
+            map.insert("bar_info_supported".to_string(), json!(false));
+            map.insert(
+                "bar_info_error".to_string(),
+                json!(bar_native_error.unwrap_or_else(|| {
+                    "GetBarInfo unavailable and no sysfs resource BAR fallback".to_string()
+                })),
+            );
         }
         match run(target, QueryNvapiComputeCaps) {
             Ok(report) => {
-                map.insert("compute_caps".to_string(), json!(report.output));
-                map.insert("compute_caps_supported".to_string(), json!(true));
+                let caps = report.output;
+                let details: serde_json::Map<String, Value> = caps
+                    .counters
+                    .iter()
+                    .map(|(name, counter)| {
+                        (
+                            name.clone(),
+                            json!({
+                                "value": counter.value,
+                                "source": counter.source,
+                                "status_code": counter.status_code,
+                                "status_name": counter.status_name,
+                                "error": counter.error,
+                            }),
+                        )
+                    })
+                    .collect();
+                map.insert("compute_caps".to_string(), json!(caps.values));
+                map.insert("compute_caps_counters".to_string(), Value::Object(details));
+                map.insert(
+                    "compute_caps_supported".to_string(),
+                    json!(caps.any_supported),
+                );
+                if !caps.any_supported {
+                    map.insert(
+                        "compute_caps_reason".to_string(),
+                        json!(
+                            "all capability counters unavailable (no NVAPI value and no RM/display fallback)"
+                        ),
+                    );
+                }
             }
             Err(e) => {
                 map.insert("compute_caps_supported".to_string(), json!(false));
@@ -563,6 +660,18 @@ pub(super) fn exec_get_info(target: &GpuTarget<'_>) -> CliResult<Value> {
         if let Some(max) = max {
             map.insert("max_pcie_link_gen".to_string(), json!(max));
         }
+    }
+    // Label GetPCIEInfo records by topology role: records[0]/[3] can be the
+    // upstream root port (gen4 x32 on PVE) while the GPU endpoint is
+    // gen3 x16. Roles come from sysfs link-capability matching, not a fixed
+    // record index.
+    if let Some((gpu_bdf, gpu_link, upstream)) = linux_sysfs_pcie_topology(target) {
+        annotate_pcie_link_roles(
+            &mut value,
+            &gpu_bdf,
+            &gpu_link,
+            upstream.as_ref().map(|(bdf, link)| (bdf.as_str(), link)),
+        );
     }
     // All supported:false objects above carry their own accurate
     // notes/errors; clear the shared ledger so annotate_last_error
@@ -1319,11 +1428,25 @@ pub(super) fn exec_get_p_state_lock(
     // 0x39442CFB), from the private limit-status (0x9962C97C). A level's
     // pstate is "locked" when it's in this set — the only way to confirm
     // a SET actually took. None when the driver doesn't expose it.
-    let locked: std::collections::HashSet<u8> = run(target, QueryNvapiPStateLockStatus)?
-        .output
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let lock_status = run(target, QueryNvapiPStateLockStatus)?.output;
+    let locked: std::collections::HashSet<u8> = lock_status
+        .as_ref()
+        .map(|status| status.locked_pstates.iter().copied().collect())
+        .unwrap_or_default();
+    let lock_entries: Option<Vec<Value>> = lock_status.as_ref().map(|status| {
+        status
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "type": e.entry_type,
+                    "type_hex": format!("0x{:02X}", e.entry_type),
+                    "pstate": e.pstate,
+                    "locked": e.locked,
+                })
+            })
+            .collect()
+    });
     let domain_mhz = |d: usize, pstate: u8, max: bool| -> Option<f64> {
         per_domain
             .iter()
@@ -1372,6 +1495,7 @@ pub(super) fn exec_get_p_state_lock(
     Ok(json!({
         "supported": true,
         "locked_pstates": locked.iter().copied().collect::<Vec<u8>>(),
+        "lock_entries": lock_entries,
         "pstates": levels,
         "missing_domains": missing_domains,
     }))
@@ -1408,22 +1532,29 @@ pub(super) fn exec_get_fan_info(
         BackendAdapter::Nvapi => {
             // Private FanCoolers family: presence mask (GetInfo
             // 0x65CE5BFC) + type/min/max (GetControl 0xCF86B990) +
-            // current speed/PWM (GetStatus 0x3CC2D181). RE'd from
+            // current speed/level/PWM (GetStatus 0x3CC2D181). RE'd from
             // ref tool 2 pollFanSpeed. Speed fields are in the DRIVER's
             // scale — on some GPUs that's the 0..65536 duty grid
-            // (2070 desktop observed), not physical RPM; the duty
-            // percent is the cross-checkable observable.
+            // (2070 desktop observed), not physical RPM.
+            // current_level_percent = private status dword 20 Q16.16 level
+            // (matches public ClientFanCoolersGetStatus / NVML fan speed);
+            // current_pwm_percent = status dword 24 Q16.16 PWM duty (distinct
+            // value that can legitimately differ). public_level_percent is
+            // the public status integer percent for cross-checking.
             let coolers = run(target, QueryNvapiCoolerInfo)?.output;
             let count = coolers.len();
             let mut value = json!({
                 "count": count,
+                "percent_semantics": "current_level_percent = private FanCoolerGetStatus dword20 Q16.16 fan level (matches public ClientFanCoolersGetStatus/NVML fan speed); current_pwm_percent = status dword24 Q16.16 PWM duty (distinct); public_level_percent = public ClientFanCoolersGetStatus level",
                 "coolers": coolers.iter().map(|c| json!({
                     "index": c.index,
                     "type": c.cooler_type,
                     "min": c.min,
                     "max": c.max,
                     "current": c.current,
+                    "current_level_percent": c.current_level_percent,
                     "current_pwm_percent": c.current_pwm_percent,
+                    "public_level_percent": c.public_level_percent,
                     // Raw NV_COOLER_POLICY: which mode the cooler is
                     // in (1=Manual pin, 8=SW temp curve, 16=SW
                     // silent, 32=factory default). null = the public
@@ -2048,16 +2179,81 @@ pub(super) fn exec_get_legacy_gpc_rail_overvolt_limit(
     invocation: &Invocation,
 ) -> CliResult<Value> {
     let pstate = option_pstate_nvapi(invocation)?;
-    let voltage = run(target, QueryPstateBaseVoltage { pstate })?.output;
-    Ok(json!({
-        "pstate": pstate_label(voltage.pstate),
-        "voltage_domain": voltage_domain_label(voltage.voltage_domain),
-        "editable": voltage.editable,
-        "voltage_uv": voltage.voltage.0,
-        "delta_uv": voltage.delta.0,
-        "min_delta_uv": voltage.min_delta.0,
-        "max_delta_uv": voltage.max_delta.0,
-    }))
+    let result = run(target, QueryPstateBaseVoltage { pstate }).map(|report| report.output);
+    legacy_gpc_rail_overvolt_limit_json(pstate, result)
+}
+
+/// Shape the legacy GPC rail overvolt-limit output. An empty Pstates20
+/// baseVoltage table is a clean capability refusal (`supported:false` +
+/// reason, rc=0) matching the sibling `get-legacy-gpc-rail-volt-range`
+/// command; only a genuinely missing P-State or API failure stays an error.
+fn legacy_gpc_rail_overvolt_limit_json(
+    pstate: PState,
+    result: Result<nvoc_core::PstateBaseVoltage, nvoc_core::Error>,
+) -> CliResult<Value> {
+    match result {
+        Ok(voltage) => Ok(json!({
+            "supported": true,
+            "pstate": pstate_label(voltage.pstate),
+            "voltage_domain": voltage_domain_label(voltage.voltage_domain),
+            "editable": voltage.editable,
+            "voltage_uv": voltage.voltage.0,
+            "delta_uv": voltage.delta.0,
+            "min_delta_uv": voltage.min_delta.0,
+            "max_delta_uv": voltage.max_delta.0,
+        })),
+        Err(nvoc_core::Error::Unsupported(reason)) => {
+            nvoc_core::clear_status_error();
+            Ok(json!({
+                "supported": false,
+                "pstate": pstate_label(pstate),
+                "reason": reason,
+            }))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod legacy_overvolt_limit_tests {
+    use super::legacy_gpc_rail_overvolt_limit_json;
+    use nvoc_core::{Error, Microvolts, MicrovoltsDelta, PState, PstateBaseVoltage, VoltageDomain};
+
+    #[test]
+    fn empty_pstates20_basevoltages_is_structured_unsupported_not_rc1() {
+        let err = Error::Unsupported(
+            "P0 Core baseVoltage entry not found — Pstates20 exposes no baseVoltage entries              for this P-State (the legacy GPC rail overvolt limit is not exposed by this driver)"
+                .to_string(),
+        );
+        let out = legacy_gpc_rail_overvolt_limit_json(PState::P0, Err(err)).unwrap();
+        assert_eq!(out["supported"], false);
+        assert_eq!(out["pstate"], "P0");
+        assert!(
+            out["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no baseVoltage entries"))
+        );
+        // A missing P-State remains an error (explicit malformed probe).
+        let missing = Error::Custom("P9 pstate not found".into());
+        assert!(legacy_gpc_rail_overvolt_limit_json(PState::P0, Err(missing)).is_err());
+    }
+
+    #[test]
+    fn present_entry_reports_supported_true() {
+        let value = PstateBaseVoltage {
+            pstate: PState::P0,
+            voltage_domain: VoltageDomain::Core,
+            editable: true,
+            voltage: Microvolts(900_000),
+            delta: MicrovoltsDelta(100_000),
+            min_delta: MicrovoltsDelta(0),
+            max_delta: MicrovoltsDelta(100_000),
+        };
+        let out = legacy_gpc_rail_overvolt_limit_json(PState::P0, Ok(value)).unwrap();
+        assert_eq!(out["supported"], true);
+        assert_eq!(out["voltage_uv"], 900_000);
+        assert_eq!(out["delta_uv"], 100_000);
+    }
 }
 
 pub(super) fn exec_get_public_gpc_rail_volt_boost(target: &GpuTarget<'_>) -> CliResult<Value> {
@@ -2074,6 +2270,7 @@ pub(super) fn exec_get_autoboost_status(target: &GpuTarget<'_>) -> CliResult<Val
         Err(err) => return Err(err.into()),
     };
     Ok(json!({
+        "supported": true,
         "enabled": state.enabled,
         "default_enabled": state.default_enabled,
     }))
@@ -2092,6 +2289,7 @@ pub(super) fn exec_get_autoboost_support(
         Err(err) => return Err(err.into()),
     };
     Ok(json!({
+        "supported": true,
         "api": api_restriction_api_label(state.api_type),
         "restricted": state.restricted,
     }))
@@ -2481,7 +2679,9 @@ pub(super) fn exec_set_pstate_range_lock(
         "applied": true,
         "band": format!("P{low}-P{high}"),
         "readback": readback,
-        "locked_pstates": locked_set.unwrap_or_default(),
+        "locked_pstates": locked_set
+            .map(|status| status.locked_pstates)
+            .unwrap_or_default(),
     }))
 }
 
@@ -3990,30 +4190,31 @@ pub(super) fn exec_get_top_rels_ratio(target: &GpuTarget<'_>) -> CliResult<Value
     let relations = run(target, QueryTopRelsRelations)?.output;
     let relations_empty = relations.is_empty();
     let mut out = serde_json::Map::new();
-    if !relations.is_empty() {
-        let rows: Vec<Value> = relations
-            .iter()
-            .map(|(idx, src, dst, dir, payload, live)| {
-                // Non-ratio rows (payload/control <= 1, e.g. the
-                // 1/2 edge-marker rows) must not be rendered as a
-                // tiny U16.16 ratio (0.0000152588 / 0.0).
-                let default_ratio = (*payload > 1).then_some(*payload as f64 / 65536.0);
-                let live_ratio = live.and_then(|r| (r > 1).then_some(r as f64 / 65536.0));
-                json!({
-                    "index": idx,
-                    "src": src,
-                    "dst": dst,
-                    "dir": dir,
-                    "ratio_carrier": *payload > 1,
-                    "default_raw": payload,
-                    "default_ratio": default_ratio,
-                    "live_raw": live,
-                    "live_ratio": live_ratio,
-                })
+    // Always emit the relations array (empty on drivers whose TopRels
+    // GetInfo returns count 0, e.g. Turing 620.70.10) so the schema is
+    // stable between empty-table and populated-table hosts.
+    let rows: Vec<Value> = relations
+        .iter()
+        .map(|(idx, src, dst, dir, payload, live)| {
+            // Non-ratio rows (payload/control <= 1, e.g. the
+            // 1/2 edge-marker rows) must not be rendered as a
+            // tiny U16.16 ratio (0.0000152588 / 0.0).
+            let default_ratio = (*payload > 1).then_some(*payload as f64 / 65536.0);
+            let live_ratio = live.and_then(|r| (r > 1).then_some(r as f64 / 65536.0));
+            json!({
+                "index": idx,
+                "src": src,
+                "dst": dst,
+                "dir": dir,
+                "ratio_carrier": *payload > 1,
+                "default_raw": payload,
+                "default_ratio": default_ratio,
+                "live_raw": live,
+                "live_ratio": live_ratio,
             })
-            .collect();
-        out.insert("relations".into(), json!(rows));
-    }
+        })
+        .collect();
+    out.insert("relations".into(), json!(rows));
     let Some((offset, raw)) = run(target, QueryNvapiTopRelsRatio)?.output else {
         let has_ratio_carrier = relations
             .iter()
@@ -4648,7 +4849,9 @@ pub(super) fn exec_get_private_vftable(
                         (p.freq_current_mhz as f64, p.freq_default_mhz as f64)
                     };
                     // extended-section per-domain current slots,
-                    // nonzero only: slot k → [freq MHz, volt µV]
+                    // nonzero only: slot k → [freq MHz, volt µV].
+                    // Curve records only — pstate-bin records carry their
+                    // slot-0 pair under pstate_bin_ext instead.
                     let domain_currents: serde_json::Map<String, Value> = p
                         .domain_freqs_mhz
                         .iter()
@@ -4657,6 +4860,18 @@ pub(super) fn exec_get_private_vftable(
                         .filter(|(_, (f, v))| **f > 0 || **v > 0)
                         .map(|(i, (f, v))| (i.to_string(), json!([*f, *v])))
                         .collect();
+                    // pstate-bin record +0x74/+0x78 pair: mem bins =
+                    // PCIe gen mode per pstate (1/2/3), disp bins = Hub
+                    // frequency (MHz); NOT a domain current pair.
+                    let pstate_bin_ext = (p.pstate_bin_ext[0] != 0
+                        || p.pstate_bin_ext[1] != 0)
+                        .then(|| {
+                            json!({
+                                "slot": 0,
+                                "value": p.pstate_bin_ext[0],
+                                "volt_uV": p.pstate_bin_ext[1],
+                            })
+                        });
                     json!({
                         "bank": p.bank,
                         "index": p.index,
@@ -4667,10 +4882,13 @@ pub(super) fn exec_get_private_vftable(
                         // applied offset; modern @rec+0x68,
                         // Ada-verified — legacy/BW not reported, 0)
                         "volt_current_mv": p.volt_current_uV as f64 / 1000.0,
-                        // extended-section per-domain currents
-                        // (Turing-verified; nonzero bits only,
+                        // extended-section per-domain currents (curve
+                        // records only; nonzero bits only,
                         // bit → [freq MHz, volt µV])
                         "domain_currents": Value::Object(domain_currents),
+                        // pstate-bin ext slot 0 (bin-specific meaning, see
+                        // above); null on curve records
+                        "pstate_bin_ext": pstate_bin_ext,
                         // per-point curve voltage offset (mV) —
                         // Blackwell records only (their +0x64 slot
                         // is a signed µV term; −45 mV experiment
@@ -5505,6 +5723,93 @@ pub(super) fn exec_reset_vbios_override(target: &GpuTarget<'_>) -> CliResult<Val
     }))
 }
 
+/// VBIOS readout provenance attached to get-vbios output. `image_cap` /
+/// `requested_image_cap` / `driver_capped` are Windows
+/// NvAPI_GPU_GetVbiosImage capacity-rung fields and stay `None` on the Linux
+/// sysfs path; `chain` carries per-image offsets/checksum status.
+#[derive(Clone, Debug)]
+struct VbiosReadoutMeta {
+    checksums_ok: bool,
+    image_len: usize,
+    image_cap: Option<usize>,
+    requested_image_cap: Option<usize>,
+    driver_capped: Option<bool>,
+    warnings: Vec<String>,
+    scope: &'static str,
+    chain: Vec<Value>,
+}
+
+/// Build the Linux get-vbios readout metadata from the sysfs ROM bytes:
+/// additive checksum validation of every image in the PCIR/NPDS chain,
+/// structural-issue warnings, and an explicit truncation note when only the
+/// option-ROM images (legacy+EFI) are present with no NPDS/E0 data image.
+fn linux_vbios_readout_meta(image: &[u8]) -> VbiosReadoutMeta {
+    use nvoc_core::vbios::image_chain::{ImageKind, checksum_images, scan_images};
+    let (_pci, _ext, issues) = scan_images(image);
+    let chain = checksum_images(image);
+    let mut warnings: Vec<String> = Vec::new();
+    if !issues.is_empty() {
+        let codes: Vec<String> = issues
+            .iter()
+            .map(|i| format!("{}@{:#x}", i.code_name(), i.offset))
+            .collect();
+        warnings.push(format!(
+            "image chain structural issue(s): {}",
+            codes.join(", ")
+        ));
+    }
+    let mut chain_json = Vec::with_capacity(chain.len());
+    let mut bad_checks: Vec<String> = Vec::new();
+    for im in &chain {
+        let checksum_ok = im.end <= image.len()
+            && im.start < im.end
+            && image[im.start..im.end]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b))
+                == 0;
+        if !checksum_ok {
+            bad_checks.push(format!("{:#x}..{:#x}", im.start, im.end));
+        }
+        chain_json.push(json!({
+            "start": im.start,
+            "end": im.end,
+            "kind": if matches!(im.kind, ImageKind::Pcir) { "PCIR" } else { "NPDS" },
+            "image_type": im.image_type,
+            "vendor": format!("0x{:04x}", im.vendor),
+            "device": format!("0x{:04x}", im.device),
+            "last": im.last,
+            "checksum_ok": checksum_ok,
+        }));
+    }
+    if chain.is_empty() {
+        warnings.push("no PCIR/NPDS images found in sysfs ROM read".to_string());
+    }
+    if !bad_checks.is_empty() {
+        warnings.push(format!(
+            "additive checksum invalid for image(s) at {}",
+            bad_checks.join(", ")
+        ));
+    }
+    let has_npds = chain.iter().any(|im| matches!(im.kind, ImageKind::Npds));
+    if !chain.is_empty() && !has_npds {
+        warnings.push(
+            "sysfs PCI ROM exposes option-ROM images only (legacy+EFI PCIR); no NPDS/E0 data image follows — this is a partial option ROM, not a full flash dump"
+                .to_string(),
+        );
+    }
+    let checksums_ok = !chain.is_empty() && issues.is_empty() && bad_checks.is_empty();
+    VbiosReadoutMeta {
+        checksums_ok,
+        image_len: image.len(),
+        image_cap: None,
+        requested_image_cap: None,
+        driver_capped: None,
+        warnings,
+        scope: "linux_sysfs_pci_rom",
+        chain: chain_json,
+    }
+}
+
 pub(super) fn exec_get_vbios(target: &GpuTarget<'_>, invocation: &Invocation) -> CliResult<Value> {
     // NvAPI_GPU_GetVbiosImage routes through the WDDM/TCC kernel
     // escape 0x0700003E on Windows. On Linux the RM has NO
@@ -5580,36 +5885,52 @@ pub(super) fn exec_get_vbios(target: &GpuTarget<'_>, invocation: &Invocation) ->
     // Brief output by default (version, size, BIT location); --dump
     // prints the full structural dump (BIT token table + Fermi-model
     // raw blocks); --out <file> writes the raw image.
-    type VbiosReadoutMeta = (bool, usize, usize, usize, bool, Vec<String>);
     #[cfg(target_os = "linux")]
     let (image, readout_meta, linux_bdf): (Vec<u8>, Option<VbiosReadoutMeta>, Option<String>) = {
         let (image, bdf) = crate::linux_vbios_lane::read_sysfs_vbios_image(target)?;
-        (image, None, Some(bdf))
+        let meta = linux_vbios_readout_meta(&image);
+        (image, Some(meta), Some(bdf))
     };
     #[cfg(not(target_os = "linux"))]
     let (image, readout_meta, linux_bdf): (Vec<u8>, Option<VbiosReadoutMeta>, Option<String>) = {
         let readout = run(target, QueryVbiosImage)?.output;
-        let meta = (
-            readout.checksums_ok,
-            readout.image_len,
-            readout.cap,
-            readout.requested_cap,
-            readout.driver_capped,
-            readout.warnings,
-        );
+        let meta = VbiosReadoutMeta {
+            checksums_ok: readout.checksums_ok,
+            image_len: readout.image_len,
+            image_cap: Some(readout.cap),
+            requested_image_cap: Some(readout.requested_cap),
+            driver_capped: Some(readout.driver_capped),
+            warnings: readout.warnings,
+            scope: "windows_nvapi",
+            chain: Vec::new(),
+        };
         (readout.bytes, Some(meta), None)
     };
     let attach_readout = |value: &mut Value| {
-        if let Some((checksums_ok, image_len, cap, requested_cap, driver_capped, warnings)) =
-            &readout_meta
+        if let Some(meta) = &readout_meta
             && let Some(obj) = value.as_object_mut()
         {
-            obj.insert("checksums_ok".to_string(), json!(checksums_ok));
-            obj.insert("image_len".to_string(), json!(image_len));
-            obj.insert("image_cap".to_string(), json!(cap));
-            obj.insert("requested_image_cap".to_string(), json!(requested_cap));
-            obj.insert("driver_capped".to_string(), json!(driver_capped));
-            merge_vbios_readout_warnings(value, warnings);
+            obj.insert("checksums_ok".to_string(), json!(meta.checksums_ok));
+            obj.insert("image_len".to_string(), json!(meta.image_len));
+            obj.insert("image_cap".to_string(), json!(meta.image_cap));
+            obj.insert(
+                "requested_image_cap".to_string(),
+                json!(meta.requested_image_cap),
+            );
+            obj.insert("driver_capped".to_string(), json!(meta.driver_capped));
+            obj.insert("image_readout_scope".to_string(), json!(meta.scope));
+            if !meta.chain.is_empty() {
+                obj.insert("image_chain".to_string(), Value::Array(meta.chain.clone()));
+            }
+            if meta.scope == "linux_sysfs_pci_rom" {
+                obj.insert(
+                    "image_cap_note".to_string(),
+                    json!(
+                        "image_cap/requested_image_cap/driver_capped are Windows NvAPI_GPU_GetVbiosImage capacity-rung fields; null on the Linux sysfs ROM path"
+                    ),
+                );
+            }
+            merge_vbios_readout_warnings(value, &meta.warnings);
         }
     };
     // --verbose 合并了退役的 --enable-detail-parser /
@@ -8027,4 +8348,70 @@ pub(super) fn exec_reset_public_gpc_rail_volt_boost(target: &GpuTarget<'_>) -> C
         },
     )?;
     Ok(json!({"applied": true, "voltage_boost_percent": 0}))
+}
+
+#[cfg(test)]
+mod vbios_linux_readout_tests {
+    use super::linux_vbios_readout_meta;
+
+    fn fix_checksum(buf: &mut [u8], start: usize, size: usize) {
+        let end = start + size;
+        buf[end - 1] = 0;
+        let sum = buf[start..end].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        buf[end - 1] = sum.wrapping_neg();
+    }
+
+    fn push_pcir(buf: &mut Vec<u8>, code: u8, last: bool, blocks: u16) {
+        let start = buf.len();
+        let size = usize::from(blocks) * 512;
+        buf.resize(start + size, 0);
+        buf[start..start + 2].copy_from_slice(&[0x55, 0xAA]);
+        buf[start + 0x18..start + 0x1A].copy_from_slice(&0x40u16.to_le_bytes());
+        let h = start + 0x40;
+        buf[h..h + 4].copy_from_slice(b"PCIR");
+        buf[h + 4..h + 6].copy_from_slice(&0x10DEu16.to_le_bytes());
+        buf[h + 6..h + 8].copy_from_slice(&0x1E07u16.to_le_bytes());
+        buf[h + 0x0A..h + 0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        buf[h + 0x10..h + 0x12].copy_from_slice(&blocks.to_le_bytes());
+        buf[h + 0x14] = code;
+        buf[h + 0x15] = if last { 0x80 } else { 0 };
+        fix_checksum(buf, start, size);
+    }
+
+    #[test]
+    fn linux_option_rom_metadata_reports_checksums_chain_and_truncation_warning() {
+        let mut img = Vec::new();
+        push_pcir(&mut img, 0, false, 1); // legacy 0x0..0x200
+        push_pcir(&mut img, 3, true, 2); // EFI 0x200..0x600
+        let meta = linux_vbios_readout_meta(&img);
+        assert!(meta.checksums_ok);
+        assert_eq!(meta.image_len, 0x600);
+        assert_eq!(meta.image_cap, None);
+        assert_eq!(meta.requested_image_cap, None);
+        assert_eq!(meta.driver_capped, None);
+        assert_eq!(meta.scope, "linux_sysfs_pci_rom");
+        assert_eq!(meta.chain.len(), 2);
+        assert_eq!(meta.chain[0]["kind"], "PCIR");
+        assert_eq!(meta.chain[1]["image_type"], 3);
+        assert_eq!(meta.chain[1]["checksum_ok"], true);
+        assert!(
+            meta.warnings
+                .iter()
+                .any(|w| w.contains("no NPDS/E0 data image")),
+            "{:?}",
+            meta.warnings
+        );
+        // Corrupting one payload byte flips checksums_ok and warns.
+        img[0x100] ^= 0xFF;
+        let meta = linux_vbios_readout_meta(&img);
+        assert!(!meta.checksums_ok);
+        assert_eq!(meta.chain[0]["checksum_ok"], false);
+        assert!(
+            meta.warnings
+                .iter()
+                .any(|w| w.contains("additive checksum invalid")),
+            "{:?}",
+            meta.warnings
+        );
+    }
 }

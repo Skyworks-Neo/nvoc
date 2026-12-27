@@ -10,8 +10,8 @@
       "mode": "read-only",
       "nvapi_api": "nvapi_QueryInterface (63 curated probes / 90 curated doctor entries + platform-aware 688-entry matrix)",
       "nvapi_id": null,
-      "sanity": "QI null-check only; no GPU needed. Curated 63 probes (59 unique read-only commands), 90 curated doctor entries, and the full 688-entry matrix. Linux driver baselines are version-aware: 580.173.02 expects the 543 shared Wrapped/Unwrapped matrix rows + 4 legacy 580-only IDs (49 620-matrix rows absent from 580: 48 informational newer_surface_missing + NvAPI_GPU_GetUUID 0xDC95673D degraded_missing; 96 LinuxAbsent expected absent) = baseline_expected 547; 620 expects 592 (LinuxAbsent absent); 610/unmatched fail closed as unverified/unmatched without fake drift; Windows treats LinuxAbsent as platform-optional and expects 589 rows. matrix_summary carries additive matrix_baseline/baseline_status/baseline_expected/baseline_resolved/newer_surface_missing/degraded_missing/legacy_extra_expected/resolved/missing; compat_ok/all_expected_resolved/matrix_drift are platform+baseline aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
-      "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620 reference: legacy 52/53 resolved; Windows 621.01: compat_ok=true despite Linux-only missing IDs; Windows 621.40 RTX 4060 Laptop: 90 curated entries (89 resolved), matrix 688 total / 683 resolved / 589-589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent (94 resolved), unexpected arrays empty, compat_ok=true, matrix_drift=false. Linux 580.173.02 static QI table (547 entries): matrix_baseline=linux-580.173.02, baseline_status=matched, baseline_expected=baseline_resolved=547, unexpected_missing/present empty, matrix_drift=false, compat_ok=true, degraded_missing=[NvAPI_GPU_GetUUID], newer_surface_missing=48, legacy_extra 4/4.",
+      "sanity": "QI null-check only; no GPU needed. Curated 63 probes (59 unique read-only commands), 90 curated doctor entries, and the full 688-entry matrix. Linux driver baselines are version-aware: 580.173.02 expects the 543 shared Wrapped/Unwrapped matrix rows + 4 legacy 580-only IDs (49 620-matrix rows absent from 580: 48 informational newer_surface_missing + NvAPI_GPU_GetUUID 0xDC95673D degraded_missing; 96 LinuxAbsent expected absent) = baseline_expected 547; 620.73.04 expects 592 (LinuxAbsent absent); 620.70.10 expects 592 matrix rows + the 4 legacy extras (0x49D79D13, 0x5F46AFE7, 0x6D15CC29, 0x9D95ACBF) = 596; 610/unmatched fail closed as unverified/unmatched without fake drift; Windows treats LinuxAbsent as platform-optional and expects 589 rows. matrix_summary carries additive matrix_baseline/baseline_status/baseline_expected/baseline_resolved/newer_surface_missing/degraded_missing/legacy_extra_expected/resolved/missing; compat_ok/all_expected_resolved/matrix_drift are platform+baseline aware; legacy all_resolved stays informational; ignores backend/GPU flags.",
+      "notes": "Audit SUSPICIOUS only when platform-aware compat_ok=false or compat_ok contradicts matrix_drift/expected_missing/all_expected_resolved; rc=1 when compat_ok=false; bypasses standard envelope. Linux 620.73.04 reference legacy 52/53 was superseded by the Linux 620.70.10 Turing manifest; Windows 621.01: compat_ok=true despite Linux-only missing IDs; Windows 621.40 RTX 4060 Laptop: 90 curated entries (89 resolved), matrix 688 total / 683 resolved / 589-589 shim / 192 wrapped / 400 unwrapped / 96 linux_absent (94 resolved), unexpected arrays empty, compat_ok=true, matrix_drift=false. Linux 580.173.02 static QI table (547 entries): matrix_baseline=linux-580.173.02, baseline_status=matched, baseline_expected=baseline_resolved=547, unexpected_missing/present empty, matrix_drift=false, compat_ok=true, degraded_missing=[NvAPI_GPU_GetUUID], newer_surface_missing=48, legacy_extra 4/4. Linux 620.70.10 RTX 2080 Ti QI table (596 entries, build_branch r621_02 ignored): matrix_baseline=linux-620.70.10, baseline_status=matched, baseline_expected=baseline_resolved=596 (592 matrix + 4 required legacy extras), unexpected_missing/present empty, matrix_drift=false, compat_ok=true. The 4 legacy extras have QI constants/raw wrappers + metadata in nvapi-sys legacy_620 (0x49D79D13 action-shaped; do not probe blindly).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "all_resolved",
@@ -79,9 +79,9 @@
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "GetArchInfo; GetGpuCoreCount; GetECCStatusInfo; multi",
-      "nvapi_id": "0xD8265D24; 0xC7026A87; 0xCA1DDAF3",
-      "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted; unsupported compute_caps counters serialize null. H100/GH100: 0x180 is modeled as Architecture::GH100/GH100Raw (not Unknown/pre-Ampere), gpu_type falls back to ServerHopper for H100/H200/H800/H20/GH200 tokens or GH100 arch, and Linux 580 NvAPI_GPU_GetUUID QI NULL falls back to NVML UUID. First-live Hopper identity fields (codename/impl/revision/ram type-bus/foundry) remain verification probes, not blind assumptions. Windows 621.01 RTX 2070: compute_caps reports total_tpc_count=0 (driver 0 placeholder) and total_sm_count=-104 (NVAPI_NOT_SUPPORTED status; JSON value null) — truthful driver quirks, not audit drift.",
-      "notes": "Audit SUSPICIOUS (GB10 identity caveats); Windows compute_caps total_tpc_count=0/total_sm_count=-104 observations documented. H100/GH100 should classify gpu_type=ServerHopper (no Unknown pre-Ampere fallback); first-live read-only audit needed to record raw arch/impl/revision and HBM3 identity fields.",
+      "nvapi_id": "0xD8265D24; 0xC7026A87; 0xCA1DDAF3; 0xE3795199; 0xB7BCF50D; 0xE4B701E3",
+      "sanity": "Identity/capabilities. GB10: arch Unknown{id:432,impl:11}, gpu_type/system_type derived Discrete/Desktop for integrated SoC, memory null (unified), ECC supported:false with unrelated last_error; UUID/bar_info/nvapi_interface_version omitted; unsupported compute_caps counters serialize null. H100/GH100: 0x180 is modeled as Architecture::GH100/GH100Raw (not Unknown/pre-Ampere), gpu_type falls back to ServerHopper for H100/H200/H800/H20/GH200 tokens or GH100 arch, and Linux 580 NvAPI_GPU_GetUUID QI NULL falls back to NVML UUID. First-live Hopper identity fields (codename/impl/revision/ram type-bus/foundry) remain verification probes, not blind assumptions. Windows 621.01 RTX 2070: compute_caps reports total_tpc_count=0 (driver 0 placeholder) and total_sm_count=-104 (NVAPI_NOT_SUPPORTED status; JSON value null) — truthful driver quirks, not audit drift. Linux 620.70.10 Turing RTX 2080 Ti: GetMemoryInfo/GetMemoryInfoEx/GetBarInfo/GetComputeCapabilities are QI NULL; get-info now fills memory from NVML (memory_source=\"nvml\", memory_supported=true), BARs from sysfs resource (bar_info_source=\"linux_sysfs_resource\", bar_info_native_error preserved), compute_capabilities.flags=null with compute_capabilities_supported=false, per-counter compute_caps_counters with status/source and RM sm_count=68/num_tpc=34 fallback, and pcie_link_roles labels PCIe V4 records[0]/[3] as upstream root port (gen4 x32) vs records[1]/[2]/[4] GPU endpoint (gen3 x16); max_pcie_link_gen=3 is the GPU cap, not records[0].",
+      "notes": "Audit SUSPICIOUS (GB10 identity caveats); Windows compute_caps total_tpc_count=0/total_sm_count=-104 observations documented. H100/GH100 should classify gpu_type=ServerHopper (no Unknown pre-Ampere fallback); first-live read-only audit needed to record raw arch/impl/revision and HBM3 identity fields. Added Linux 620.70.10 fallbacks/provenance: NVML memory, sysfs BARs, per-counter compute caps + RM SM/TPC fallback, PCIe topology-role labels; memory=null on Linux is attributed to LinuxAbsent GetMemoryInfo, not only GB10 unified memory.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "id",
@@ -89,19 +89,61 @@
         "codename",
         "arch",
         "bios_version",
+        "driver_model",
+        "bus",
         "gpu_type",
         "system_type",
         "foundry",
         "memory",
+        "memory_supported",
+        "memory_source",
+        "memory_error",
         "physical_frame_buffer",
+        "virtual_frame_buffer",
+        "ram_type",
+        "ram_maker",
         "ram_bus_width",
+        "ram_bank_count",
+        "ram_partition_count",
         "max_pcie_link_gen",
+        "pcie_link_width_sysfs",
+        "pcie_lanes_source",
         "base_clocks",
         "boost_clocks",
         "ecc",
+        "ecc_status_supported",
         "core_count",
+        "shader_pipe_count",
+        "shader_sub_pipe_count",
+        "compute_capabilities",
+        "compute_capabilities_supported",
+        "compute_capabilities_error",
+        "compute_caps",
+        "compute_caps_counters",
+        "compute_caps_supported",
+        "compute_caps_reason",
+        "bar_info",
+        "bar_info_supported",
+        "bar_info_source",
+        "bar_info_error",
+        "bar_info_native_error",
+        "connected_displays",
+        "connected_displays_supported",
+        "connected_displays_error",
         "pcie_info",
-        "pcie_ltr"
+        "pcie_link_roles",
+        "pcie_ltr",
+        "perf",
+        "power_limits",
+        "pstate_limits",
+        "sensors",
+        "coolers",
+        "sensor_limits",
+        "overvolt_limits",
+        "vfp_limits",
+        "nvapi_interface_version",
+        "nvapi_interface_version_source",
+        "nvapi_interface_version_error"
       ]
     },
     {
@@ -152,9 +194,9 @@
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "sysfs ROM / NVML VBIOS version",
-      "nvapi_id": null,
-      "sanity": "Linux reads /sys/bus/pci/.../rom; platforms exposing no option-ROM/ROM BAR attribute (integrated/SoC, passive server cards, firmware-restricted configs) return a clean platform-neutral error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict. Windows 621.40 handler 0x1801A9B50 accepts V2 only with exact 1,024,000 B capacity (escape 0x0700003E); wrapper tries that exact cap first then larger historical rungs and sets driver_capped only when a larger cap was needed. VBIOS security V1/V2/V3 are decoded (status/mode/day/month/year; V2/V3 add second date and RM slot-1 esc_data_oem_info; V3 adds subcmd11_low16/aux_24_word), with best-effort oem_info/mxm_version. GetVbiosStatusString returns the trailing-space 'Unexpected value ' sentinel when called with a GPU handle; status_string_raw retains the raw string and status_string_known_sentinel flags it (status_string_note explains when triggered).",
-      "notes": "Audit UNAVAILABLE on GB10/H100-580 when no option-ROM attribute is exposed (accurate); error is platform-neutral no-ROM-BAR wording; avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning. Windows 621.40 Ada: exact-cap-first read with driver_capped=false; structured security decode; status sentinel flagged.",
+      "nvapi_id": "0xFC13EE11; 0x8D3AC6B9; 0xBCA92AD5; 0xE1D5DABA; 0x8011C22C",
+      "sanity": "Linux reads /sys/bus/pci/.../rom and now emits additive image-chain checksum metadata: checksums_ok, image_len, image_chain, image_readout_scope=\"linux_sysfs_pci_rom\", image_cap_note (Windows capacity fields null on Linux), plus structural/checksum warnings and a truncation warning when only legacy+EFI PCIR option-ROM images exist with no NPDS/E0 data image (live RTX 2080 Ti sysfs ROM 131,584 B = legacy+EFI, both checksums valid, missing NPDS/E0 data image vs full 1,047,040 B flash dump). Platforms exposing no option-ROM/ROM BAR attribute (integrated/SoC, passive server cards, firmware-restricted configs) return a clean platform-neutral error including NVML VBIOS version. Windows uses NvAPI_GPU_GetVbiosImage 0xFC13EE11: structural/identity/truncation checks stay strict, but a live checksum mismatch (active romOverride fragments) returns bytes with checksums_ok=false plus a warning instead of ERROR. Offline --image/write validation remains strict. Windows 621.40 handler 0x1801A9B50 accepts V2 only with exact 1,024,000 B capacity (escape 0x0700003E); wrapper tries that exact cap first then larger historical rungs and sets driver_capped only when a larger cap was needed. VBIOS security V1/V2/V3 are decoded, with best-effort oem_info/mxm_version. GetVbiosStatusString returns the trailing-space 'Unexpected value ' sentinel when called with a GPU handle; status_string_raw retains the raw string and status_string_known_sentinel flags it (status_string_note explains when triggered).",
+      "notes": "Audit UNAVAILABLE on GB10/H100-580 when no option-ROM attribute is exposed (accurate); error is platform-neutral no-ROM-BAR wording; avoid --out (file writes). Windows 621.01 live under romOverride: OK with checksums_ok=false + warning. Windows 621.40 Ada: exact-cap-first read with driver_capped=false; structured security decode; status sentinel flagged. Linux 620.70.10 Turing: OK with image_len=131584, checksums_ok=true, image_chain=[legacy PCIR, EFI PCIR], warning that no NPDS/E0 data image follows; image_cap/requested_image_cap/driver_capped null (Windows-only).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "version",
@@ -164,6 +206,9 @@
         "requested_image_cap",
         "driver_capped",
         "warnings",
+        "image_readout_scope",
+        "image_chain",
+        "image_cap_note",
         "security_flags",
         "security_decoded",
         "oem_info",
@@ -202,18 +247,24 @@
       "mode": "read-only",
       "nvapi_api": "nvidia-smi --query-gpu + modinfo/proc + B' status",
       "nvapi_id": null,
-      "sanity": "Linux-only lane (GSP override payload + kernel-module patch; no Windows registry equivalent). On Windows the CLI refuses with an explicit Linux-only error -> audit verdict UNSUPPORTED, status linux-only. On Linux real filesystem/parse failures remain ERROR. Raw flat JSON (no envelope); GB10: power_summary null because query fields power.min/power.max are invalid; module marker/conf/payloads synced with /proc, sysfs, modinfo.",
-      "notes": "Audit UNAVAILABLE-ON-WINDOWS (linux-only, accurate); Linux audit SUSPICIOUS when power_summary is always null.",
+      "sanity": "Linux-only lane (GSP override payload + kernel-module patch; no Windows registry equivalent). On Windows the CLI refuses with an explicit Linux-only error -> audit verdict UNSUPPORTED, status linux-only. On Linux real filesystem/parse failures remain ERROR. Raw flat JSON (no envelope); core now queries the valid nvidia-smi power.min_limit/power.max_limit/power.limit/power.default_limit fields, and CLI fallback is gated to the default root '/' (never invokes host nvidia-smi under a custom NVOC_LINUX_VBIOS_ROOT); power_summary_source records core-status|cli-valid-fields|unavailable. patched_module reflects installed module marker state (installed updates/kmod marker can differ from the loaded driver -> reload-required note). Payloads/conf/devices stay synced with /proc, sysfs, modinfo and sha/stale reconciliation.",
+      "notes": "Audit UNAVAILABLE-ON-WINDOWS (linux-only, accurate). Fixed: invalid nvidia-smi power.min/power.max query replaced with power.*_limit fields; provenance power_summary_source emitted; flat JSON now includes gpus/notes/override_log/sha_mismatches/stale_payloads; CLI fallback cannot leak host state into fake roots. Live Linux 620.70.10 RTX 2080 Ti: power_summary populated (100/320/260/260 W), patched_module reflects installed override marker while loaded driver remains stock (reload required).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "kernel",
         "driver_version",
-        "patched_module",
+        "kernel",
         "module_path",
+        "patched_module",
+        "gpus",
         "conf_path",
         "conf_devices",
         "payloads",
-        "power_summary"
+        "sha_mismatches",
+        "stale_payloads",
+        "override_log",
+        "power_summary",
+        "power_summary_source",
+        "notes"
       ]
     },
     {
@@ -305,10 +356,10 @@
       "backend": "nvml",
       "needs_gpu": true,
       "mode": "read-only",
-      "nvapi_api": "NV_ESC_REGISTER_FD; FB_GET_INFO; GR_GET_ROP_INFO; GR_GET_GLOBAL_SM_ORDER",
-      "nvapi_id": "RM ioctl 0xc9; RM 0x20801301/0x20801213/0x2080121B",
-      "sanity": "NVML-only (rejects --nvapi rc=2); Linux /dev/nvidiactl + NVOS54 RM control. FB_INFO RAM size/bus width/type/vendor may be null/unpopulated on unified-memory SoC or when FB_INFO indices are unsupported; platform-neutral fb_ram_note is emitted when L2/ROP/SM/TPC remain valid. Live GB10: L2=25165824 B, ROP 8/8/64, SM 48, TPC 24; --nvapi rejected (NVML-only).",
-      "notes": "Fixed (WT): REGISTER_FD ABI, FB element pointer and 10,264 B SM_ORDER; get-rm-info surfaces ram_size_kb/l2_cache_size/sm_count/num_tpc. FB RAM nulls use neutral fb_ram_note without assuming a specific SoC generation.",
+      "nvapi_api": "NV_ESC_REGISTER_FD; FB_GET_INFO; GR_GET_ROP_INFO; GR_GET_GLOBAL_SM_ORDER; RM ioctl 0xc9; RM 0x20801301/0x20801213/0x2080121B",
+      "nvapi_id": null,
+      "sanity": "NVML-only (rejects --nvapi rc=2); Linux /dev/nvidiactl + NVOS54 RM control (not an NVAPI QI surface; RM ioctl 0xc9 and RM commands 0x20801301/0x20801213/0x2080121B are listed under nvapi_api instead of nvapi_id). FB_INFO RAM size/bus width/type/vendor may be null/unpopulated on unified-memory SoC or when FB_INFO indices are unsupported; platform-neutral fb_ram_note is emitted when L2/ROP/SM/TPC remain valid. Live GB10: L2=25165824 B, ROP 8/8/64, SM 48, TPC 24; --nvapi rejected (NVML-only). Live Turing 620.70.10: ram_size_kb=11534336, ram_type=GDDR6, ram_vendor=Micron, bus_width=352, l2_cache_size=5767168, sm_count=68, num_tpc=34, rop 11/88.",
+      "notes": "Fixed (WT): REGISTER_FD ABI, FB element pointer and 10,264 B SM_ORDER; get-rm-info surfaces ram_size_kb/l2_cache_size/sm_count/num_tpc. FB RAM nulls use neutral fb_ram_note without assuming a specific SoC generation. Metadata fix: nvapi_id is null because this lane speaks RM ioctl/commands, not a QueryInterface ID.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "ram_type",
@@ -355,8 +406,8 @@
       "mode": "read-only",
       "nvapi_api": "GetStatus/PowerMonitor/GetAllClocks/PerfPolicies/ECC",
       "nvapi_id": null,
-      "sanity": "Cross-check clocks/temp/power vs nvidia-smi. WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits.",
-      "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually.",
+      "sanity": "Cross-check clocks/temp/power vs nvidia-smi. WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits. Fixed-slot Turing 620.70.10: power_rails_w maps every rail but only the declared total channel enters power_rails_sum_w; sanity compares power_rails_sum_w when present (live 29.924 W vs draw 34.388 W -> OK), never the component/input detail map sum.",
+      "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually. Fixed audit false positive on Turing get-status: sanity now prefers power_rails_sum_w over summing the detail-only power_rails_w map.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "clocks",
@@ -386,8 +437,8 @@
       "mode": "read-only",
       "nvapi_api": "NVML nvmlDeviceGetCurrentClocksEventReasons / nvmlDeviceGetCurrentClocksThrottleReasons / PerformancePolicy",
       "nvapi_id": null,
-      "sanity": "NVML-only (rejects --nvapi). Prefers raw nvmlDeviceGetCurrentClocksEventReasons and decodes 11 known bits (legacy 9 + Board Limit 0x200 + Reliability 0x400), exposing active_mask/active_mask_hex, reason_source, unknown_active_bits(_hex); falls back to legacy 9-bit nvmlDeviceGetCurrentClocksThrottleReasons with fallback_reason and updated reason_bit_limitation when the event API is unavailable or fails. Per-policy violation status queries preserve root NVML errors (seconds null + error) rather than fabricating zero seconds; unsupported throttle query returns structured supported:false -> UNSUPPORTED.",
-      "notes": "Fixed: Board Limit/Reliability reason-set gap closed when event-reasons API answers; legacy fallback documented via reason_source/fallback_reason and unknown bits; violation query errors preserved.",
+      "sanity": "NVML-only (rejects --nvapi). Prefers raw nvmlDeviceGetCurrentClocksEventReasons and decodes 11 known bits (legacy 9 + Board Limit 0x200 + Reliability 0x400), exposing active_mask/active_mask_hex, reason_source, unknown_active_bits(_hex); falls back to legacy 9-bit nvmlDeviceGetCurrentClocksThrottleReasons with fallback_reason and updated reason_bit_limitation when the event API is unavailable or fails. Per-policy violation status queries preserve root NVML errors (seconds null + error) rather than fabricating zero seconds; unsupported throttle query returns structured supported:false -> UNSUPPORTED. Live Turing 620.70.10: event-reasons API answers (reason_source=nvmlDeviceGetCurrentClocksEventReasons, fallback_reason null), active_mask=1 (GPU Idle only), unknown_active_bits=0, violation entries (Pwr/Thrm/Syn-Boost/Brd-Lim/Idle) report seconds.",
+      "notes": "Fixed: Board Limit/Reliability reason-set gap closed when event-reasons API answers; legacy fallback documented via reason_source/fallback_reason and unknown bits; violation query errors preserved. Turing 620.70.10 live uses the modern event-reasons path (no fallback).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
@@ -430,17 +481,25 @@
       "mode": "read-only",
       "nvapi_api": "TGP watt range / power ceiling",
       "nvapi_id": "0x67F31384 / 0x8B3E7343",
-      "sanity": "Effective power wall: requested TGP + D-Notifier cap. WT GB10: policy_index 11 row (19,8) default 140 W, row_max sentinel/unbounded=true, requested_watt read live from ClientTgpWattGetStatus (140 W), dnotify_watt null, ceiling_watt=min(requested,dnotify)=140 W; ceiling_note reconciles unbounded row max with numeric ceiling; no 5001 W rendered.",
-      "notes": "Fixed (WT): sentinel row 2 no longer selected; row 11 140 W hypothesis retained; unbounded now means policy row max sentinel, documented in ceiling_note.",
+      "sanity": "Effective power wall: requested TGP + D-Notifier cap. WT GB10: policy_index 11 row (19,8) default 140 W, row_max sentinel/unbounded=true, requested_watt read live from ClientTgpWattGetStatus (140 W), dnotify_watt null, ceiling_watt=min(requested,dnotify)=140 W; ceiling_note reconciles unbounded row max with numeric ceiling; no 5001 W rendered. Live Turing 620.70.10 RTX 2080 Ti: policy_index=2 source=driver_active, default_watt=260, requested_watt=260, dnotify_watt=null, ceiling_watt=260, unbounded=false (ceiling_note absent when bounded); row_* identity fields emitted when the policy row is readable.",
+      "notes": "Fixed (WT): sentinel row 2 no longer selected; row 11 140 W hypothesis retained; unbounded now means policy row max sentinel, documented in ceiling_note. Catalog fields updated for policy_index_known/source/raw_row_offset, policy_identity and row_* diagnostics; live Turing 620.70.10 bounded 260 W wall documented.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "policy_index",
+        "policy_index_known",
+        "policy_index_source",
+        "raw_row_offset",
         "default_watt",
         "requested_watt",
         "dnotify_watt",
         "ceiling_watt",
         "unbounded",
-        "ceiling_note"
+        "ceiling_note",
+        "policy_identity",
+        "row_is_unbounded_sentinel",
+        "row_is_current_like",
+        "row_max_is_sentinel",
+        "row_default_watt"
       ]
     },
     {
@@ -453,14 +512,17 @@
       "mode": "read-only",
       "nvapi_api": "ClientPwrPoliciesGetControl",
       "nvapi_id": "0x33AB0353",
-      "sanity": "ExtendedLimits lease cell; --channel 0..31, --command observed|request. Known GB10 limitation: all 96 channel x selector GETs return NVAPI_ERROR (-1) with RM 0x2080A632 rmStatus 0x1f; CLI accepts only observed/request. Windows 621.47 returns value=u32::MAX with unset:true for an unset lease cell; that documented sentinel is exempt from the u32::MAX suspicious-output heuristic.",
-      "notes": "Known GB10 RM 0x2080A632 rmStatus 0x1F limitation (surfaced as generic NVAPI_ERROR -1); not expected to succeed on GB10.",
+      "sanity": "ExtendedLimits lease cell; --channel 0..31, --command observed|request. Known GB10 limitation: all 96 channel x selector GETs return NVAPI_ERROR (-1) with RM 0x2080A632 rmStatus 0x1f; CLI accepts only observed/request. Windows 621.47 returns value=u32::MAX with unset:true for an unset lease cell; that documented sentinel is exempt from the u32::MAX suspicious-output heuristic. Live Turing 620.70.10 RTX 2080 Ti: channel 0 request returns 260000 mW (value_mW=260000, value_W=260.0) matching NVML max; command_raw and unset are always emitted (no status field in this GET shape).",
+      "notes": "Known GB10 RM 0x2080A632 rmStatus 0x1F limitation (surfaced as generic NVAPI_ERROR -1); not expected to succeed on GB10. Fixed catalog schema: output keys are channel/command/command_raw/value/unset plus value_mW/value_W for request cells (no status field); Turing 620.70.10 live 260 W request matches NVML.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "channel",
         "command",
+        "command_raw",
         "value",
-        "status"
+        "unset",
+        "value_mW",
+        "value_W"
       ]
     },
     {
@@ -511,8 +573,8 @@
       "mode": "read-only",
       "nvapi_api": "GetStatus/PowerMonitor per-rail detail (0xC12EB19E/0xF40238EF) + NVML board draw/limit",
       "nvapi_id": "0xF40238EF",
-      "sanity": "Detailed per-rail PowerMonitor view split from get-status: supported flag + reason when unavailable, per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML power_draw_w, full detail rows (raw offsets/confidence/contributes_to_total), and confidence legend. Ambiguous or zero-mW rails are excluded from the sum; power_rails_sum_mismatch is emitted only at draw >=10 W (>50% over), idle (<10 W) excess goes to power_rails_sum_low_draw_note; watts are exact f64 mW/1000 values (no f32 rounding noise).",
-      "notes": "Added as the 63rd probe after the 621.40 adversarial follow-ups (get-power-rails split from get-status compact rails summary). Live Windows 621.47 RTX 4060 Laptop: supported:true, power_draw_w 1.861 W, power_limit_w 55 W, power_rails_sum_w 5.911 W, 9 detail rows, 5 nonzero rail keys, power_rails_sum_low_draw_note at idle. Unsupported path returns supported:false + reason with an empty detail array and legend.",
+      "sanity": "Detailed per-rail PowerMonitor view split from get-status: supported flag + reason when unavailable, per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML power_draw_w, full detail rows (raw offsets/confidence/contributes_to_total/is_total_channel), and confidence legend. Fixed 12-byte per-channel slot decode (0x08 + 12*bit) elects only the driver-declared total channel (total_gpu_channel_idx, fallback InputTotalBoard/InputTotalBoard2) as is_total_channel=true, so only that channel contributes to power_rails_sum_w; component/aggregate/input/output rails stay detail-only and ambiguous rails are excluded. Legacy heuristic outputs without is_total_channel still require Measured/Inferred trusted readings. A mismatch note is emitted only if even the total-channel sum exceeds NVML draw by >50% at draw >=10 W; idle (<10 W) excess goes to power_rails_sum_low_draw_note; watts are exact f64 mW/1000 values.",
+      "notes": "Fixed power-rail double counting: shared full-board offsets are no longer attributed/summed across inferred component channels; only the declared total channel enters power_rails_sum_w, and detail rows expose is_total_channel/contributes_to_total for auditability. Unsupported path returns supported:false + reason with empty detail and legend; self-disclosed mismatch remains a diagnostic warning.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
@@ -538,14 +600,18 @@
       "mode": "read-only",
       "nvapi_api": "ClientPowerPoliciesGetInfo/GetStatus + TGP range",
       "nvapi_id": "0x34206D86 / 0x70916171 / 0x67F31384",
-      "sanity": "--nvapi: public TDP percent range + private TGP watt range. GB10: all TDP percent fields null; tgp_range policy_index 2 min 0 / default 5001 / max 5001 W sentinel; nvidia-smi power limits N/A.",
-      "notes": "Audit WRONG-VALUE (sentinel range, null percents).",
+      "sanity": "--nvapi: public TDP percent range (ClientPowerPolicies) + private TGP watt range. GB10: all TDP percent fields null with public_tdp_percent_note; tgp_range policy_index 2 min 0 / default 5001 / max 5001 W sentinel; nvidia-smi power limits N/A. Live Turing 620.70.10 RTX 2080 Ti: min_tdp_percent=38, default_tdp_percent=100, max_tdp_percent=123 (public_tdp_percent_supported=true); tgp_range policy_index=2 source=driver_active min_watt=100, default_watt=260, max_watt=320, unbounded=false (no sentinel). --nvml backend returns source/min_watt/current_watt/max_watt.",
+      "notes": "Audit WRONG-VALUE on GB10 (sentinel range, null percents). Added public_tdp_percent_supported/note + tgp_range_note/error schema fields; Turing 620.70.10 live percent range and 100/260/320 W TGP range are coherent with NVML 260 W limit.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "min_tdp_percent",
         "default_tdp_percent",
         "max_tdp_percent",
-        "tgp_range"
+        "public_tdp_percent_supported",
+        "public_tdp_percent_note",
+        "tgp_range",
+        "tgp_range_note",
+        "tgp_range_error"
       ]
     },
     {
@@ -656,13 +722,14 @@
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_PerfPstatesGetInfoPrivate V4",
-      "nvapi_id": "0x7B30AE0D",
-      "sanity": "PerfPstatesGetInfoPrivate V4. V4 layout/offset decode fixed; default all-domain read returns available domains and records absent/unsupported domains in missing_domains (e.g. Turing host domain 1 absent) instead of rejecting the whole table; an explicit single-domain unsupported request still reports supported:false with reason. Genuine driver errors for all queried domains propagate as CLI errors.",
-      "notes": "Fixed (WT): V4 indexed-record layout + missing_domains tolerance; Windows 621.01 live OK.",
+      "nvapi_id": "0x7B30AE0D; 0x9962C97C",
+      "sanity": "PerfPstatesGetInfoPrivate V4 (0x7B30AE0D) + ClientPStateLimitStatus (0x9962C97C). V4 layout/offset decode fixed; default all-domain read returns available domains and records absent/unsupported domains in missing_domains (e.g. Turing host domain 1 absent) instead of rejecting the whole table; an explicit single-domain unsupported request still reports supported:false with reason. Lock classification filters ClientPStateLimitStatus entries to verified lock types 0x1A/0x7B/0x7E; non-lock rows such as Turing 620.70.10 type 0x54 {pstate:0} are ignored under lock_entries (locked=false) and no longer produce a phantom P0 lock. Genuine driver errors for all queried domains propagate as CLI errors.",
+      "notes": "Fixed (WT): V4 indexed-record layout + missing_domains tolerance; Windows 621.01 live OK. Fixed: pstate lock false positive from unfiltered type 0x54; lock_entries now exposes raw {type,type_hex,pstate,locked} diagnostics while locked_pstates contains only verified lock types. Live Turing 620.70.10: locked_pstates=[], lock_entries=[{type:0x54,pstate:0,locked:false}].",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
         "locked_pstates",
+        "lock_entries",
         "pstates",
         "missing_domains"
       ]
@@ -677,8 +744,8 @@
       "mode": "read-only",
       "nvapi_api": "TopRels GetInfo 0xE826E4F0 / GetControl 0xCBFF71D0",
       "nvapi_id": "0xE826E4F0 / 0xCBFF71D0",
-      "sanity": "TopRels GetInfo/GetControl. GB10: 7 relations matching mask 0x7f, live ratios on rows 3-6, seed mask derived from GetInfo (no 0xFF superset), control ratio row ~0.8999, non-carrier rows tiny. Windows 621.40 RTX 4060 Laptop (Ada): GetInfo returns 11 relation records (indices 0..10) whose payloads are all 0 and whose GetControl dwords are 0 (no ratio carrier); control is reported supported:false with the no-ratio-carrier note (not an 'empty relation table'). Pascal/Turing control return -103; Ampere/Ada -1 live.",
-      "notes": "Fixed (WT): seed mask derived from GetInfo; Windows 621.40 Ada 11 zero-payload records classified as no ratio carrier.",
+      "sanity": "TopRels GetInfo/GetControl. GB10: 7 relations matching mask 0x7f, live ratios on rows 3-6, seed mask derived from GetInfo (no 0xFF superset), control ratio row ~0.8999, non-carrier rows tiny. Windows 621.40 RTX 4060 Laptop (Ada): GetInfo returns 11 relation records (indices 0..10) whose payloads are all 0 and whose GetControl dwords are 0 (no ratio carrier); control is reported supported:false with the no-ratio-carrier note (not an 'empty relation table'). Live Turing 620.70.10 RTX 2080 Ti: TopRels GetInfo returns rc0 with count 0 / zero mask (empty table), relations is always emitted as [] and control is supported:false with the empty-table note (control read skipped); populated-table Pascal/Turing control paths return -103, Ampere/Ada -1 live.",
+      "notes": "Fixed (WT): seed mask derived from GetInfo; Windows 621.40 Ada 11 zero-payload records classified as no ratio carrier. Fixed schema: relations array is always emitted (empty on Turing empty GetInfo table) and catalog distinguishes empty-table (rc0 count 0, control skipped) from -103 control refusal.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "relations",
@@ -710,8 +777,8 @@
       "mode": "read-only",
       "nvapi_api": "Public VFP GetInfo 0x507B4B59 / GetStatus 0x21537AD4",
       "nvapi_id": "0x507B4B59 / 0x21537AD4",
-      "sanity": "GB10: 127 graphics points all fixed, default==freq, delta 0, memory segment count 0; matches private GPC +0x24 curve point-for-point; --indexed always true. Live range is clock/P-state dynamic: reference 140426 read 208-2619 MHz / 450-1240 mV; verify run read 208-2652 MHz / 450-1240 mV.",
-      "notes": "Audit OK; live range drifts with clock state (structure verified).",
+      "sanity": "Public VFP GetInfo 0x507B4B59 / GetStatus 0x21537AD4 (V3 stamp 0x35B0C accepted, raw 0x15B0C rejected -9). GB10: 127 graphics points all fixed, default==freq, delta 0, memory segment count 0; matches private GPC +0x24 curve point-for-point; --indexed always true. Live range is clock/P-state dynamic: reference 140426 read 208-2619 MHz / 450-1240 mV; verify run read 208-2652 MHz / 450-1240 mV. Turing 620.70.10 RTX 2080 Ti: point_default empty, overclocked=current ranges, 133 rows; --infer-missing-field fills missing graphics defaults from the private Turing stock table (405..1980 MHz) instead of current-delta (live current 465..2040 MHz, +60 MHz bias fixed).",
+      "notes": "Audit OK; live range drifts with clock state (structure verified). Fixed Turing public VFP default inference: missing point_default graphics values are filled from private VF default per absolute index (stock 405..1980 MHz), never overwriting present defaults; regression fixture turing-2080ti-vfp.json.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "domain",
@@ -731,8 +798,8 @@
       "mode": "read-only",
       "nvapi_api": "Private VFP GetInfo 0x8895B510 / GetStatus 0x7FEE9032",
       "nvapi_id": "0x8895B510 / 0x7FEE9032",
-      "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340). Some tables (e.g. Turing/RTX 2070) legitimately lack a sys segment: --domain sys returns empty points/segments with available_domains + domain_note instead of an error.",
-      "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity. Empty --domain sys on Turing is legitimate (available_domains/domain_note explain); not suspicious.",
+      "sanity": "WT GB10: 508 points, 4x127 segments (gpc/xbar/msd/sys), 508/508 freq_default_mhz nonzero and repeatable in-run; GPC matches public 127/127; --domain sys resolves to sys 381..507. Live defaults are clock/P-state dynamic: reruns observed gpc 208-2652, xbar 656-2327, msd 598-2366, sys 104-2119 MHz, while reference 140426 and a later full-audit rerun read xbar max 2301 / msd max 2340 (earlier handoff 2619/2301/2340). Some tables (e.g. Turing/RTX 2070) legitimately lack a sys segment: --domain sys returns empty points/segments with available_domains + domain_note instead of an error. Turing 620.70.10 RTX 2080 Ti: 138 rows; pstate-bin type3 mem/disp records expose bin-specific ext slot 0 under pstate_bin_ext (mem = PCIe gen mode 1/2/3, disp = Hub frequency MHz) while curve records keep domain_currents; ext slot 0 is no longer misread as a domain current/marker and ext1 on GPC is not claimed as SYS fabric.",
+      "notes": "Fixed (WT): defaults derived safely from +0x24/public VFP; sys->msd mapping fixed. Dynamic range snapshot noted in sanity. Empty --domain sys on Turing is legitimate (available_domains/domain_note explain). Fixed VF ext semantics: pstate_bin_ext preserved as dedicated bin field; fabric_relations fails closed on populated unmodeled owners (Turing GPC ext slots report unknown relation instead of table_available=true with empty edges).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "bank",
@@ -954,14 +1021,12 @@
       "mode": "read-only",
       "nvapi_api": "FanCoolerGetInfo 0x65CE5BFC / GetControl 0xCF86B990 / Status 0x3CC2D181; NVML num_fans",
       "nvapi_id": "0x65CE5BFC / 0xCF86B990 / 0x3CC2D181",
-      "sanity": "--nvapi: GB10 fanless rc1 NVAPI_NOT_SUPPORTED (-104). --nvml: successful fanless/passive count 0 (GB10/H100) returns rc0 count 0 with explanatory note, not ERROR; NVML num_fans NotSupported/symbol-missing returns structured supported:false -> UNSUPPORTED. Auto falls back NVML with warning and drops -104.",
-      "notes": "Audit SUSPICIOUS (inconsistent surfaces; fanless SoC/server cards). NVML fanless count=0 success is preserved as OK with note; unsupported NVML root status surfaces as structured refusal.",
+      "sanity": "--nvapi private FanCoolerGetInfo/GetControl/GetStatus path: per-cooler current_level_percent comes from private status dword20 Q16.16 (exact raw*100/65536, clamped) and matches public ClientFanCoolersGetStatus/NVML fan speed; current_pwm_percent comes from status dword24 Q16.16 PWM duty (distinct value; live Turing 620.70.10 current_level 40/40% vs PWM 31/32%, public_level_percent 41/41%); public_level_percent preserves the public level integer percent. --nvml: successful fanless/passive count 0 (GB10/H100) returns rc0 count 0 with explanatory note, not ERROR; NVML num_fans NotSupported/symbol-missing returns structured supported:false -> UNSUPPORTED. Auto falls back NVML with warning and drops -104.",
+      "notes": "Audit SUSPICIOUS (inconsistent surfaces; fanless SoC/server cards). Fixed: get-fan-info separates private fan-speed level from PWM duty and exposes public level for cross-check instead of surfacing only dword24 31/32% against NVML 41%. NVML fanless count=0 success is preserved as OK with note; unsupported NVML root status surfaces as structured refusal. Live Turing 620.70.10: current_level_percent 40/40, current_pwm_percent 31/32, public_level_percent 41/41, matching NVML fan speed 41%.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "count",
-        "current_percent",
-        "max_percent",
-        "min_percent",
+        "percent_semantics",
         "coolers"
       ]
     },
@@ -975,8 +1040,8 @@
       "mode": "read-only",
       "nvapi_api": "NVML nvmlDeviceGetNumFans",
       "nvapi_id": null,
-      "sanity": "Variant: NVML backend. Successful fanless/passive count 0 (GB10/H100) rc0 with note vs NVAPI -104; NVML num_fans NotSupported/symbol-missing/InvalidArg or other root errors are preserved instead of a generic failure, yielding structured supported:false (UNSUPPORTED) vs ERROR.",
-      "notes": "Variant of get-fan-info: NVML backend comparison; root NVML errors and fanless count=0 semantics preserved.",
+      "sanity": "Variant: NVML backend. Successful fanless/passive count 0 (GB10/H100) rc0 with note vs NVAPI -104; NVML num_fans NotSupported/symbol-missing/InvalidArg or other root errors are preserved instead of a generic failure, yielding structured supported:false (UNSUPPORTED) vs ERROR. Live Turing 620.70.10: count=2, min_percent=41, max_percent=100, current_percent=41 (matches public cooler level and private current_level_percent, not private PWM duty).",
+      "notes": "Variant of get-fan-info: NVML backend comparison; root NVML errors and fanless count=0 semantics preserved; live Turing matches the public/private level field, not private PWM duty.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "count",
@@ -995,11 +1060,12 @@
       "mode": "read-only",
       "nvapi_api": "ClientFanPoliciesGetInfo",
       "nvapi_id": "0x52B76D12",
-      "sanity": "GB10: supported:true layout v2 with 72-byte all-zero raw and empty entries (no validity/zero check) while GetControl is -104.",
-      "notes": "Audit SUSPICIOUS (zero raw block reported supported).",
+      "sanity": "ClientFanPoliciesGetInfo 0x52B76D12. V2 0x2004C: live GB10 all-zero 72-byte payload now degrades to supported:false with reason (not a supported empty table). V1 0x1003C legacy layout: decoded entries plus the full 60-byte V1 wire buffer preserved as raw hex (previously empty). Live Turing 620.70.10: V2 refused -104, V1 answers layout=\"v1\", supported=true, entries=2 ({active:true,flags:0},{active:false,flags:2}), raw length 120 hex chars (60 bytes), no curve points in V1.",
+      "notes": "Fixed: V1 raw wire bytes preserved; V2 all-zero is structured unsupported with reason. Audit Turing 620.70.10 OK with layout v1 + 2 entries + raw 60-byte hex.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
+        "reason",
         "layout",
         "raw",
         "entries"
@@ -1032,13 +1098,19 @@
       "mode": "read-only",
       "nvapi_api": "GetPstates20 baseVoltages (Core)",
       "nvapi_id": "0x6FF81213",
-      "sanity": "GB10/Windows 621.40 Ada: rc1 accurate refusal — P0/P8 Core baseVoltage entries absent; --pstate P2 reports pstate not found. Reason text is platform-neutral.",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate); Windows 621.40 Ada also has no P0 Core baseVoltage entry.",
+      "sanity": "GetPstates20 baseVoltages (Core). GB10/Windows 621.40 Ada/Turing 620.70.10: an empty baseVoltages table is a clean capability refusal — rc0 {supported:false,pstate,reason} (no longer rc1 ERROR); --pstate P2 missing stays an explicit error. Present Core entry outputs supported:true + voltage_domain/editable/voltage_uv/delta_uv/min_delta_uv/max_delta_uv.",
+      "notes": "Fixed: empty Pstates20 baseVoltages returns structured supported:false rc0 matching get-legacy-gpc-rail-volt-range; Turing 620.70.10 P0 live supported:false with reason. Catalog fields refreshed to current output keys.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
+        "supported",
         "pstate",
-        "overvolt_uv",
-        "entries"
+        "reason",
+        "voltage_domain",
+        "editable",
+        "voltage_uv",
+        "delta_uv",
+        "min_delta_uv",
+        "max_delta_uv"
       ]
     },
     {
@@ -1150,13 +1222,14 @@
       "mode": "read-only",
       "nvapi_api": "NVML nvmlDeviceGetAutoBoostedClocksEnabled",
       "nvapi_id": null,
-      "sanity": "NVML-only (--nvapi rejected rc=2). NVML NotSupported/FunctionNotFound/symbol-missing/InvalidArg is preserved as a structured supported:false refusal with root error -> UNSUPPORTED (GB10/unsupported GPUs); other NVML failures remain ERROR.",
-      "notes": "Fixed: root NVML unsupported status surfaced as structured refusal (GB10 etc.) instead of generic error.",
+      "sanity": "NVML-only (--nvapi rejected rc=2). NVML NotSupported/FunctionNotFound/symbol-missing/InvalidArg is preserved as a structured supported:false refusal with root error -> UNSUPPORTED (GB10/Turing/unsupported GPUs); other NVML failures remain ERROR. Success path now emits supported:true with enabled/default_enabled.",
+      "notes": "Fixed: root NVML unsupported status surfaced as structured refusal instead of generic error; success path adds supported:true. Live Turing 620.70.10: UNSUPPORTED {supported:false, reason:...} (NVML NotSupported).",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "enabled",
         "supported",
-        "status"
+        "enabled",
+        "default_enabled",
+        "reason"
       ]
     },
     {
@@ -1171,13 +1244,14 @@
       "mode": "read-only",
       "nvapi_api": "NVML nvmlDeviceGetAPIRestriction",
       "nvapi_id": null,
-      "sanity": "NVML-only; positional <API> required: app-clocks | auto-boost. NVML NotSupported/FunctionNotFound/symbol-missing/InvalidArg returns structured supported:false with root status -> UNSUPPORTED; other errors remain ERROR; --nvapi rejected rc=2.",
-      "notes": "Fixed: root NVML unsupported status surfaced as structured refusal (GB10 etc.) instead of generic error.",
+      "sanity": "NVML-only; positional <API> required: app-clocks | auto-boost. NVML NotSupported/FunctionNotFound/symbol-missing/InvalidArg returns structured supported:false with root status -> UNSUPPORTED; other errors remain ERROR; --nvapi rejected rc=2. Success path now emits supported:true with api/restricted.",
+      "notes": "Fixed: root NVML unsupported status surfaced as structured refusal instead of generic error; success path adds supported:true. Live Turing 620.70.10: UNSUPPORTED structured refusal.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
+        "api",
         "restricted",
-        "api"
+        "reason"
       ]
     },
     {
@@ -1190,14 +1264,16 @@
       "mode": "read-only",
       "nvapi_api": "PerfClientLimitsGetStatus V2 0x2030C",
       "nvapi_id": "0xE440B867",
-      "sanity": "GB10/Windows 621.40: 7 entries id 0..6, mode 0, value 0, unlocked; success now reports supported:true (previously absent), and refusals report supported:false with raw status_code/status_name instead of collapsing -9/-1/-104 into None; handler 0x18028DBC0.",
-      "notes": "Fixed (WT): structured success/refusal status.",
+      "sanity": "PerfClientLimitsGetStatus V2 0x2030C. GB10/Windows 621.40/Turing 620.70.10: 7 entries id 0..6, mode 0, value 0, unlocked; success reports supported:true plus hint, refusal reports supported:false with raw status_code/status_name instead of collapsing -9/-1/-104 into None; annotate_last_error may add last_error when the shared ledger has a status. Handler 0x18028DBC0.",
+      "notes": "Fixed (WT): structured success/refusal status. Catalog fields updated: hint added to success; status_code/status_name are refusal-only fields (null/absent on success); live Turing 620.70.10 success shape documented.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "entries",
         "supported",
+        "hint",
         "status_code",
-        "status_name"
+        "status_name",
+        "last_error"
       ]
     },
     {
@@ -1209,15 +1285,18 @@
       "needs_gpu": true,
       "mode": "read-only",
       "nvapi_api": "NvAPI_DRS_CreateSession + DRS family",
-      "nvapi_id": "0x0694D52E",
-      "sanity": "All 8 DRS IDs QI NULL on Linux 620 and 580 -> NVAPI_NO_IMPLEMENTATION (-3) (expected degraded/newer-surface gap, classified UNSUPPORTED). Windows 621.40: GetSetting handler 0x1803C6060 blacklists legacy setting 0x10834FEE (table index 96 flag 1) returning -160 NVAPI_SETTING_NOT_FOUND; output now preserves raw status_code/status_name with supported:false plus a note; allowed replacement 0x1057EB71 (index 94 flag 0) is unproved and unused.",
-      "notes": "Fixed (WT): raw DRS refusal status exposed instead of collapsing to supported:false; Windows 621.40 live UNSUPPORTED with status_code -160.",
+      "nvapi_id": "0x0694D52E (DRS_CreateSession); setting 0x10834FEE (blocked on Windows 621.40); alternative 0x1057EB71 (unproved)",
+      "sanity": "All 8 DRS IDs QI NULL on Linux 620 and 580 -> NVAPI_NO_IMPLEMENTATION (-3) (expected degraded/newer-surface gap, classified UNSUPPORTED; the CLI error envelope has no selected fields). Windows 621.40: GetSetting handler 0x1803C6060 blacklists legacy setting 0x10834FEE (table index 96 flag 1) returning -160 NVAPI_SETTING_NOT_FOUND; structured output preserves raw status_code/status_name with supported:false plus a note; allowed replacement 0x1057EB71 (index 94 flag 0) is unproved and unused.",
+      "notes": "Fixed (WT): raw DRS refusal status exposed instead of collapsing to supported:false; Windows 621.40 live UNSUPPORTED with status_code -160. Catalog nvapi_id corrected to distinguish DRS_CreateSession 0x0694D52E from setting 0x10834FEE; Linux error-envelope path documented.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "fps",
         "supported",
         "status_code",
-        "status_name"
+        "status_name",
+        "fps",
+        "drs_setting_id",
+        "unset",
+        "note"
       ]
     },
     {
@@ -1230,18 +1309,22 @@
       "mode": "read-only",
       "nvapi_api": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C; GetPerfDecreaseInfo 0x7F7F4600",
       "nvapi_id": "0x409D9841 / 0x3D358A0C / 0x7F7F4600",
-      "sanity": "GB10: decrease_reasons bits 0 fabricated because GetPerfDecreaseInfo is QI NULL (doctor missing); active_raw 1 rendered power-limit while nvidia-smi shows active 0x400 Reliability; limits 4; timers[1]/[2] frozen.",
-      "notes": "Audit SUSPICIOUS (fabricated decrease bits / flag mapping).",
+      "sanity": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C / GetPerfDecreaseInfo 0x7F7F4600. GB10: GetPerfDecreaseInfo is QI NULL -> decrease_reasons=null + decrease_reasons_available=false instead of fabricated bits; active_raw/limits_note/active_note explain unresolved raw masks. Live Turing 620.70.10: supported_raw=63, supported=[power-limit/thermal-limit/voltage-rel-limit/voltage-op-limit/no-load-limit/unknown-32], active=null active_raw=15, decrease_reasons=null decrease_reasons_available=false, timer_ns/policy_timers_ns populated; limit_flags/limit_flags_raw are live-state dependent (observed raw=4 voltage-rel-limit and raw=16 no-load-limit across runs); sanity rule stays null-safe.",
+      "notes": "Fixed: decrease_reasons unavailable is explicit (null + availability flag) rather than fabricated bits; raw mask/notes fields exposed. Catalog fields refreshed to current output shape; Turing 620.70.10 live active=null/active_raw=15/decrease_reasons=null and dynamic limit_flags documented.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "supported_raw",
         "supported",
+        "supported_raw",
+        "limit_flags",
+        "limit_flags_raw",
+        "limits_note",
         "active",
         "active_raw",
-        "limit_flags",
-        "decrease_reasons",
+        "active_note",
         "timer_ns",
-        "policy_timers_ns"
+        "policy_timers_ns",
+        "decrease_reasons",
+        "decrease_reasons_available"
       ]
     },
     {
@@ -1254,13 +1337,15 @@
       "mode": "read-only",
       "nvapi_api": "NvAPI_GPU_GetPMGRVoltageRequestArbiterValues",
       "nvapi_id": "0x717648FD",
-      "sanity": "GB10: rc0 supported:false status_code -104 NotSupported (v1 0x10024 and v2 0x20030 both -104; bad version -9).",
-      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate refusal).",
+      "sanity": "GB10: rc0 supported:false status_code -104 NotSupported (v1 0x10024 and v2 0x20030 both -104; bad version -9). Live Turing 620.70.10: same structured refusal supported:false status_code -104 NotSupported (plus last_error when ledger populated). Success shape is {values:[...]} without a supported key.",
+      "notes": "Audit UNAVAILABLE-ON-GB10 (accurate refusal); catalog fields updated to cover values success shape and last_error diagnostic.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
+        "supported",
         "status_code",
         "status_name",
-        "supported"
+        "values",
+        "last_error"
       ]
     },
     {
@@ -1303,13 +1388,20 @@
       "mode": "read-only",
       "nvapi_api": "profile store show",
       "nvapi_id": null,
-      "sanity": "Read-only show for slot 'daily'. On clean host returns clear missing-slot error (runner maps to EMPTY); audit verified canonical JSON with synthetic fixture.",
-      "notes": "Audit OK (with fixture); requires live identity.",
+      "sanity": "Read-only show for slot 'daily'. On a clean host the missing-slot error (no profile named ...) is mapped to EMPTY by the profile-absent classifier — expected, not ERROR/SUSPICIOUS. Non-empty output is the serialized ProfileDoc (schema_version, kind, name, created_utc, updated_utc, optional note/gpu/domains/baseline/validation); catalog fields list the real ProfileDoc top-level schema (previously stale profile/slot/domains keys).",
+      "notes": "Audit EMPTY on clean host is expected (no saved profile); synthetic fixture verifies canonical ProfileDoc JSON. Fields refreshed to actual ProfileDoc schema.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "profile",
-        "slot",
-        "domains"
+        "schema_version",
+        "kind",
+        "name",
+        "created_utc",
+        "updated_utc",
+        "note",
+        "gpu",
+        "domains",
+        "baseline",
+        "validation"
       ]
     },
     {
@@ -1324,13 +1416,11 @@
       "mode": "read-only",
       "nvapi_api": "profile diff vs live settings",
       "nvapi_id": null,
-      "sanity": "Read-only diff vs live settings for slot 'daily'. Audit: power/fan/volt_rails/locked_clocks/vfp_locks comparisons are vacuous/in-sync when recorded; only some domains compare live.",
-      "notes": "Audit SUSPICIOUS (partial live comparison).",
+      "sanity": "Read-only diff vs live settings for slot 'daily'. Clean host missing-slot error maps to EMPTY (expected). Non-empty output is {profile:\"<name>\", domains:[{domain,status:\"in-sync\"|\"drift\",detail}, ...]}; catalog fields refreshed to actual shape (previously stale slot/in_sync/diff keys). Some domains are recorded-intent-only (power, volt_rails, fan) while clock offsets/public VF/thermal/ClkDomains/private VF/TopRels compare live where available.",
+      "notes": "Audit EMPTY on clean host is expected; non-empty partial live comparison (recorded-intent-only domains) remains documented. Fields refreshed to actual profile_diff_value schema.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
-        "slot",
-        "in_sync",
-        "diff",
+        "profile",
         "domains"
       ]
     }
