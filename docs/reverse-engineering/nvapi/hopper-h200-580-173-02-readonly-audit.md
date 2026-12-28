@@ -1,14 +1,14 @@
 # H200 / GH100 read-only NVAPI audit and adaptation (Linux 580.173.02)
 
 Status: **read-only live audit on an H200 SXM host plus branch adaptation;
-the later formal read-only execution attempt was blocked at preflight by a
-live GPU fault on card 0 (Reset Required) and uncorrected DRAM counters on
-card 1**. Only the earlier documented public NVAPI getters, NVML queries,
-`doctor` QI checks, and the ignored safe identity test were run. No counter
-MEASURE, FreqsEnum, direct MEASURE, raw RM ioctl, private handler, setter,
-VBIOS override/payload write, `--force`, or `NVOC_*` opt-in was used. See
-"Live execution attempt blocked by host GPU fault" and "Blocked pending host
-recovery" below.
+card 0 remains blocked by a live GPU fault (Reset Required), so the operator
+ran a GPU 1-only trial of 57 catalog read-only probes (2 direct-measure
+probes excluded) with per-probe health checks**. The earlier documented
+public NVAPI getters, NVML queries, `doctor` QI checks, and ignored safe
+identity test remain valid. No counter MEASURE, FreqsEnum, direct MEASURE,
+raw RM ioctl, setter, VBIOS override/payload write, `--force`, or `NVOC_*`
+opt-in was used. See the blocked-preflight, GPU 1-only trial, and recovery
+sections below.
 
 ## Host and hardware
 
@@ -51,6 +51,50 @@ DRAM error counters, the approved probe battery was stopped before any NVAPI
 catalog probe; no direct measure, VBIOS write, reset, or `NVOC_*` opt-in was
 attempted. Re-run only after root/host maintenance resets card 0 and both
 cards report `gpu_recovery_action=None` with a clean kernel-log baseline.
+
+## GPU 1-only read-only probe trial (2026-12-28 20:20 CST)
+
+After the administrator approved a read-only experiment, a recheck still
+showed card 0 = `Reset` (host uptime unchanged since 2026-12-15; no reset) and
+card 1 = `None` with unchanged ECC counters (`volatile uncorrectable DRAM 3`,
+`aggregate 46`). The trial targeted only GPU 1 (`-g 0x3800`); it skipped the
+two direct-measure probes (`vfp.get-private-freq-domain-status`,
+`vfp.freq-domain-status-domain0`) and all VBIOS/write paths. Every probe ran
+with a clean environment and was bracketed by `nvidia-smi` health checks plus
+a read-only kernel-log Xid diff (local Docker mount, no GPU access).
+
+- **57/57 selected probes completed** (no timeout, no abort): 48 returned
+  rc 0; 9 returned structured/expected errors (`get-vbios` no option-ROM,
+  `get-vbios-override` Windows-only, display/EDID/I2C/DRM
+  `NoImplementation`, missing `daily` profile).
+- **No health or kernel-log change**: final health was still card 0
+  `Reset,24,0,0` / card 1 `None,0,3,46`; the three pre-existing card-0 Xid
+  lines (43, 62, 154) were unchanged. No direct measure or VBIOS write ran.
+- **Identity/ECC**: `get-info` reported `GH100:161`, `GH100GL-A`, 6016-bit
+  HBM (`NVML` HBM3, 16896 shader cores, 8 shader pipes), NVML UUID
+  `GPU-b58b...`; `get-rm-info` via NVML `/dev/nvidia1` reported HBM3, 6016-bit,
+  60 MiB L2. NVAPI `get-status` ECC reports zeros while NVML reports the 3
+  volatile uncorrectable DRAM errors; this mismatch needs follow-up.
+- **Clock/power/thermal**: P0 345..1980 MHz core / 3201 MHz mem; P2
+  345..1980 / 2201 MHz. Private Pstates20 stamp 81044 parsed (2 P-states,
+  7 clocks); pstate-lock reports missing `host` domain. Public power limit
+  range 200..700 W (default 700 W), active ceiling readback 500 W, request
+  700 W; 14 thermal channels (`0x3FFF`), GPU ~49.4 C / hotspot 58.75 C /
+  memory 47.96 C, limits 87/102/95 C, 0 fans (passive). Voltage rail mask
+  `0x3`, P0 current 670/845 mV, walls 1000 mV, VRM range 400..1300 mV.
+  VFE tables read completely (20 vars / 347 equations, all four tables);
+  no VFE setter was called.
+- **VFP anomaly found**: `get-private-vftable` is coherent (gpc/xbar
+  127 points each, 450..1240 mV, 210..2100 MHz; mem 2 bins 2201/3201 MHz,
+  695/845 mV; fabric relations sys/msd/host), and
+  `get-private-freq-domain-info` exposes mask `0x7F` with 7 records (types
+  10/2). In contrast, `get-public-vftable` returns malformed points on
+  H200/580 (129 fixed points, frequencies 608174..4294896518 kHz, memory
+  voltage 11.8 V, all default 0), and `get-info.vfp_limits` derives inverted
+  ranges from that curve (`Graphics min 608174 / max -70778`). Treat the
+  public VFP/get-info VFP-derived limits as untrusted on H200 until the
+  Hopper public VFP layout is RE'd; the private VFP/rail paths are the
+  coherent reads.
 
 ## Safe live results
 
@@ -196,9 +240,9 @@ Key hazards found before running anything else:
    further GPU probing. Card 1 (`0000:38:00.0`) also has volatile/aggregate
    uncorrectable DRAM ECC counters. Do not run probes until both cards report
    `gpu_recovery_action=None` and the kernel log baseline is clean.
-2. Full `get-info` / `clock` / `vfp` / thermal / ECC / private-handler probes
-   remain unexecuted; run only after a healthy baseline and with an active Xid
-   guard.
+2. GPU 1-only read-only trial completed 57 catalog probes (above); card 0
+   probes remain unexecuted pending a privileged reset. The two direct-measure
+   probes remain excluded, and no probe ran on card 0.
 3. Direct one-call MEASURE (`0x527FC458`, RM `0x20809006`) was explicitly
    excluded from the approved execution scope; counter MEASURE
    (`0xFB8F61EC`) and FreqsEnum (`0x40BDDB36`) remain blocked and must stay
