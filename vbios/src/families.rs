@@ -7,13 +7,16 @@
 pub const SOURCE: &str =
     "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/615.71.09/README.md";
 
-/// 架构族。`Excluded` = Hopper/数据中心 Blackwell 等明确排除项。
+/// 架构族。`Excluded` = 数据中心 Blackwell 等明确排除项；
+/// `ExcludedHopper` = Hopper/GH100 服务器卡（明确排除，但保留 96. 版本前缀
+/// 作相干性旁证——live H200 为 96.00.cf.00.02）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Turing,
     Ampere,
     Ada,
     BlackwellGb20x,
+    ExcludedHopper,
     Excluded,
 }
 
@@ -25,6 +28,7 @@ impl Family {
             Family::Ampere => Some("94."),
             Family::Ada => Some("95."),
             Family::BlackwellGb20x => Some("98."),
+            Family::ExcludedHopper => Some("96."),
             Family::Excluded => None,
         }
     }
@@ -35,13 +39,14 @@ impl Family {
             Family::Ampere => "ampere",
             Family::Ada => "ada",
             Family::BlackwellGb20x => "blackwell-gb20x",
+            Family::ExcludedHopper => "excluded-hopper",
             Family::Excluded => "excluded",
         }
     }
 
-    /// loader/装载口径的 in-scope 族（vix SCOPE；Excluded 恒 false）。
+    /// loader/装载口径的 in-scope 族（vix SCOPE；Excluded* 恒 false）。
     pub fn in_scope(self) -> bool {
-        !matches!(self, Family::Excluded)
+        !matches!(self, Family::ExcludedHopper | Family::Excluded)
     }
 }
 
@@ -591,72 +596,72 @@ pub const DEVICES: &[DeviceEntry] = &[
     },
     DeviceEntry {
         id: 0x230E,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H20 NVL16",
     },
     DeviceEntry {
         id: 0x2321,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H100 NVL",
     },
     DeviceEntry {
         id: 0x2322,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H800 PCIe",
     },
     DeviceEntry {
         id: 0x2324,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H800",
     },
     DeviceEntry {
         id: 0x2329,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H20",
     },
     DeviceEntry {
         id: 0x232C,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H20-3e",
     },
     DeviceEntry {
         id: 0x2330,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H100 80GB HBM3",
     },
     DeviceEntry {
         id: 0x2331,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H100 PCIe",
     },
     DeviceEntry {
         id: 0x2335,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H200",
     },
     DeviceEntry {
         id: 0x2339,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H100",
     },
     DeviceEntry {
         id: 0x233A,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H800 NVL",
     },
     DeviceEntry {
         id: 0x233B,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA H200 NVL",
     },
     DeviceEntry {
         id: 0x2342,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA GH200 120GB",
     },
     DeviceEntry {
         id: 0x2348,
-        family: Family::Excluded,
+        family: Family::ExcludedHopper,
         product: "NVIDIA GH200 144G HBM3e",
     },
     DeviceEntry {
@@ -1631,8 +1636,30 @@ mod tests {
     fn known_and_unknown_ids() {
         assert_eq!(device_info(0x2684).unwrap().family, Family::Ada);
         assert_eq!(device_info(0x2B85).unwrap().family, Family::BlackwellGb20x);
-        assert!(device_info(0x2329).unwrap().family == Family::Excluded); // H20
+        assert_eq!(device_info(0x2329).unwrap().family, Family::ExcludedHopper); // H20
+        assert_eq!(device_info(0x2335).unwrap().family, Family::ExcludedHopper); // H200
+        assert_eq!(device_info(0x2901).unwrap().family, Family::Excluded); // B200
         assert!(device_info(0x1234).is_none());
+    }
+
+    #[test]
+    fn hopper_excluded_family_keeps_96_prefix_and_stays_out_of_scope() {
+        // Live H200 SXM (10de:2335) reports VBIOS 96.00.cf.00.02.
+        let a = architecture(0x2335, &["96.00.cf.00.02"]);
+        assert_eq!(a.family, Some(Family::ExcludedHopper));
+        assert_eq!(a.product, "NVIDIA H200");
+        assert!(!a.in_scope);
+        assert!(a.bios_family_consistent);
+        assert_eq!(Family::ExcludedHopper.bios_version_prefix(), Some("96."));
+        assert_eq!(Family::ExcludedHopper.name(), "excluded-hopper");
+        assert!(!Family::ExcludedHopper.in_scope());
+        assert!(!architecture(0x2335, &["95.02.18.00.01"]).bios_family_consistent);
+        // Data-center Blackwell stays in the prefix-less Excluded bucket.
+        assert_eq!(
+            architecture(0x2901, &["98.02.00.00.01"]).family,
+            Some(Family::Excluded)
+        );
+        assert!(!architecture(0x2901, &["98.02.00.00.01"]).bios_family_consistent);
     }
 
     #[test]

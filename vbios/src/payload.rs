@@ -86,21 +86,28 @@ pub struct Payload {
 }
 
 /// 架构门（警告化）：GSP override 只覆盖 Turing/Ampere/Ada/GB20x——Pascal
-/// 及更早无 GSP-RM（payload 对驱动惰性）、未知 PCI ID 一并警告。
+/// 及更早无 GSP-RM（payload 对驱动惰性）、Hopper/数据中心 Blackwell 明确
+/// 排除、未知 PCI ID 一并警告。
 fn family_note(data: &[u8], device: u16) -> Option<String> {
     let versions = families::scan_bios_versions(data);
     let refs: Vec<&str> = versions.iter().map(String::as_str).collect();
     let arch = families::architecture(device, &refs);
-    if matches!(
-        arch.family,
-        Some(Family::Turing | Family::Ampere | Family::Ada | Family::BlackwellGb20x)
-    ) {
-        return None;
-    }
+    let reason = match arch.family {
+        Some(Family::Turing | Family::Ampere | Family::Ada | Family::BlackwellGb20x) => {
+            return None;
+        }
+        Some(Family::ExcludedHopper) => {
+            "Hopper/data-center GPUs are excluded from the GSP vBIOS override lane; flash is the only path"
+        }
+        Some(Family::Excluded) => {
+            "data-center Blackwell GPUs are excluded from the GSP vBIOS override lane; flash is the only path"
+        }
+        None => {
+            "Pascal and older GPUs have no GSP-RM lane (the payload is inert); flash is the only path"
+        }
+    };
     Some(format!(
-        "PCI device 10de:{device:04x} is outside the GSP override scope (family {:?}) — \
-         Pascal and older GPUs have no GSP-RM lane (the payload is inert); flash is the \
-         only path",
+        "PCI device 10de:{device:04x} is outside the GSP override scope (family {}) — {reason}",
         arch.family.map(|f| f.name()).unwrap_or("unknown")
     ))
 }

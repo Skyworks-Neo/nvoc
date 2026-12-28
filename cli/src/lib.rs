@@ -6444,7 +6444,11 @@ fn structural_sections_json(image: &[u8]) -> Value {
         });
     }
     let Some((family, inferred)) = nvoc_core::vbios::tables_v3::detect_family(image) else {
-        out["status"] = json!("pre-vliw-legacy");
+        out["status"] = json!(if arch.family.is_some() && !arch.in_scope {
+            "excluded-architecture"
+        } else {
+            "pre-vliw-legacy"
+        });
         return out;
     };
     if inferred {

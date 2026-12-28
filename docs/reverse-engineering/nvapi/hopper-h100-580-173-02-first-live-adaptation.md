@@ -3,7 +3,11 @@
 Status: static/offline preparation for the first H100 hardware run; **no live
 GPU/NVAPI/NVML probe was executed while preparing this record**. The existing
 H100 report `nvapi-compat-audit/nvapi-compat-gpu-0xf0100-20261218-153335.*`
-remains the record of the initial (selector-blocked) run.
+remains the record of the initial (selector-blocked) run; that report file is
+not present in this checkout. See
+[`hopper-h200-580-173-02-readonly-audit.md`](hopper-h200-580-173-02-readonly-audit.md)
+for the later H200 SXM read-only audit that confirmed the GH100 raw identity
+(id `0x180`, implementation `0`, revision `0xA1`) on the same driver family.
 
 ## Host and driver surface
 

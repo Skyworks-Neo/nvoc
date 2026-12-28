@@ -5822,6 +5822,17 @@ pub(super) fn exec_get_vbios(target: &GpuTarget<'_>, invocation: &Invocation) ->
     // control behind it is not implemented in GSP-RM) — the image
     // comes from pci-sysfs instead (root; the same dump channel
     // set-vbios-payload uses).
+    //
+    // On Linux read the sysfs ROM FIRST: cards without a ROM BAR (e.g. H200
+    // SXM, where /sys/bus/pci/devices/.../rom does not exist) must return the
+    // clean no-option-ROM error without first touching the private/unwrapped
+    // VBIOS metadata getters (OemInfo/MxmVersion/StatusString) and SecurityInfo.
+    #[cfg(target_os = "linux")]
+    let (image, readout_meta, linux_bdf): (Vec<u8>, Option<VbiosReadoutMeta>, Option<String>) = {
+        let (image, bdf) = crate::linux_vbios_lane::read_sysfs_vbios_image(target)?;
+        let meta = linux_vbios_readout_meta(&image);
+        (image, Some(meta), Some(bdf))
+    };
     let security_info = run(target, QueryVbiosSecurityInfo).ok().map(|r| r.output);
     let security_flags = security_info.as_ref().map(|s| s.flags);
     let oem_info = run(target, QueryVbiosOemInfo).ok().map(|r| r.output);
@@ -5890,12 +5901,6 @@ pub(super) fn exec_get_vbios(target: &GpuTarget<'_>, invocation: &Invocation) ->
     // Brief output by default (version, size, BIT location); --dump
     // prints the full structural dump (BIT token table + Fermi-model
     // raw blocks); --out <file> writes the raw image.
-    #[cfg(target_os = "linux")]
-    let (image, readout_meta, linux_bdf): (Vec<u8>, Option<VbiosReadoutMeta>, Option<String>) = {
-        let (image, bdf) = crate::linux_vbios_lane::read_sysfs_vbios_image(target)?;
-        let meta = linux_vbios_readout_meta(&image);
-        (image, Some(meta), Some(bdf))
-    };
     #[cfg(not(target_os = "linux"))]
     let (image, readout_meta, linux_bdf): (Vec<u8>, Option<VbiosReadoutMeta>, Option<String>) = {
         let readout = run(target, QueryVbiosImage)?.output;

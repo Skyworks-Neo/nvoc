@@ -541,6 +541,13 @@ impl XidGuard {
     }
 
     /// Establish the guard backend and capture baseline fault/event hits.
+    ///
+    /// A successful exit code is not enough: on hosts where the caller lacks
+    /// journal read permission (e.g. not in `systemd-journal`/`adm`),
+    /// `journalctl -k -b` can exit 0 with empty stdout and no error. Only a
+    /// non-empty kernel-log payload proves the log was actually readable, so
+    /// empty output is rejected and falls through to `dmesg` (or fails closed
+    /// with the guard-unavailable error).
     pub fn initialize(&mut self, exec: &dyn ProcessExecutor) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -555,7 +562,7 @@ impl XidGuard {
                 "cat".to_string(),
             ];
             let res = exec.run(&argv, Duration::from_secs(15), &self.scan_env);
-            if res.rc == Some(0) && !res.timed_out {
+            if res.rc == Some(0) && !res.timed_out && !res.stdout.trim().is_empty() {
                 self.backend = "journalctl".to_string();
                 self.baseline_hits = extract_xid_lines(&res.stdout);
                 return Ok(());
@@ -564,7 +571,7 @@ impl XidGuard {
         if let Some(dmesg) = &self.dmesg {
             let argv = vec![dmesg.to_string_lossy().into_owned()];
             let res = exec.run(&argv, Duration::from_secs(15), &self.scan_env);
-            if res.rc == Some(0) && !res.timed_out {
+            if res.rc == Some(0) && !res.timed_out && !res.stdout.trim().is_empty() {
                 self.backend = "dmesg".to_string();
                 self.baseline_hits = extract_xid_lines(&res.stdout);
                 return Ok(());

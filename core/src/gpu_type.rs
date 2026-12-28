@@ -140,7 +140,10 @@ pub fn detect_gpu_type(gpu_name: &str, codename: &str) -> GpuType {
     let is_tesla = combined.contains("Tesla");
     let is_server = is_tesla
         || combined.contains("H100")
+        || combined.contains("H200")
         || combined.contains("H800")
+        || combined.contains("H20")
+        || combined.contains("GH200")
         || combined.contains("A100")
         || combined.contains("A800")
         || combined.contains("B100")
@@ -1280,10 +1283,13 @@ mod tests {
             ("NVIDIA H100 80GB HBM3", ""),
             ("NVIDIA H100 NVL", ""),
             ("NVIDIA H200", ""),
+            ("NVIDIA H200 SXM 141GB", ""),
+            ("NVIDIA H200 NVL", ""),
             ("NVIDIA H800 PCIe", ""),
             ("NVIDIA H20", ""),
             ("NVIDIA GH200 480GB", ""),
             ("", "GH100"),
+            ("", "GH100GL-A"),
         ] {
             assert_eq!(
                 detect_gpu_type(name, codename),

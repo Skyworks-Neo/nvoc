@@ -1693,6 +1693,32 @@ def test_dashboard_rail_poll_labels_multi_rail_volt_line() -> None:
     scheduled[1]()
     assert app.cache.rail_volts == [("GPC", 1000.0), ("MSVDD", 655.5)]
 
+    # Hopper HBM parts (H100/H200/H800/H20/GH200 and the live GH100GL-A
+    # short name) also label the second rail MEM.
+    for codename, name in (
+        ("GH100", "NVIDIA H100"),
+        ("GH100GL-A", "NVIDIA H200"),
+        ("", "NVIDIA H200 SXM"),
+        ("", "NVIDIA H800 PCIe"),
+        ("", "NVIDIA H20"),
+        ("", "NVIDIA GH200 480GB"),
+    ):
+        app.cache.info = {"arch": "Hopper", "codename": codename, "name": name}
+        app.native.volt_rails_payload = {
+            "p0_rails": [
+                {"rail_bit": 0, "current_uV": 1_050_000},
+                {"rail_bit": 1, "current_uV": 681_250},
+            ]
+        }
+        scheduled.clear()
+        controller.on_status_loaded(0, "", {"voltage_mv": 950})
+        assert len(scheduled) == 1
+        scheduled[0]()
+        assert app.cache.rail_volts == [("GPC", 1050.0), ("MEM", 681.25)], (
+            codename,
+            name,
+        )
+
 
 def test_dashboard_rail_poll_disables_after_failures() -> None:
     """A part without the volt-rails family must not burn an escape per

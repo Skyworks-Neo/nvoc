@@ -10,7 +10,19 @@ from .base import PaneController
 # Codename tokens of HBM parts — their SECOND volt rail feeds memory, so the
 # dashboard VOLT line labels it MEM. Every other multi-rail part has the
 # second rail being the 50-series MSVDD fabric supply, labelled MSVDD.
-_HBM_CODENAME_TOKENS = ("P100", "V100", "A100", "H100", "B100", "B200", "GB200")
+_HBM_CODENAME_TOKENS = (
+    "P100",
+    "V100",
+    "A100",
+    "H100",
+    "H200",
+    "H800",
+    "H20",
+    "GH200",
+    "B100",
+    "B200",
+    "GB200",
+)
 
 
 class DashboardController(PaneController):

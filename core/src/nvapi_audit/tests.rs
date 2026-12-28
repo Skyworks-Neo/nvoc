@@ -2069,6 +2069,60 @@ fn xid_guard_initializes_scans_and_reports_errors() {
 }
 
 #[test]
+fn xid_guard_rejects_empty_journal_stdout_and_falls_back_or_fails_closed() {
+    // Non-root journalctl -k -b can exit 0 with empty stdout and no stderr
+    // (journal read permission is filtered silently). That must not be
+    // accepted as a clean baseline.
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_clone = Arc::clone(&calls);
+    let fallback_exec = FakeExecutor::new(move |argv, _env| {
+        let binary = argv.first().map(String::as_str).unwrap_or("");
+        calls_clone.lock().unwrap().push(binary.to_string());
+        if binary.ends_with("journalctl") {
+            cmd_result("   \n", 0, "")
+        } else if binary.ends_with("dmesg") {
+            cmd_result("clean dmesg\n", 0, "")
+        } else {
+            cmd_result("", 1, "unexpected")
+        }
+    });
+    let mut fallback = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        Some(PathBuf::from("/fake/dmesg")),
+        Vec::new(),
+    );
+    fallback.initialize(&fallback_exec).unwrap();
+    assert_eq!(fallback.backend, "dmesg");
+    assert!(fallback.baseline_hits.is_empty());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["/fake/journalctl", "/fake/dmesg"]
+    );
+
+    // Empty journal stdout + unreadable dmesg must fail closed, not report
+    // a clean journalctl baseline.
+    let denied_exec = FakeExecutor::new(|argv, _env| {
+        if argv[0].ends_with("journalctl") {
+            cmd_result("", 0, "")
+        } else {
+            cmd_result("", 1, "permission denied")
+        }
+    });
+    let mut denied = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        Some(PathBuf::from("/fake/dmesg")),
+        Vec::new(),
+    );
+    let err = denied.initialize(&denied_exec).unwrap_err();
+    assert!(err.contains("cannot read kernel log"), "{err}");
+    assert!(err.contains("--no-xid-check"), "{err}");
+    assert_ne!(denied.backend, "journalctl");
+    assert_ne!(denied.backend, "dmesg");
+}
+
+#[test]
 fn xid_guard_baseline_hit_dmesg_fallback_and_unavailable() {
     let baseline_exec = FakeExecutor::new(|argv, _env| {
         if argv[0].ends_with("journalctl") {

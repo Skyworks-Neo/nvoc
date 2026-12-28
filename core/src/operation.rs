@@ -2567,6 +2567,24 @@ pub struct NvapiComputeCapsReport {
     pub any_supported: bool,
 }
 
+/// Pure architecture gate for the Linux `/dev/nvidiactl` RM topology fallback
+/// used by [`QueryNvapiComputeCaps`]. Hopper/GH100, unknown architectures and
+/// unreadable ArchInfo fail closed: the RM `GR_GET_GLOBAL_SM_ORDER` lane has
+/// not been verified on Hopper (on Linux 580 `GetTotalTPCCount` is
+/// LinuxAbsent, so the fallback would always open `/dev/nvidiactl` for
+/// O_RDWR). Turing/Ampere/Ada/Blackwell keep the existing fallback.
+#[cfg(feature = "rm")]
+pub(crate) fn compute_caps_rm_fallback_allowed(arch: Option<&::nvapi::Architecture>) -> bool {
+    !matches!(
+        arch,
+        None | Some(
+            ::nvapi::Architecture::GH100(..)
+                | ::nvapi::Architecture::GH100Raw(..)
+                | ::nvapi::Architecture::Unknown { .. }
+        )
+    )
+}
+
 /// Compute/topology capability counters (GPU-Z 2.71 audit gap-fill,
 /// `docs/reverse-engineering/gpu-z/gpuz-sensor-audit.md` §9): per-counter
 /// values with refusal status/reason, plus RM `SM_ORDER` fallback for
@@ -2599,6 +2617,7 @@ impl GpuOperation for QueryNvapiComputeCaps {
         // RM fallback for the two topology counters NVAPI leaves absent or
         // refuses on Linux/Turing (live 620.70.10: GetTotalTPCCount QI NULL,
         // GetTotalSMCount -104; GR_GET_GLOBAL_SM_ORDER reports 34 TPC / 68 SM).
+        // Gated off on Hopper/GH100, unknown and unreadable arch (fail closed).
         #[cfg(feature = "rm")]
         {
             let needs_rm = ["total_sm_count", "total_tpc_count"].iter().any(|name| {
@@ -2607,7 +2626,12 @@ impl GpuOperation for QueryNvapiComputeCaps {
                     .get(*name)
                     .is_some_and(|c| c.value.is_none())
             });
+            let arch = target
+                .nvapi()
+                .ok()
+                .and_then(|gpu| gpu.inner().architecture().ok());
             if needs_rm
+                && compute_caps_rm_fallback_allowed(arch.as_ref().map(|info| &info.arch))
                 && let Ok(nvml) = target.nvml()
                 && let Ok(minor) = low_nvml::query_nvml_minor_number(nvml, target.id.0)
                 && let Ok(rm) = crate::rm::collect(minor)
@@ -9102,6 +9126,47 @@ mod pair_plan_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rm")]
+    #[test]
+    fn compute_caps_rm_fallback_gate_fails_closed_on_hopper_unknown() {
+        use ::nvapi::Architecture;
+        use ::nvapi::sys::gpu::{
+            NV_GPU_ARCHITECTURE_GB200, NV_GPU_ARCHITECTURE_GH100, NV_GPU_ARCHITECTURE_TU100,
+        };
+
+        use ::nvapi::sys::gpu::NV_GPU_ARCH_IMPLEMENTATION_ID;
+
+        let gh100 = Architecture::from_raw(
+            NV_GPU_ARCHITECTURE_GH100,
+            NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        );
+        assert!(matches!(gh100, Architecture::GH100(..)));
+        assert!(!compute_caps_rm_fallback_allowed(Some(&gh100)));
+        let gh100_raw = Architecture::from_raw(
+            NV_GPU_ARCHITECTURE_GH100,
+            NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(1),
+        );
+        assert!(matches!(gh100_raw, Architecture::GH100Raw(..)));
+        assert!(!compute_caps_rm_fallback_allowed(Some(&gh100_raw)));
+        let unknown = Architecture::Unknown {
+            id: ::nvapi::sys::gpu::NV_GPU_ARCHITECTURE_ID::with_repr(0x999),
+            implementation: NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        };
+        assert!(!compute_caps_rm_fallback_allowed(Some(&unknown)));
+        assert!(!compute_caps_rm_fallback_allowed(None));
+        // Existing fallback behavior stays enabled for verified generations.
+        let turing = Architecture::from_raw(
+            NV_GPU_ARCHITECTURE_TU100,
+            NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),
+        );
+        assert!(compute_caps_rm_fallback_allowed(Some(&turing)));
+        let blackwell = Architecture::from_raw(
+            NV_GPU_ARCHITECTURE_GB200,
+            NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0x0B),
+        );
+        assert!(compute_caps_rm_fallback_allowed(Some(&blackwell)));
+    }
 
     /// Pascal GP100/P100：`--vf-offset-range` 走 legacy 的 v0x10 门，
     /// 不要求 `tables_v3` 的 3x family。
