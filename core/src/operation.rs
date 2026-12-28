@@ -276,8 +276,33 @@ impl GpuOperation for QueryGpuStatus {
         {
             status.memory = Some(mem);
         }
+        // Linux 580 libnvidia-api QI-absent `NvAPI_GPU_GetECCErrorInfo`
+        // (LinuxAbsent); Gpu::status() degrades that failure to zero counters,
+        // and the shim's GetECCErrorInfoEx returns zeros on H200/GH100. When
+        // NVAPI has no nonzero counters, fill from NVML total ECC counters
+        // (same source as nvidia-smi) so get-status does not display fake
+        // zeros.
+        if cfg!(target_os = "linux") {
+            let nvapi_errors = target.nvapi()?.inner().ecc_errors().ok();
+            let nvapi_has_counters = nvapi_errors
+                .as_ref()
+                .is_some_and(|errors| !ecc_errors_all_zero(errors));
+            if !nvapi_has_counters
+                && let Ok(nvml) = target.nvml()
+                && let Some(errors) = low_nvml::query_nvml_ecc_errors(nvml, target.id.0)
+            {
+                status.ecc.errors = errors;
+            }
+        }
         Ok(status)
     }
+}
+
+fn ecc_errors_all_zero(errors: &::nvapi::EccErrors) -> bool {
+    errors.current.single_bit_errors == 0
+        && errors.current.double_bit_errors == 0
+        && errors.aggregate.single_bit_errors == 0
+        && errors.aggregate.double_bit_errors == 0
 }
 
 #[derive(Clone, Copy, Debug)]

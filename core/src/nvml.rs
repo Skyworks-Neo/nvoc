@@ -2,7 +2,9 @@ use super::conv::{nvml_pstate_to_index, nvml_pstate_to_str};
 use super::error::Error;
 use super::target::GpuId;
 use nvml_wrapper::Nvml;
-use nvml_wrapper::enum_wrappers::device::{Api, PcieUtilCounter, PerformanceState};
+use nvml_wrapper::enum_wrappers::device::{
+    Api, EccCounter, MemoryError, PcieUtilCounter, PerformanceState,
+};
 use nvml_wrapper::enums::device::FanControlPolicy;
 use nvml_wrapper::error::NvmlError;
 use std::ffi::c_void;
@@ -394,6 +396,60 @@ pub fn memory_info_from_nvml(
         dedicated_available_current: ::nvapi::hi::Kibibytes(clamp(free_kib)),
         dedicated_evictions_size: ::nvapi::hi::Kibibytes(0),
         dedicated_evictions: 0,
+    }
+}
+
+/// Read total ECC error counters through NVML (`nvmlDeviceGetTotalEccErrors`).
+///
+/// NVAPI's legacy `NvAPI_GPU_GetECCErrorInfo` is QI-absent on Linux 580
+/// (`LinuxAbsent` in the doctor matrix), and the shim's
+/// `NvAPI_GPU_GetECCErrorInfoEx` handler (RM command 139, selectors 0/1)
+/// returns all-zero counter payloads on H200/GH100 (live-verified; IDA handler
+/// 0x105c0). NVML's total counters match `nvidia-smi -q -d ECC`: corrected ->
+/// single-bit, uncorrected -> double-bit, volatile -> current, aggregate ->
+/// aggregate. All four queries must answer or the fallback is declined.
+pub fn query_nvml_ecc_errors(nvml: &Nvml, gpu_id: u32) -> Option<::nvapi::EccErrors> {
+    let device = find_nvml_device(nvml, gpu_id)?;
+    let total = |error_type: MemoryError, counter_type: EccCounter| {
+        device.total_ecc_errors(error_type, counter_type).ok()
+    };
+    Some(ecc_errors_from_totals(
+        total(MemoryError::Corrected, EccCounter::Volatile)?,
+        total(MemoryError::Uncorrected, EccCounter::Volatile)?,
+        total(MemoryError::Corrected, EccCounter::Aggregate)?,
+        total(MemoryError::Uncorrected, EccCounter::Aggregate)?,
+    ))
+}
+
+fn ecc_errors_from_totals(
+    current_single_bit: u64,
+    current_double_bit: u64,
+    aggregate_single_bit: u64,
+    aggregate_double_bit: u64,
+) -> ::nvapi::EccErrors {
+    ::nvapi::EccErrors {
+        current: ::nvapi::EccErrorCount {
+            single_bit_errors: current_single_bit,
+            double_bit_errors: current_double_bit,
+        },
+        aggregate: ::nvapi::EccErrorCount {
+            single_bit_errors: aggregate_single_bit,
+            double_bit_errors: aggregate_double_bit,
+        },
+    }
+}
+
+#[cfg(test)]
+mod ecc_fallback_tests {
+    use super::ecc_errors_from_totals;
+
+    #[test]
+    fn nvml_totals_map_to_current_and_aggregate_single_double_fields() {
+        let errors = ecc_errors_from_totals(1, 2, 3, 4);
+        assert_eq!(errors.current.single_bit_errors, 1);
+        assert_eq!(errors.current.double_bit_errors, 2);
+        assert_eq!(errors.aggregate.single_bit_errors, 3);
+        assert_eq!(errors.aggregate.double_bit_errors, 4);
     }
 }
 

@@ -208,6 +208,48 @@ voltage/default for graphics and returns malformed memory slots on
 H200/GH100; use `get-private-vftable` for the complete voltage/frequency
 table. No public V1 fallback is usable for this signature.
 
+## get-status ECC all-zero mismatch: IDA root cause and NVML fallback
+
+`get-status` reported ECC errors all zero while `nvidia-smi -q -d ECC` /
+NVML reported aggregate counters (post-recovery: GPU 0 aggregate SRAM
+correctable 27; GPU 1 aggregate DRAM uncorrectable 46; volatile 0/0 on both).
+IDA 9.5 of the 580 shim QI table and handlers found:
+
+- `NvAPI_GPU_GetECCStatusInfo` `0xca1ddaf3` -> handler `0x106e0`
+  (RM command 138, 20-byte buffer) works: live `supported=true`,
+  `configurationOptions=Deferred(1)`, `isEnabled=true`.
+- `NvAPI_GPU_GetECCConfigurationInfo` `0x77a796f3` -> handler `0x104e0`
+  (RM command 141) works: live `isEnabled=3` (enabled + factory default).
+- Legacy `NvAPI_GPU_GetECCErrorInfo` `0xc71f85a6` is **not present** in the
+  580 QI table (`LinuxAbsent` in `core/src/doctor_matrix.rs`), so
+  `nvapi-rs::PhysicalGpu::ecc_errors()` returns NoImplementation (-3);
+  `hi::Gpu::status()` passed that failure through
+  `allowable_result_fallback(..., Default)` and serialized fallback zeros
+  as if they were measured readings.
+- `NvAPI_GPU_GetECCErrorInfoEx` `0xea724b87` -> handler `0x105c0`
+  (3-arg ABI `(hPhysicalGpu, selector <= 1, NV_GPU_ECC_ERROR_INFO*)`,
+  stamp `0x10028`) calls RM command 139 and copies two 16-byte blocks
+  (current and aggregate) at +8/+24. On H200 both selectors 0 and 1 return
+  status 0 but all-zero 32-byte counter payloads (confirmed with sentinel
+  payloads overwritten with zeros). `ResetECCErrorInfo` / `SetECCConfiguration`
+  are also QI-absent.
+- No other ECC error-counter API exists in the 580 shim QI table, so NVAPI
+  cannot supply live ECC error counts on this H200/580 path.
+
+Fix (`core/src/operation.rs` `QueryGpuStatus`, `core/src/nvml.rs`):
+on Linux, when NVAPI ECC counters are unavailable or all zero, fill
+`status.ecc.errors` from NVML `nvmlDeviceGetTotalEccErrors`
+(corrected -> `single_bit_errors`, uncorrected -> `double_bit_errors`,
+volatile -> `current`, aggregate -> `aggregate`; all four queries must
+answer). Verified live read-only after the fix:
+
+- GPU 0 (`0x1600`): aggregate `singleBitErrors=27`, `doubleBitErrors=0`;
+  current 0/0.
+- GPU 1 (`0x3800`): aggregate `doubleBitErrors=46`, `singleBitErrors=0`;
+  current 0/0.
+- Matches `nvidia-smi -q -d ECC` exactly; `enabled=true`, `supported=true`
+  unchanged.
+
 ## Safe live results
 
 ### `doctor` (QI-only; no GPU handle)
@@ -350,6 +392,11 @@ Key hazards found before running anything else:
    records are kept as-is, including H200 memory slots 127/128 with their raw
    11.8 V voltage field for inspection. Unit tests cover the live H200 shape
    and confirm normal kHz tables are unchanged.
+10. `core/src/nvml.rs` + `core/src/operation.rs`: Linux `QueryGpuStatus` fills
+    `ecc.errors` from NVML `nvmlDeviceGetTotalEccErrors` when NVAPI ECC
+    counters are unavailable/all-zero (Linux 580 legacy GetECCErrorInfo is
+    QI-absent; GetECCErrorInfoEx returns zeros on H200). GPU 0/1 aggregate
+    counters now match NVML (27 SRAM correctable / 46 DRAM uncorrectable).
 
 ## Host recovery status and remaining blockers
 
