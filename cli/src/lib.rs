@@ -71,7 +71,7 @@ mod execute;
 mod linux_vbios_lane;
 mod output;
 mod vbios;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::Path;
@@ -10031,19 +10031,70 @@ struct PowerRailsSummary {
 
 fn power_rails_confidence_legend() -> Value {
     json!({
-        "measured": "plain key; fixed-slot channel reading (0x08 + 12*bit)",
-        "inferred": "~ suffix; disambiguated reading (legacy heuristic)",
-        "ambiguous": "? suffix; excluded from sum (shared full-board offset)",
+        "measured": "plain key; fixed-slot channel reading (0x08 + 12*bit); repeated rail names use Name[bitN]",
+        "inferred": "~ suffix; disambiguated reading (legacy heuristic); repeated names keep the suffix after the bracket tag",
+        "ambiguous": "? suffix; excluded from sum (shared full-board offset); repeated names keep the suffix after the bracket tag",
         "unavailable": "omitted",
+        "duplicate_names": "when a rail_name occurs more than once or confidence-adjusted keys collide, every occurrence keeps its own key: Name[bitN] from channel_bit, falling back to Name[ordN] (1-based occurrence order) when channel_bit is absent",
         "sum": "power_rails_sum_w includes only the driver-declared total channel (is_total_channel=true); component/aggregate rails are listed for detail"
     })
 }
 
+fn power_rail_confidence_name(r: &Value) -> String {
+    let confidence_value = r.get("confidence").cloned().unwrap_or(Value::Null);
+    confidence_value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| {
+            confidence_value
+                .get("bits")
+                .and_then(Value::as_u64)
+                .map(|b| format!("bits {b}"))
+        })
+        .unwrap_or_else(|| confidence_value.to_string())
+}
+
+fn power_rail_confidence_suffix(confidence_key: &str) -> &'static str {
+    match confidence_key {
+        "measured" => "",
+        "inferred" => "~",
+        _ => "?",
+    }
+}
+
+fn power_rail_base_key(name: &str, confidence_key: &str) -> String {
+    format!("{name}{}", power_rail_confidence_suffix(confidence_key))
+}
+
 fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRailsSummary> {
     let rail_array = rails.as_array()?;
+    // Duplicate rail names occur on real descriptors (H200: InputNvvdd bits
+    // 1/8, InputSram bits 2/9, OutputNvvdd bits 17/19/20). Pre-count emitted
+    // (nonzero-mw) readings by rail_name and by confidence-adjusted key so a
+    // collision disambiguates every occurrence instead of overwriting earlier
+    // readings in the compact JSON map.
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut base_key_counts: HashMap<String, usize> = HashMap::new();
+    for r in rail_array {
+        let mw = r.get("pwr_mw").and_then(Value::as_u64).unwrap_or(0);
+        if mw == 0 {
+            continue;
+        }
+        let name = r
+            .get("rail_name")
+            .and_then(Value::as_str)
+            .unwrap_or("UNNAMED");
+        let confidence_name = power_rail_confidence_name(r);
+        let confidence_key = confidence_name.to_ascii_lowercase();
+        *name_counts.entry(name.to_string()).or_insert(0) += 1;
+        *base_key_counts
+            .entry(power_rail_base_key(name, &confidence_key))
+            .or_insert(0) += 1;
+    }
     let mut rail_map = serde_json::Map::new();
     let mut detail = Vec::new();
     let mut sum_w = 0.0f64;
+    let mut name_ordinals: HashMap<String, usize> = HashMap::new();
     for r in rail_array {
         let name = r
             .get("rail_name")
@@ -10051,17 +10102,7 @@ fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRail
             .unwrap_or("UNNAMED");
         let mw = r.get("pwr_mw").and_then(Value::as_u64).unwrap_or(0);
         let watts = mw as f64 / 1000.0;
-        let confidence_value = r.get("confidence").cloned().unwrap_or(Value::Null);
-        let confidence_name = confidence_value
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| {
-                confidence_value
-                    .get("bits")
-                    .and_then(Value::as_u64)
-                    .map(|b| format!("bits {b}"))
-            })
-            .unwrap_or_else(|| confidence_value.to_string());
+        let confidence_name = power_rail_confidence_name(r);
         let confidence_key = confidence_name.to_ascii_lowercase();
         let trusted = matches!(confidence_key.as_str(), "measured" | "inferred") && mw != 0;
         let contributes = match r.get("is_total_channel").and_then(Value::as_bool) {
@@ -10072,10 +10113,27 @@ fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRail
             sum_w += watts;
         }
         if mw != 0 {
-            let key = match confidence_key.as_str() {
-                "measured" => name.to_string(),
-                "inferred" => format!("{name}~"),
-                _ => format!("{name}?"),
+            let base_key = power_rail_base_key(name, &confidence_key);
+            let name_count = name_counts.get(name).copied().unwrap_or(0);
+            let key_count = base_key_counts.get(&base_key).copied().unwrap_or(0);
+            let key = if name_count > 1 || key_count > 1 {
+                let ordinal = name_ordinals.entry(name.to_string()).or_insert(0);
+                *ordinal += 1;
+                let suffix = power_rail_confidence_suffix(&confidence_key);
+                let primary = match r.get("channel_bit").and_then(Value::as_u64) {
+                    Some(bit) => format!("{name}[bit{bit}]{suffix}"),
+                    None => format!("{name}[ord{ordinal}]{suffix}"),
+                };
+                // If an upstream payload repeats the same channel_bit for a
+                // duplicate name, fall back to the occurrence ordinal rather
+                // than dropping the reading.
+                if rail_map.contains_key(&primary) {
+                    format!("{name}[ord{ordinal}]{suffix}")
+                } else {
+                    primary
+                }
+            } else {
+                base_key
             };
             rail_map.insert(key, json!(watts));
         }
@@ -13832,6 +13890,69 @@ mod fixer_regression_tests {
         assert_eq!(rails_w["Shared?"], json!(1.0));
         assert!(summary.sum_note.is_none());
         assert!(summary.legend.get("measured").is_some());
+        assert!(summary.legend.get("duplicate_names").is_some());
+    }
+
+    #[test]
+    fn power_rails_summary_disambiguates_duplicate_rail_names_with_channel_bit() {
+        // H200-like PowerMonitor descriptors: repeated InputNvvdd/InputSram/
+        // OutputNvvdd names across distinct channel bits. Every reading must
+        // survive in the compact map; only the declared total channel enters
+        // the sum.
+        let rails = json!([
+            {"rail_name": "InputTotalBoard", "pwr_mw": 109364, "confidence": "Measured",
+             "channel_bit": 0, "is_total_channel": true},
+            {"rail_name": "InputNvvdd", "pwr_mw": 35773, "confidence": "Measured",
+             "channel_bit": 1, "is_total_channel": false},
+            {"rail_name": "InputSram", "pwr_mw": 43724, "confidence": "Measured",
+             "channel_bit": 2, "is_total_channel": false},
+            {"rail_name": "InputNvvdd", "pwr_mw": 3537, "confidence": "Measured",
+             "channel_bit": 8, "is_total_channel": false},
+            {"rail_name": "InputSram", "pwr_mw": 42427, "confidence": "Measured",
+             "channel_bit": 9, "is_total_channel": false},
+            {"rail_name": "OutputNvvdd", "pwr_mw": 22229, "confidence": "Measured",
+             "channel_bit": 17, "is_total_channel": false},
+            {"rail_name": "OutputNvvdd", "pwr_mw": 13527, "confidence": "Measured",
+             "channel_bit": 19, "is_total_channel": false},
+            {"rail_name": "OutputNvvdd", "pwr_mw": 13497, "confidence": "Measured",
+             "channel_bit": 20, "is_total_channel": false}
+        ]);
+        let summary = summarize_power_rails(&rails, Some(109.389)).unwrap();
+        // Sum semantics unchanged: only InputTotalBoard contributes.
+        assert!((summary.sum_w - 109.364).abs() < 1e-9);
+        assert_eq!(summary.detail.len(), 8);
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputTotalBoard"], json!(109.364));
+        assert_eq!(rails_w["InputNvvdd[bit1]"], json!(35.773));
+        assert_eq!(rails_w["InputNvvdd[bit8]"], json!(3.537));
+        assert_eq!(rails_w["InputSram[bit2]"], json!(43.724));
+        assert_eq!(rails_w["InputSram[bit9]"], json!(42.427));
+        assert_eq!(rails_w["OutputNvvdd[bit17]"], json!(22.229));
+        assert_eq!(rails_w["OutputNvvdd[bit19]"], json!(13.527));
+        assert_eq!(rails_w["OutputNvvdd[bit20]"], json!(13.497));
+        assert_eq!(rails_w.as_object().unwrap().len(), 8);
+        assert!(summary.sum_note.is_none());
+    }
+
+    #[test]
+    fn power_rails_summary_uses_ordinal_fallback_and_keeps_unique_keys() {
+        let rails = json!([
+            {"rail_name": "InputNvvdd", "pwr_mw": 1000, "confidence": "Measured"},
+            {"rail_name": "InputNvvdd", "pwr_mw": 2000, "confidence": "Inferred"},
+            {"rail_name": "Unique", "pwr_mw": 3000, "confidence": "Measured"},
+            // Confidence-adjusted key collision between distinct raw names:
+            // inferred "Foo" -> "Foo~" vs measured "Foo~" -> "Foo~".
+            {"rail_name": "Foo", "pwr_mw": 4000, "confidence": "Inferred", "channel_bit": 4},
+            {"rail_name": "Foo~", "pwr_mw": 5000, "confidence": "Measured", "channel_bit": 5}
+        ]);
+        let summary = summarize_power_rails(&rails, None).unwrap();
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputNvvdd[ord1]"], json!(1.0));
+        assert_eq!(rails_w["InputNvvdd[ord2]~"], json!(2.0));
+        assert_eq!(rails_w["Unique"], json!(3.0));
+        assert_eq!(rails_w["Foo[bit4]~"], json!(4.0));
+        assert_eq!(rails_w["Foo~[bit5]"], json!(5.0));
+        assert_eq!(rails_w.as_object().unwrap().len(), 5);
     }
 
     #[test]

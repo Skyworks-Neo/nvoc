@@ -156,7 +156,8 @@
     },
     "info.get-status": {
       "conditional_fields": [
-        "d_notifier"
+        "d_notifier",
+        "voltage_table_note"
       ],
       "output_keys": [
         "all_clocks",
@@ -308,9 +309,12 @@
         "limit_flags_raw",
         "limits_note",
         "policy_timers_ns",
+        "policy_timers_ns_kind",
         "supported",
         "supported_raw",
-        "timer_ns"
+        "timer_note",
+        "timer_ns",
+        "timer_ns_kind"
       ]
     },
     "perf.get-pmgr-arbiter": {

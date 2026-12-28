@@ -419,3 +419,89 @@ Key hazards found before running anything else:
 5. VBIOS override/payload and all power/clock/voltage/VBIOS write paths are
    forbidden; none was attempted, and H200 exposes no sysfs ROM BAR on this
    host.
+
+## Linux 580.173.02 static review fixes (static IDA/Capstone + unit tests only)
+
+The three static review passes over `libnvidia-api.so.1` (580.173.02:
+semantics, struct/stamp/ABI, and QI/API surface) produced follow-up fixes
+implemented in this branch. **Status: static analysis and unit tests only; no
+new live GPU, NVAPI, NVML, RM-ioctl, or `nvoc-cli` probe was run to re-verify
+these changes on H200.** Existing artifacts above remain the only live
+evidence, and their observations motivated the fixes. No forbidden path
+(direct measure `0x527FC458`/RM `0x20809006`, counter measure
+`0xFB8F61EC`/RM `0x20809018`, FreqsEnum `0x40BDDB36`, setters, VBIOS writes,
+`--force`, `--no-xid-check`, `NVOC_*` opt-ins) was added or invoked.
+
+Parent-repo (`cli`/`core`) fixes:
+
+- **Power rails duplicate-name overwrite (F1)**: `summarize_power_rails`
+  (and the `pynvoc` compact status map) now pre-counts emitted readings by `rail_name` and confidence-adjusted key.
+  Repeated names (H200 descriptors: `InputNvvdd` bits 1/8, `InputSram` bits
+  2/9, `OutputNvvdd` bits 17/19/20) are deterministically keyed for every
+  occurrence as `Name[bitN]` from `channel_bit`, falling back to `Name[ordN]`
+  when `channel_bit` is absent (confidence suffix kept after the tag). Unique
+  names keep their existing keys, `power_rails_detail` is unchanged,
+  `power_rails_sum_w` still sums only the driver-declared total channel, and
+  the confidence legend documents `duplicate_names`. Unit tests cover the
+  H200-like duplicate set and ordinal/collision fallbacks.
+- **Thermal channel range plausibility gate (F5)**: `get-thermal-channels`
+  emits `range_c` only when raw Q8 min/max satisfy `min >= -50 C` (-12800),
+  `max <= 200 C` (51200), and `max > min` (same thresholds as the nvapi-rs
+  `SensorDesc` range gate). Otherwise `range_c` is omitted and the raw bounds
+  are preserved in `range_raw_q8` with `range_plausible: false` / `range_note`
+  (H200 ch6 `[-256,255] C` sentinel rejected; `-41..149` and `0..127`
+  accepted). The human formatter handles absent/null ranges and renders the
+  rejected raw bounds; unit tests cover the helper and formatter.
+- **PowerControl class wording and sentinel units (F7)**: `get-power-control`
+  class notes are generation-neutral (class 1 = Turing/pre-Blackwell
+  descriptors; class 2 = 32-channel mVolt INFO-probe/class-2 descriptor set
+  observed on Blackwell and Hopper/580). Writable identity `{0,23}` rows keep
+  mW/mA units; mirror rows matched to a non-current unbounded-sentinel policy
+  emit `unit: "raw"` / `unit_kind: "raw"` instead of labeling the same
+  `5001000` sentinel mW vs mA across policy subtypes. Unit tests cover the
+  unit selector and class wording.
+- **PerfPolicies timer annotation (F8)**: `get-perf-policies` keeps raw
+  `timer_ns` / `policy_timers_ns` and adds `timer_ns_kind: "unix_epoch"`,
+  `policy_timers_ns_kind: "boot_uptime"`, and `timer_note` (observed on Linux
+  580 H200: wall-clock epoch ns vs host uptime ns).
+- **Empty `voltage_table` success marker (F10)**: `get-status` adds
+  `voltage_table_note` when `voltage_table` is present with empty `entries`,
+  clarifying that legacy `GetVoltages` success/empty is not proof of no
+  voltage domains. Legacy fields/types are unchanged.
+- **Audit metadata**: `core/src/nvapi_audit_catalog.json` sanity/notes/fields
+  and the captured probe-shape fixture were updated for the fixes above
+  (duplicate rail key disambiguation, thermal range gate, PerfPolicies timer
+  kinds/note, `voltage_table_note`, class-2 wording, sentinel raw units).
+
+`nvapi-rs` static/ABI review fixes (parallel submodule work, not re-verified
+live here):
+
+- **Private VFP mask seeds (Finding A)**: seed the full 256-byte mask per bank
+  (bank 0 at `+4`, bank 1 at `+0xF4304` for status) instead of truncating to
+  128 B; control seeds 256 B per bank at `+4` / `+0x212304`.
+- **VoltRails bit indexing (Finding C)**: V1/V2 84-byte rail entries are
+  indexed by mask bit (`base = STRIDE * bit`), not compact set-bit count.
+- **PerfPstatesGetInfoPrivate V4 bit indexing (Finding D)**: 580 `0x432D0`
+  slots use `slot = bit` for the frequency table, with the GB10 indexed layout
+  kept separate.
+- **ClientPStateLimitStatus stamp (Finding E)**: default struct stamp is
+  `0x10088` (matching the 580 exact gate) instead of `0x100A4`.
+- **Raw wrapper V1 defaults (D2/F6/F7)**: PerfPerfLimitsGet* and
+  ThermalPmumonThermChannelsGetSamples raw wrappers default to the 580-accepted
+  V1 stamps (`0x18FA4` / `0x33D34` / `0x14EF8` / `0x135B8`) rather than
+  rejected V2/V3 defaults.
+- **VFE var payload (Finding B)**: large-tier `PerfVfeVarGetInfo` no longer
+  reads payload dwords from `296+4k`; small/large tier payload offsets are
+  documented/marked for the 580 layout.
+- **RamType 11/12/13 (F2)**: add the missing NVAPI enum slots 11/12/13
+  (`HBM1`, `HBM2`, `SDDR4`) matching 580 handler `0xD670` so those driver
+  values are representable instead of silently falling back to `Unknown`; RM
+  HBM3 `0x14` still maps to default 0 in the 580 shim, so bus width remains
+  the HBM signal.
+- **Thermal target/range (F4/F5)**: non-primary thermal channels derive their
+  target from descriptor `ch_type` rather than always `Gpu`, and `SensorDesc`
+  ranges apply the same `[-50..200] C` / `max > min` plausibility gate.
+- **VFP limits malformed memory slots (F6)**: malformed public-VFP memory
+  slots (H200 127/128 placeholder records) are marked suspect and excluded
+  from derived `vfp_limits.Memory` rather than presenting the 210 MHz
+  placeholder span as a valid limit.

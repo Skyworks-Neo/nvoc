@@ -768,6 +768,52 @@ fn normalize_info(target: &GpuTarget<'_>) -> PyResultValue {
     Ok(Value::Object(map))
 }
 
+/// Build the compact `power_rails_w` map from `PowerMonitor` readings.
+/// Duplicate rail names (H200: InputNvvdd bits 1/8, etc.) are disambiguated
+/// by channel bit for every occurrence (`Name[bitN]`, confidence suffix kept
+/// after the tag) so no reading overwrites another; unique names keep their
+/// historical plain/`~`/`?` keys.
+fn power_rail_map(rails: &[nvapi::PowerRailReading]) -> Map<String, Value> {
+    fn confidence_suffix(c: nvapi::Confidence) -> &'static str {
+        match c {
+            nvapi::Confidence::Measured => "",
+            nvapi::Confidence::Inferred => "~",
+            _ => "?", // Ambiguous (or Unavailable, though pwr_mw!=0 filters most)
+        }
+    }
+    fn base_key(r: &nvapi::PowerRailReading) -> String {
+        format!("{}{}", r.rail_name, confidence_suffix(r.confidence))
+    }
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    let mut key_counts: HashMap<String, usize> = HashMap::new();
+    for r in rails.iter().filter(|r| r.pwr_mw != 0) {
+        *name_counts.entry(r.rail_name.as_str()).or_insert(0) += 1;
+        *key_counts.entry(base_key(r)).or_insert(0) += 1;
+    }
+    let mut ordinals: HashMap<&str, usize> = HashMap::new();
+    let mut out = Map::new();
+    for r in rails.iter().filter(|r| r.pwr_mw != 0) {
+        let base = base_key(r);
+        let key = if name_counts.get(r.rail_name.as_str()).copied().unwrap_or(0) > 1
+            || key_counts.get(&base).copied().unwrap_or(0) > 1
+        {
+            let suffix = confidence_suffix(r.confidence);
+            let ord = ordinals.entry(r.rail_name.as_str()).or_insert(0);
+            *ord += 1;
+            let primary = format!("{}[bit{}]{}", r.rail_name, r.channel_bit, suffix);
+            if out.contains_key(&primary) {
+                format!("{}[ord{}]{}", r.rail_name, *ord, suffix)
+            } else {
+                primary
+            }
+        } else {
+            base
+        };
+        out.insert(key, f64_value(r.pwr_mw as f64 / 1000.0));
+    }
+    out
+}
+
 fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
     let status = run(target, QueryGpuStatus).map_err(to_py_err)?.output;
     // The Windows dashboard poll must avoid NVML device-level queries:
@@ -1008,23 +1054,7 @@ fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
     // `?` (Ambiguous, full-board view). Unavailable rails (no GetStatus data)
     // are omitted entirely.
     if let Some(rails) = &status.power_rails {
-        let mut rail_map = Map::new();
-        for r in rails {
-            if r.pwr_mw == 0 {
-                continue;
-            }
-            let suffix = match r.confidence {
-                nvapi::Confidence::Measured => "",
-                nvapi::Confidence::Inferred => "~",
-                _ => "?", // Ambiguous (or Unavailable, though pwr_mw!=0 filters most)
-            };
-            let key = if suffix.is_empty() {
-                r.rail_name.clone()
-            } else {
-                format!("{}{}", r.rail_name, suffix)
-            };
-            rail_map.insert(key, f64_value(r.pwr_mw as f64 / 1000.0));
-        }
+        let rail_map = power_rail_map(rails);
         if !rail_map.is_empty() {
             map.insert("power_rails_w".into(), Value::Object(rail_map));
         }
@@ -6647,6 +6677,35 @@ mod tests {
         assert_eq!(
             std::env::var(nvoc_core::dll_path::NVML_PATH_ENV).unwrap(),
             "/opt/nvml"
+        );
+    }
+    #[test]
+    fn power_rail_map_disambiguates_duplicate_names_by_channel_bit() {
+        let rail = |name: &str, bit: u32, mw: u32, c: nvapi::Confidence| nvapi::PowerRailReading {
+            channel_bit: bit,
+            pwr_rail: 0,
+            rail_name: name.to_string(),
+            pwr_mw: mw,
+            confidence: c,
+            ..Default::default()
+        };
+        let rails = vec![
+            rail("InputTotalBoard", 0, 109_364, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 1, 35_773, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 8, 3_537, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 9, 1_000, nvapi::Confidence::Inferred),
+        ];
+        let map = power_rail_map(&rails);
+        assert_eq!(map.get("InputTotalBoard"), Some(&json!(109.364)));
+        assert_eq!(map.get("InputNvvdd[bit1]"), Some(&json!(35.773)));
+        assert_eq!(map.get("InputNvvdd[bit8]"), Some(&json!(3.537)));
+        assert_eq!(map.get("InputNvvdd[bit9]~"), Some(&json!(1.0)));
+        assert_eq!(map.len(), 4);
+        // Unique names keep the historical key shape.
+        let unique = vec![rail("OutputSram", 0, 8_702, nvapi::Confidence::Measured)];
+        assert_eq!(
+            power_rail_map(&unique).get("OutputSram"),
+            Some(&json!(8.702))
         );
     }
 }

@@ -2210,7 +2210,8 @@ pub struct PowerControlEntry {
 /// CONTROL rows snapshot for the detected class.
 #[derive(Clone, Debug)]
 pub struct PowerControlSnapshot {
-    /// mVolt class id (1 = Turing/pre-Blackwell descriptors, 2 = Blackwell).
+    /// mVolt class id (1 = Turing/pre-Blackwell descriptors, 2 = class-2
+    /// INFO-probe descriptors observed on Blackwell and Hopper/580).
     pub class: u8,
     pub rows: Vec<PowerControlEntry>,
 }

@@ -5657,6 +5657,12 @@ pub(super) fn format_thermal_channels(output: &Value) -> Vec<String> {
                         format_measurement(hi, "C")
                     ));
                 }
+            } else if entry.get("range_plausible").and_then(Value::as_bool) == Some(false)
+                && let Some(raw) = entry.get("range_raw_q8").and_then(Value::as_array)
+            {
+                let lo = raw.first().and_then(Value::as_i64).unwrap_or(0);
+                let hi = raw.get(1).and_then(Value::as_i64).unwrap_or(0);
+                parts.push(format!("range rejected (raw_q8 {lo}..{hi})"));
             }
             lines.push(format!("  {}", parts.join(" | ")));
         }
@@ -6535,6 +6541,37 @@ mod tests {
     }
 
     #[test]
+    fn thermal_channels_formatter_handles_rejected_or_absent_range() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "channel_mask": "0x00003fff",
+            "primary": [],
+            "channels": [
+                // Rejected H200 ch6 sentinel: range_c is absent, raw Q8 kept.
+                {"channel": 6, "ch_type": 0, "therm_dev": [1, 0], "same_sensor_as": null,
+                 "offset_sw": 0, "offset_hw": 0, "scaling": 256, "temp_c": 53.0,
+                 "range_raw_q8": [-65536, 65280], "range_plausible": false,
+                 "range_note": "sentinel"},
+                // Null range_c is handled like an absent range.
+                {"channel": 7, "ch_type": 3, "therm_dev": [1, 1], "same_sensor_as": null,
+                 "offset_sw": 0, "offset_hw": 0, "scaling": 256, "temp_c": 47.96,
+                 "range_c": null, "range_raw_q8": [0, 32512], "range_plausible": true}
+            ],
+            "status_supported": true
+        });
+        let rendered = super::format_thermal_channels(&output).join("\n");
+        assert!(rendered.contains("ch6: GPU_AVG = 53 C"), "{rendered}");
+        assert!(
+            rendered.contains("range rejected (raw_q8 -65536..65280)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("range -256 C..255 C"), "{rendered}");
+        assert!(rendered.contains("ch7: VRAM = 47.96 C"), "{rendered}");
+        // Null range_c must not panic or print a bogus range.
+        assert!(!rendered.contains("range 0 C..127 C"), "{rendered}");
+    }
+
+    #[test]
     fn thermal_channels_formatter_renders_register_views() {
         nvoc_cli_common::color::init(true);
         let output = json!({
@@ -6713,6 +6750,33 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("Legend:"), "{rendered}");
+    }
+
+    #[test]
+    fn human_output_formats_disambiguated_duplicate_power_rail_keys() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "supported": true,
+            "power_draw_w": 109.389,
+            "power_rails_sum_w": 109.364,
+            "power_rails_w": {
+                "InputNvvdd[bit1]": 35.773,
+                "InputNvvdd[bit8]": 3.537,
+                "OutputNvvdd[bit17]": 22.229,
+                "OutputNvvdd[bit20]": 13.497
+            }
+        });
+        let rendered = render_command_output(Command::GetPowerRails, &output).join("\n");
+        assert!(rendered.contains("InputNvvdd[bit1] 35.773 W"), "{rendered}");
+        assert!(rendered.contains("InputNvvdd[bit8] 3.537 W"), "{rendered}");
+        assert!(
+            rendered.contains("OutputNvvdd[bit17] 22.229 W"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("OutputNvvdd[bit20] 13.497 W"),
+            "{rendered}"
+        );
     }
 
     #[test]

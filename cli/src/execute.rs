@@ -690,6 +690,16 @@ pub(super) fn exec_get_uuid(target: &GpuTarget<'_>) -> CliResult<Value> {
     ))
 }
 
+/// True when the serialized `voltage_table` is present with an empty entries
+/// array. The legacy `GetVoltages` surface can return success/empty on newer
+/// GPUs (Linux 580/H200); that is not proof the GPU has no voltage domains.
+fn voltage_table_is_empty_success(value: Option<&Value>) -> bool {
+    value
+        .and_then(|v| v.get("entries"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| entries.is_empty())
+}
+
 pub(super) fn exec_get_status(target: &GpuTarget<'_>, invocation: &Invocation) -> CliResult<Value> {
     let verbose = option_bool(invocation, "verbose", false)?;
     let status = run(target, QueryGpuStatus)?.output;
@@ -708,6 +718,16 @@ pub(super) fn exec_get_status(target: &GpuTarget<'_>, invocation: &Invocation) -
             "performance_decrease_available".to_string(),
             json!(performance_decrease_available),
         );
+        if voltage_table_is_empty_success(map.get("voltage_table")) {
+            map.insert(
+                "voltage_table_note".to_string(),
+                json!(
+                    "NVAPI legacy GetVoltages returned success with an empty table \
+                     (entries=[]); this is not proof the GPU has no voltage domains — \
+                     VoltRails/VoltPolicies/VoltDevices are separate voltage surfaces"
+                ),
+            );
+        }
         // F21: pcie_lanes via GetCurrentPCIEDownstreamWidth reads 0 on
         // an integrated SoC while sysfs reports the real link width.
         let (_sysfs_irq, sysfs_link_width) = linux_sysfs_pci_attrs(target);
@@ -1012,6 +1032,25 @@ pub(super) fn exec_get_lock_status(target: &GpuTarget<'_>) -> CliResult<Value> {
     }))
 }
 
+/// Mark the two PerfPolicies timers with their observed clock kinds while
+/// preserving the raw nanosecond fields. On Linux 580/H200 `timer_ns` is Unix
+/// epoch wall-clock ns while `policy_timers_ns` are host boot-uptime ns; the
+/// two clocks are not directly comparable.
+fn annotate_perf_policy_timers(out: &mut Value) {
+    if let Some(map) = out.as_object_mut() {
+        map.insert("timer_ns_kind".to_string(), json!("unix_epoch"));
+        map.insert("policy_timers_ns_kind".to_string(), json!("boot_uptime"));
+        map.insert(
+            "timer_note".to_string(),
+            json!(
+                "timer_ns is host Unix-epoch wall-clock nanoseconds; policy_timers_ns are \
+                 host boot-uptime nanoseconds (observed on Linux 580 H200) — raw values are \
+                 preserved; do not compare or subtract across the two clocks"
+            ),
+        );
+    }
+}
+
 pub(super) fn exec_get_perf_policies(target: &GpuTarget<'_>) -> CliResult<Value> {
     // PerfPolicies diagnostic: supported limit mask (INFO) vs ACTIVE
     // throttling sources (STATUS `unknown` dword, same PerfFlags bit
@@ -1020,7 +1059,7 @@ pub(super) fn exec_get_perf_policies(target: &GpuTarget<'_>) -> CliResult<Value>
     // pairs with get-lock-status's client-side lock table.
     let info = run(target, QueryGpuInfo)?.output;
     let status = run(target, QueryGpuStatus)?.output;
-    Ok(json!({
+    let mut out = json!({
         "supported": perf_flag_names(info.perf.limits.bits()),
         "supported_raw": info.perf.limits_raw,
         "limit_flags": perf_flag_names(status.perf.limits.bits()),
@@ -1036,7 +1075,9 @@ pub(super) fn exec_get_perf_policies(target: &GpuTarget<'_>) -> CliResult<Value>
         "policy_timers_ns": status.perf.policy_timers_ns,
         "decrease_reasons": status.performance_decrease,
         "decrease_reasons_available": status.performance_decrease.is_some(),
-    }))
+    });
+    annotate_perf_policy_timers(&mut out);
+    Ok(out)
 }
 
 pub(super) fn exec_get_framerate_limit(target: &GpuTarget<'_>) -> CliResult<Value> {
@@ -3310,6 +3351,50 @@ pub(super) fn exec_get_power_command(
     Ok(power_command_json(channel, command, value, false))
 }
 
+/// Unit/kind label for one power-control control row. Real writable rows keep
+/// the known mW/mA units. Mirror rows matched to a non-current-like
+/// (power-shaped) policy whose value is the unbounded sentinel (5001000) have
+/// no trustworthy physical unit, so emit raw/raw rather than labeling the
+/// same sentinel mW vs mA depending on policy subtype.
+fn power_control_row_unit(
+    writable: bool,
+    identity: u32,
+    matched_present: bool,
+    matched_current_like: bool,
+    matched_unbounded_sentinel: bool,
+) -> (&'static str, &'static str) {
+    if writable {
+        match identity {
+            0 => ("mW", "power"),
+            23 => ("mA", "current"),
+            _ => ("raw", "raw"),
+        }
+    } else if matched_present {
+        if matched_unbounded_sentinel && !matched_current_like {
+            ("raw", "raw")
+        } else if matched_current_like {
+            ("mA", "current")
+        } else {
+            ("mW", "power")
+        }
+    } else if identity == 25 {
+        // GB10 policyId-25 family are min==1 current rails.
+        ("mA", "current")
+    } else {
+        ("n/a", "unknown")
+    }
+}
+
+fn power_control_class_note(class: u8, lane_writable: bool) -> &'static str {
+    if !lane_writable && class == 1 {
+        "class 1 = mVolt INFO-probe first hit (Turing/pre-Blackwell descriptors); on this GPU it yielded policy-id mirror rows only — mirror-only output. The identity 0xFFFFFFFF/request-0 phantom channel 255 was filtered; class 2 exposes the same real rows without it."
+    } else if !lane_writable {
+        "class 2 = mVolt INFO-probe/class-2 descriptors (32-channel descriptor set observed on Blackwell and Hopper/580); no identity {0,23} SET-sanctioned row is present on this GPU — all rows are driver mirror rows"
+    } else {
+        "mVolt INFO-probe descriptor classes: 1 = Turing/pre-Blackwell descriptors, 2 = 32-channel class-2 descriptor set observed on Blackwell and Hopper/580; identity {0,23} rows are SET-sanctioned when writable"
+    }
+}
+
 pub(super) fn exec_get_power_control(target: &GpuTarget<'_>) -> CliResult<Value> {
     let Some(snap) = run(target, QueryPowerControl)?.output else {
         return Ok(json!({"supported": false}));
@@ -3399,24 +3484,13 @@ pub(super) fn exec_get_power_control(target: &GpuTarget<'_>) -> CliResult<Value>
                     });
                     let matched_is_current = matched.is_some_and(|p| p.is_current_like());
                     let matched_unbounded = matched.is_some_and(|p| p.is_unbounded_sentinel());
-                    let (unit, unit_kind) = if r.writable {
-                        match r.identity {
-                            0 => ("mW", "power"),
-                            23 => ("mA", "current"),
-                            _ => ("raw", "raw"),
-                        }
-                    } else if let Some(p) = matched {
-                        if p.is_current_like() {
-                            ("mA", "current")
-                        } else {
-                            ("mW", "power")
-                        }
-                    } else if r.identity == 25 {
-                        // GB10 policyId-25 family are min==1 current rails.
-                        ("mA", "current")
-                    } else {
-                        ("n/a", "unknown")
-                    };
+                    let (unit, unit_kind) = power_control_row_unit(
+                        r.writable,
+                        r.identity,
+                        matched.is_some(),
+                        matched_is_current,
+                        matched_unbounded,
+                    );
                     let identity_role = match r.identity {
                         0 => "board-power request (SET target)",
                         23 => "nvvdd-ocp request (SET target)",
@@ -3502,13 +3576,7 @@ pub(super) fn exec_get_power_control(target: &GpuTarget<'_>) -> CliResult<Value>
                     entry
                 })
                 .collect();
-    let class_note = if !lane_writable && snap.class == 1 {
-        "class 1 = mVolt INFO-probe first hit (Turing/pre-Blackwell descriptors); on this GPU it yielded policy-id mirror rows only — mirror-only output. The identity 0xFFFFFFFF/request-0 phantom channel 255 was filtered; class 2 exposes the same real rows without it."
-    } else if !lane_writable {
-        "class 2 = Blackwell mVolt INFO-probe descriptors; no identity {0,23} SET-sanctioned row is present on this GPU — all rows are driver mirror rows"
-    } else {
-        "1 = Turing/pre-Blackwell descriptors, 2 = Blackwell (mVolt INFO-probe semantics)"
-    };
+    let class_note = power_control_class_note(snap.class, lane_writable);
     let hint = if lane_writable {
         "identity {0,23} writable rows are the SET-sanctioned targets (set-power-control); other rows are driver mirrors".to_string()
     } else {
@@ -3620,6 +3688,18 @@ pub(super) fn exec_reset_thermal_inputs(
     }))
 }
 
+/// Thermal channel range plausibility gate (same thresholds as the nvapi-rs
+/// SensorDesc range gate). Raw min/max are Q8 Celsius; accept only
+/// min >= -50 C (-12800), max <= 200 C (51200), and max > min. Implausible
+/// payloads (e.g. the H200 ch6 [-256,255] sentinel) must not be emitted as a
+/// real range_c.
+const THERMAL_RANGE_MIN_Q8: i32 = -50 * 256;
+const THERMAL_RANGE_MAX_Q8: i32 = 200 * 256;
+
+fn thermal_range_plausible_q8(min_q8: i32, max_q8: i32) -> bool {
+    min_q8 >= THERMAL_RANGE_MIN_Q8 && max_q8 <= THERMAL_RANGE_MAX_Q8 && max_q8 > min_q8
+}
+
 pub(super) fn exec_get_thermal_channels(target: &GpuTarget<'_>) -> CliResult<Value> {
     let Some(snap) = run(target, QueryNvapiThermalChannels)?.output else {
         return Ok(json!({"supported": false}));
@@ -3650,7 +3730,7 @@ pub(super) fn exec_get_thermal_channels(target: &GpuTarget<'_>) -> CliResult<Val
             let sibling = (c.therm_dev_prov_idx == 1)
                 .then(|| raw_sibling(c.therm_dev_idx))
                 .flatten();
-            json!({
+            let mut entry = json!({
                 "channel": i,
                 "ch_type": c.ch_type,
                 "ch_class": c.ch_class,
@@ -3659,10 +3739,22 @@ pub(super) fn exec_get_thermal_channels(target: &GpuTarget<'_>) -> CliResult<Val
                 "offset_sw": c.offset_sw,
                 "offset_hw": c.offset_hw,
                 "scaling": c.scaling,
-                "range_c": (c.min_temp != 0 || c.max_temp != 0)
-                    .then_some([c.min_temp / 256, c.max_temp / 256]),
                 "temp_c": snap.status.as_ref().and_then(|s| s.get(i)),
-            })
+            });
+            if c.min_temp != 0 || c.max_temp != 0 {
+                let plausible = thermal_range_plausible_q8(c.min_temp, c.max_temp);
+                entry["range_raw_q8"] = json!([c.min_temp, c.max_temp]);
+                entry["range_plausible"] = json!(plausible);
+                if plausible {
+                    entry["range_c"] = json!([c.min_temp / 256, c.max_temp / 256]);
+                } else {
+                    entry["range_note"] = json!(
+                        "raw Q8 range rejected by plausibility gate (need -50..200 C bounds \
+                         and max > min); range_c omitted"
+                    );
+                }
+            }
+            entry
         })).collect::<Vec<_>>(),
         "status_supported": snap.status.is_some(),
         // RegisterOp raw reads (LACT parity): per-chip GDDR6x/7
@@ -8423,5 +8515,107 @@ mod vbios_linux_readout_tests {
             "{:?}",
             meta.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod review_fix_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn thermal_range_plausibility_gate_accepts_plausible_ranges_and_rejects_sentinels() {
+        // H200 observed ranges (Q8 raw = C * 256).
+        assert!(thermal_range_plausible_q8(-41 * 256, 149 * 256));
+        assert!(thermal_range_plausible_q8(0, 127 * 256));
+        assert!(thermal_range_plausible_q8(-50 * 256, 200 * 256));
+        // H200 ch6 sentinel [-256, 255] C must be rejected.
+        assert!(!thermal_range_plausible_q8(-256 * 256, 255 * 256));
+        // Bounds and ordering.
+        assert!(!thermal_range_plausible_q8(-51 * 256, 100 * 256));
+        assert!(!thermal_range_plausible_q8(0, 201 * 256));
+        assert!(!thermal_range_plausible_q8(100 * 256, 100 * 256));
+        assert!(!thermal_range_plausible_q8(100 * 256, 50 * 256));
+    }
+
+    #[test]
+    fn power_control_unit_marks_non_current_unbounded_sentinel_raw() {
+        // Writable SET-sanctioned rows keep their known units.
+        assert_eq!(
+            power_control_row_unit(true, 0, false, false, false),
+            ("mW", "power")
+        );
+        assert_eq!(
+            power_control_row_unit(true, 23, false, false, false),
+            ("mA", "current")
+        );
+        // H200 ch0-like current-like policy: mA stays trustworthy.
+        assert_eq!(
+            power_control_row_unit(false, 14, true, true, true),
+            ("mA", "current")
+        );
+        // H200 ch12-like non-current policy with the same 5001000 sentinel:
+        // no trustworthy unit, so raw/raw instead of mW/power.
+        assert_eq!(
+            power_control_row_unit(false, 14, true, false, true),
+            ("raw", "raw")
+        );
+        // Non-sentinel power mirror rows keep mW/power.
+        assert_eq!(
+            power_control_row_unit(false, 14, true, false, false),
+            ("mW", "power")
+        );
+        // Unmatched GB10 policyId-25 and unknown rows.
+        assert_eq!(
+            power_control_row_unit(false, 25, false, false, false),
+            ("mA", "current")
+        );
+        assert_eq!(
+            power_control_row_unit(false, 7, false, false, false),
+            ("n/a", "unknown")
+        );
+    }
+
+    #[test]
+    fn power_control_class_note_is_generation_neutral() {
+        let writable = power_control_class_note(2, true);
+        assert!(writable.contains("Blackwell and Hopper/580"), "{writable}");
+        assert!(!writable.contains("2 = Blackwell"), "{writable}");
+        let mirror = power_control_class_note(2, false);
+        assert!(mirror.contains("Blackwell and Hopper/580"), "{mirror}");
+        assert!(!mirror.contains("class 2 = Blackwell"), "{mirror}");
+        let class1 = power_control_class_note(1, false);
+        assert!(class1.contains("class 1 = mVolt INFO-probe"), "{class1}");
+    }
+
+    #[test]
+    fn perf_policy_timer_annotations_keep_raw_values_and_add_kinds() {
+        let mut out = json!({
+            "timer_ns": 1_798_460_669_145_192_992u64,
+            "policy_timers_ns": [1_100_363_550_873_472u64],
+        });
+        annotate_perf_policy_timers(&mut out);
+        assert_eq!(out["timer_ns"], json!(1_798_460_669_145_192_992u64));
+        assert_eq!(out["policy_timers_ns"], json!([1_100_363_550_873_472u64]));
+        assert_eq!(out["timer_ns_kind"], json!("unix_epoch"));
+        assert_eq!(out["policy_timers_ns_kind"], json!("boot_uptime"));
+        let note = out["timer_note"].as_str().unwrap();
+        assert!(note.contains("Unix-epoch"), "{note}");
+        assert!(note.contains("boot-uptime"), "{note}");
+    }
+
+    #[test]
+    fn voltage_table_empty_success_marker_detects_empty_entries_only() {
+        let empty = json!({"voltage_table": {"entries": [], "flags": 0}});
+        assert!(voltage_table_is_empty_success(empty.get("voltage_table")));
+        let nonempty = json!({"voltage_table": {"entries": [{"voltage_uv": 800000}], "flags": 0}});
+        assert!(!voltage_table_is_empty_success(
+            nonempty.get("voltage_table")
+        ));
+        let missing_entries = json!({"voltage_table": {"flags": 0}});
+        assert!(!voltage_table_is_empty_success(
+            missing_entries.get("voltage_table")
+        ));
+        let null = json!({"voltage_table": null});
+        assert!(!voltage_table_is_empty_success(null.get("voltage_table")));
     }
 }

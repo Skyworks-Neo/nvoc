@@ -406,8 +406,8 @@
       "mode": "read-only",
       "nvapi_api": "GetStatus/PowerMonitor/GetAllClocks/PerfPolicies/ECC",
       "nvapi_id": null,
-      "sanity": "Cross-check clocks/temp/power vs nvidia-smi. Linux 580 H200: NVAPI legacy GetECCErrorInfo is QI-absent and GetECCErrorInfoEx returns zero counters, so QueryGpuStatus fills ECC errors from NVML total ECC counters (GPU0 aggregate single=27, GPU1 aggregate double=46 live, matching nvidia-smi). WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits. Fixed-slot Turing 620.70.10: power_rails_w maps every rail but only the declared total channel enters power_rails_sum_w; sanity compares power_rails_sum_w when present (live 29.924 W vs draw 34.388 W -> OK), never the component/input detail map sum.",
-      "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually. Fixed audit false positive on Turing get-status: sanity now prefers power_rails_sum_w over summing the detail-only power_rails_w map.",
+      "sanity": "Cross-check clocks/temp/power vs nvidia-smi. Linux 580 H200: NVAPI legacy GetECCErrorInfo is QI-absent and GetECCErrorInfoEx returns zero counters, so QueryGpuStatus fills ECC errors from NVML total ECC counters (GPU0 aggregate single=27, GPU1 aggregate double=46 live, matching nvidia-smi). WT GB10: ambiguous duplicate rails zeroed/excluded; power_rails_sum_mismatch only at draw >=10 W (idle P8 ~5 W rail sum is not a board sum; emitted under power_rails_sum_low_draw_note); pcie_lanes filled from sysfs; ECC/performance_decrease null when unsupported; perf.active/limits. Fixed-slot Turing 620.70.10: power_rails_w maps every rail but only the declared total channel enters power_rails_sum_w; sanity compares power_rails_sum_w when present (live 29.924 W vs draw 34.388 W -> OK), never the component/input detail map sum. Duplicate rail names (H200 InputNvvdd/InputSram/OutputNvvdd) are disambiguated as Name[bitN] (channel_bit, or Name[ordN] when absent) so every reading survives in power_rails_w and power_rails_sum_w semantics stay unchanged; empty legacy voltage_table success emits voltage_table_note (empty table is not proof of no voltage domains); thermal SensorDesc ranges are gated to [-50..200] C with max > min.",
+      "notes": "Fixed (WT) for rails/pcie/ECC/performance_decrease; residual perf.active/limits semantics reviewed manually. Fixed audit false positive on Turing get-status: sanity now prefers power_rails_sum_w over summing the detail-only power_rails_w map. H200 duplicate power-rail names no longer overwrite earlier readings in power_rails_w; empty voltage_table success is annotated with voltage_table_note instead of implying no voltage domains.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "clocks",
@@ -424,7 +424,8 @@
         "power_rails_w",
         "p0_voltage",
         "d_notifier",
-        "pcie_link_switch_error_info"
+        "pcie_link_switch_error_info",
+        "voltage_table_note"
       ]
     },
     {
@@ -535,8 +536,8 @@
       "mode": "read-only",
       "nvapi_api": "ClientTgpWattGetStatus class1 (0x2786E0)",
       "nvapi_id": "0x8B3E7343",
-      "sanity": "Control big-packet rows; class1/class2 geometry. GB10 class1 rows ch2..13; phantom ch255 identity 0xFFFFFFFF request 0 is filtered from output; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false. Windows 621.01 RTX 2070 rows annotate raw request values via request_raw plus explanatory display strings (e.g. unbounded sentinel 5001000 raw) — *_raw/display/control.values sentinel text is exempt from audit suspicious heuristics.",
-      "notes": "Audit WRONG-VALUE legacy phantom/identity issue fixed; Windows display/raw sentinel annotations are truthful, not SUSPICIOUS.",
+      "sanity": "Control big-packet rows; class1/class2 geometry. Class wording is generation-neutral: class 1 = Turing/pre-Blackwell descriptors, class 2 = 32-channel mVolt INFO-probe/class-2 descriptor set observed on Blackwell and Hopper/580 (H200 returns class 2). GB10 class1 rows ch2..13; phantom ch255 identity 0xFFFFFFFF request 0 is filtered from output; identities are policy_id (18/19/21/25) not roles {0,23}; all writable:false. Windows 621.01 RTX 2070 rows annotate raw request values via request_raw plus explanatory display strings (e.g. unbounded sentinel 5001000 raw) — *_raw/display/control.values sentinel text is exempt from audit suspicious heuristics. Writable identity {0,23} rows keep mW/mA units; mirror rows matched to a non-current unbounded-sentinel policy emit unit/unit_kind raw/raw instead of disagreeing mW vs mA across policy subtypes.",
+      "notes": "Audit WRONG-VALUE legacy phantom/identity issue fixed; Windows display/raw sentinel annotations are truthful, not SUSPICIOUS. Class-2 wording no longer labels Hopper/580 as Blackwell-only; non-current unbounded sentinel rows use raw/raw units while real writable rows keep mW/mA.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "class",
@@ -573,8 +574,8 @@
       "mode": "read-only",
       "nvapi_api": "GetStatus/PowerMonitor per-rail detail (0xC12EB19E/0xF40238EF) + NVML board draw/limit",
       "nvapi_id": "0xF40238EF",
-      "sanity": "Detailed per-rail PowerMonitor view split from get-status: supported flag + reason when unavailable, per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML power_draw_w, full detail rows (raw offsets/confidence/contributes_to_total/is_total_channel), and confidence legend. Fixed 12-byte per-channel slot decode (0x08 + 12*bit) elects only the driver-declared total channel (total_gpu_channel_idx, fallback InputTotalBoard/InputTotalBoard2) as is_total_channel=true, so only that channel contributes to power_rails_sum_w; component/aggregate/input/output rails stay detail-only and ambiguous rails are excluded. Legacy heuristic outputs without is_total_channel still require Measured/Inferred trusted readings. A mismatch note is emitted only if even the total-channel sum exceeds NVML draw by >50% at draw >=10 W; idle (<10 W) excess goes to power_rails_sum_low_draw_note; watts are exact f64 mW/1000 values.",
-      "notes": "Fixed power-rail double counting: shared full-board offsets are no longer attributed/summed across inferred component channels; only the declared total channel enters power_rails_sum_w, and detail rows expose is_total_channel/contributes_to_total for auditability. Unsupported path returns supported:false + reason with empty detail and legend; self-disclosed mismatch remains a diagnostic warning.",
+      "sanity": "Detailed per-rail PowerMonitor view split from get-status: supported flag + reason when unavailable, per-rail watts with confidence markers (Measured plain / Inferred ~ / Ambiguous ?), contributing sum vs NVML power_draw_w, full detail rows (raw offsets/confidence/contributes_to_total/is_total_channel), and confidence legend. Fixed 12-byte per-channel slot decode (0x08 + 12*bit) elects only the driver-declared total channel (total_gpu_channel_idx, fallback InputTotalBoard/InputTotalBoard2) as is_total_channel=true, so only that channel contributes to power_rails_sum_w; component/aggregate/input/output rails stay detail-only and ambiguous rails are excluded. Duplicate descriptor rail names (H200: InputNvvdd bits 1/8, InputSram bits 2/9, OutputNvvdd bits 17/19/20) are disambiguated for every occurrence as Name[bitN] using channel_bit (or Name[ordN] when channel_bit is absent; confidence suffix kept after the tag); unique names keep their existing plain/suffix keys, no nonzero reading is overwritten, detail is unchanged, and power_rails_sum_w semantics stay unchanged. Legacy heuristic outputs without is_total_channel still require Measured/Inferred trusted readings. A mismatch note is emitted only if even the total-channel sum exceeds NVML draw by >50% at draw >=10 W; idle (<10 W) excess goes to power_rails_sum_low_draw_note; watts are exact f64 mW/1000 values.",
+      "notes": "Fixed power-rail double counting: shared full-board offsets are no longer attributed/summed across inferred component channels; only the declared total channel enters power_rails_sum_w, and detail rows expose is_total_channel/contributes_to_total for auditability. Fixed duplicate rail_name overwrite in power_rails_w: repeated names are deterministically keyed by channel bit (Name[bitN], ordinal fallback Name[ordN]) so every reading survives; legend documents duplicate_names. Unsupported path returns supported:false + reason with empty detail and legend; self-disclosed mismatch remains a diagnostic warning.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
@@ -979,8 +980,8 @@
       "mode": "read-only",
       "nvapi_api": "ThermChannel Info 0x0BC8163D / Status 0x65FE3AAD / Control 0xA933CE98; RegisterOp 0x2EB3C140",
       "nvapi_id": "0x0BC8163D / 0x65FE3AAD / 0xA933CE98 / 0x2EB3C140",
-      "sanity": "GB10: GPU_AVG ch2 ~45 C populated, channel_mask 0xFFFF; inputs mask 0x3F; non-root register_views.blackwell_hotspot_register_c null, root reads poison 0xBADF1100 decoded as 17 C (wrong vs GPU_AVG).",
-      "notes": "Audit WRONG-VALUE (hotspot poison/different decode).",
+      "sanity": "GB10: GPU_AVG ch2 ~45 C populated, channel_mask 0xFFFF; inputs mask 0x3F; non-root register_views.blackwell_hotspot_register_c null, root reads poison 0xBADF1100 decoded as 17 C (wrong vs GPU_AVG). Thermal channel range gate: range_c is emitted only when the raw Q8 min/max satisfy min >= -50 C (-12800), max <= 200 C (51200), and max > min; otherwise range_c is omitted and raw bounds stay in range_raw_q8 with range_plausible=false/range_note (H200 ch6 [-256,255] sentinel rejected; -41..149 and 0..127 accepted).",
+      "notes": "Audit WRONG-VALUE (hotspot poison/different decode). Fixed implausible thermal range emission: H200 ch6 [-256,255] C sentinel is no longer presented as a real range_c; raw Q8 bounds are preserved under range_raw_q8, non-primary channel targets follow descriptor ch_type, and the formatter renders rejected/absent ranges gracefully.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "channels",
@@ -1309,8 +1310,8 @@
       "mode": "read-only",
       "nvapi_api": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C; GetPerfDecreaseInfo 0x7F7F4600",
       "nvapi_id": "0x409D9841 / 0x3D358A0C / 0x7F7F4600",
-      "sanity": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C / GetPerfDecreaseInfo 0x7F7F4600. GB10: GetPerfDecreaseInfo is QI NULL -> decrease_reasons=null + decrease_reasons_available=false instead of fabricated bits; active_raw/limits_note/active_note explain unresolved raw masks. Live Turing 620.70.10: supported_raw=63, supported=[power-limit/thermal-limit/voltage-rel-limit/voltage-op-limit/no-load-limit/unknown-32], active=null active_raw=15, decrease_reasons=null decrease_reasons_available=false, timer_ns/policy_timers_ns populated; limit_flags/limit_flags_raw are live-state dependent (observed raw=4 voltage-rel-limit and raw=16 no-load-limit across runs); sanity rule stays null-safe.",
-      "notes": "Fixed: decrease_reasons unavailable is explicit (null + availability flag) rather than fabricated bits; raw mask/notes fields exposed. Catalog fields refreshed to current output shape; Turing 620.70.10 live active=null/active_raw=15/decrease_reasons=null and dynamic limit_flags documented.",
+      "sanity": "PerfPoliciesGetInfo 0x409D9841 / GetStatus 0x3D358A0C / GetPerfDecreaseInfo 0x7F7F4600. GB10: GetPerfDecreaseInfo is QI NULL -> decrease_reasons=null + decrease_reasons_available=false instead of fabricated bits; active_raw/limits_note/active_note explain unresolved raw masks. Live Turing 620.70.10: supported_raw=63, supported=[power-limit/thermal-limit/voltage-rel-limit/voltage-op-limit/no-load-limit/unknown-32], active=null active_raw=15, decrease_reasons=null decrease_reasons_available=false, timer_ns/policy_timers_ns populated; limit_flags/limit_flags_raw are live-state dependent (observed raw=4 voltage-rel-limit and raw=16 no-load-limit across runs); sanity rule stays null-safe. Timer fields are annotated without changing raw values: timer_ns_kind=\"unix_epoch\" (wall-clock ns) vs policy_timers_ns_kind=\"boot_uptime\" (host uptime ns, observed on Linux 580 H200), plus timer_note.",
+      "notes": "Fixed: decrease_reasons unavailable is explicit (null + availability flag) rather than fabricated bits; raw mask/notes fields exposed. Catalog fields refreshed to current output shape; Turing 620.70.10 live active=null/active_raw=15/decrease_reasons=null and dynamic limit_flags documented. PerfPolicies timer_ns (Unix epoch ns) and policy_timers_ns (boot uptime ns) now carry explicit kind/note fields while keeping raw values.",
       "notes_basis": "manual audit annotations (GB10 620.73.04 reference + Windows 621.01/621.40 findings); not automatically derived from live output",
       "fields": [
         "supported",
@@ -1322,7 +1323,10 @@
         "active_raw",
         "active_note",
         "timer_ns",
+        "timer_ns_kind",
         "policy_timers_ns",
+        "policy_timers_ns_kind",
+        "timer_note",
         "decrease_reasons",
         "decrease_reasons_available"
       ]
