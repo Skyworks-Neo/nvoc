@@ -1354,8 +1354,9 @@ mod tests {
 // cannot see it: a table that never arrived leaves
 // [`FabricTree::table_available`] false and the front-ends refuse the fabric
 // writes outright. (A table whose ext slots come back undecoded — Blackwell
-// today — is a card we cannot yet see the relation *of*; it reads as a table
-// declaring no edge and writes raw, see [`FabricTree::from_table`].)
+// today — is gated by `fabric_ext_unavailable`; `FabricTree::from_table`
+// also reports it as UNKNOWN rather than treating zeroed ext data as
+// "declares no edges".)
 //
 // ## Net semantics
 //

@@ -3477,7 +3477,11 @@ mod tests {
             AutoApplyVerdict::Accepted { selected: false }
         );
         assert_eq!(
-            auto_apply_verdict(bdf, &DeviceUpProbe::Down, &[other_rejected.clone()]),
+            auto_apply_verdict(
+                bdf,
+                &DeviceUpProbe::Down,
+                std::slice::from_ref(&other_rejected)
+            ),
             AutoApplyVerdict::DeviceDown
         );
         // Target rejection still wins over an unavailable probe (fail-safe).
@@ -3486,7 +3490,7 @@ mod tests {
             reason: "nvidia-smi pci.bus_id probe unavailable: spawn failed".to_string(),
         };
         assert_eq!(
-            auto_apply_verdict(bdf, &unavailable, &[target_rejected.clone()]),
+            auto_apply_verdict(bdf, &unavailable, std::slice::from_ref(&target_rejected)),
             AutoApplyVerdict::Rejected
         );
         assert_eq!(
