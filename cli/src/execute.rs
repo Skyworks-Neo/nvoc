@@ -700,6 +700,41 @@ fn voltage_table_is_empty_success(value: Option<&Value>) -> bool {
         .is_some_and(|entries| entries.is_empty())
 }
 
+/// Apply Linux ECC error provenance / fail-closed presentation to the
+/// serialized `get-status` `ecc` object.
+///
+/// Always records `errors_source` (`"nvapi"` | `"nvml"` | `"unavailable"`).
+/// When no source produced counters (NVAPI all-zero/unavailable and the NVML
+/// total-ECC fallback declined), `errors` is nulled and an explicit note is
+/// added instead of presenting the NVAPI zero defaults as measurements.
+/// Returns `true` when the source is unavailable.
+fn apply_linux_ecc_provenance(
+    ecc: &mut serde_json::Map<String, Value>,
+    source: &str,
+    errors: Option<Value>,
+) -> bool {
+    match (source, errors) {
+        ("unavailable", _) | (_, None) => {
+            ecc.insert("errors_source".to_string(), json!("unavailable"));
+            ecc.insert("errors".to_string(), Value::Null);
+            ecc.insert(
+                "note".to_string(),
+                json!(
+                    "NVAPI ECC error counters are all-zero/unavailable and the NVML \
+                     total-ECC fallback did not return data; ECC error counts are \
+                     unavailable, not measured zeros"
+                ),
+            );
+            true
+        }
+        (_, Some(errors)) => {
+            ecc.insert("errors_source".to_string(), json!(source));
+            ecc.insert("errors".to_string(), errors);
+            false
+        }
+    }
+}
+
 pub(super) fn exec_get_status(target: &GpuTarget<'_>, invocation: &Invocation) -> CliResult<Value> {
     let verbose = option_bool(invocation, "verbose", false)?;
     let status = run(target, QueryGpuStatus)?.output;
@@ -760,6 +795,27 @@ pub(super) fn exec_get_status(target: &GpuTarget<'_>, invocation: &Invocation) -
                                 ),
                             );
                 }
+            }
+        }
+        // P2-6: on Linux, record whether the ECC counters came from NVAPI or
+        // the NVML total-ECC fallback; if neither produced data (NVAPI
+        // all-zero defaults and the four NVML queries failed/unavailable),
+        // fail closed — null the errors and add a note instead of presenting
+        // fake zeros as measured. Windows is unchanged.
+        if cfg!(target_os = "linux")
+            && let Some(ecc) = map.get_mut("ecc").and_then(Value::as_object_mut)
+        {
+            if ecc.get("supported").and_then(Value::as_bool) == Some(false) {
+                // Existing unsupported-ECC note/fields stay as-is; there is no
+                // measured error source.
+                ecc.insert("errors_source".to_string(), json!("unavailable"));
+            } else {
+                let (resolved, source) = nvoc_core::operation::resolve_status_ecc_errors(target);
+                let errors = match resolved {
+                    Some(errors) => Some(serde_json::to_value(errors)?),
+                    None => None,
+                };
+                apply_linux_ecc_provenance(ecc, source.as_str(), errors);
             }
         }
         // NVAPI's power topology reports a dimensionless percentage and
@@ -1033,9 +1089,11 @@ pub(super) fn exec_get_lock_status(target: &GpuTarget<'_>) -> CliResult<Value> {
 }
 
 /// Mark the two PerfPolicies timers with their observed clock kinds while
-/// preserving the raw nanosecond fields. On Linux 580/H200 `timer_ns` is Unix
-/// epoch wall-clock ns while `policy_timers_ns` are host boot-uptime ns; the
-/// two clocks are not directly comparable.
+/// preserving the raw nanosecond fields. Observed on Linux 580 H200 and
+/// Windows 621.01: `timer_ns` read as host Unix-epoch wall-clock ns while
+/// `policy_timers_ns` read as host boot-uptime ns. The exact clock semantics
+/// are unconfirmed (the driver does not document them) and the two clocks are
+/// not directly comparable.
 fn annotate_perf_policy_timers(out: &mut Value) {
     if let Some(map) = out.as_object_mut() {
         map.insert("timer_ns_kind".to_string(), json!("unix_epoch"));
@@ -1043,9 +1101,10 @@ fn annotate_perf_policy_timers(out: &mut Value) {
         map.insert(
             "timer_note".to_string(),
             json!(
-                "timer_ns is host Unix-epoch wall-clock nanoseconds; policy_timers_ns are \
-                 host boot-uptime nanoseconds (observed on Linux 580 H200) — raw values are \
-                 preserved; do not compare or subtract across the two clocks"
+                "timer_ns appears to be host Unix-epoch wall-clock nanoseconds and \
+                 policy_timers_ns host boot-uptime nanoseconds (observed on Linux 580 H200 and \
+                 Windows 621.01; exact clock semantics unconfirmed) — raw values are preserved; \
+                 do not compare or subtract across the two clocks"
             ),
         );
     }
@@ -3352,10 +3411,11 @@ pub(super) fn exec_get_power_command(
 }
 
 /// Unit/kind label for one power-control control row. Real writable rows keep
-/// the known mW/mA units. Mirror rows matched to a non-current-like
-/// (power-shaped) policy whose value is the unbounded sentinel (5001000) have
-/// no trustworthy physical unit, so emit raw/raw rather than labeling the
-/// same sentinel mW vs mA depending on policy subtype.
+/// the known mW/mA units. Any mirror row matched to a policy whose value is the
+/// unbounded sentinel (5001000) is not a real limit and has no trustworthy
+/// physical unit, so emit raw/raw regardless of whether the policy is
+/// current-like; this matches the display path, which treats every matched
+/// unbounded sentinel as "raw (not a real limit)".
 fn power_control_row_unit(
     writable: bool,
     identity: u32,
@@ -3370,7 +3430,7 @@ fn power_control_row_unit(
             _ => ("raw", "raw"),
         }
     } else if matched_present {
-        if matched_unbounded_sentinel && !matched_current_like {
+        if matched_unbounded_sentinel {
             ("raw", "raw")
         } else if matched_current_like {
             ("mA", "current")
@@ -3700,6 +3760,28 @@ fn thermal_range_plausible_q8(min_q8: i32, max_q8: i32) -> bool {
     min_q8 >= THERMAL_RANGE_MIN_Q8 && max_q8 <= THERMAL_RANGE_MAX_Q8 && max_q8 > min_q8
 }
 
+/// Annotate a thermal-channel JSON object with the raw Q8 range and its
+/// plausibility verdict. Zero/zero ranges stay absent. Plausible ranges also
+/// emit `range_c`; rejected payloads keep `range_raw_q8` + `range_plausible`
+/// and add `range_note` while omitting `range_c`, so a sentinel range is never
+/// presented as a real temperature range.
+fn attach_thermal_range_fields(entry: &mut Value, min_q8: i32, max_q8: i32) {
+    if min_q8 == 0 && max_q8 == 0 {
+        return;
+    }
+    let plausible = thermal_range_plausible_q8(min_q8, max_q8);
+    entry["range_raw_q8"] = json!([min_q8, max_q8]);
+    entry["range_plausible"] = json!(plausible);
+    if plausible {
+        entry["range_c"] = json!([min_q8 / 256, max_q8 / 256]);
+    } else {
+        entry["range_note"] = json!(
+            "raw Q8 range rejected by plausibility gate (need -50..200 C bounds \
+             and max > min); range_c omitted"
+        );
+    }
+}
+
 pub(super) fn exec_get_thermal_channels(target: &GpuTarget<'_>) -> CliResult<Value> {
     let Some(snap) = run(target, QueryNvapiThermalChannels)?.output else {
         return Ok(json!({"supported": false}));
@@ -3741,19 +3823,7 @@ pub(super) fn exec_get_thermal_channels(target: &GpuTarget<'_>) -> CliResult<Val
                 "scaling": c.scaling,
                 "temp_c": snap.status.as_ref().and_then(|s| s.get(i)),
             });
-            if c.min_temp != 0 || c.max_temp != 0 {
-                let plausible = thermal_range_plausible_q8(c.min_temp, c.max_temp);
-                entry["range_raw_q8"] = json!([c.min_temp, c.max_temp]);
-                entry["range_plausible"] = json!(plausible);
-                if plausible {
-                    entry["range_c"] = json!([c.min_temp / 256, c.max_temp / 256]);
-                } else {
-                    entry["range_note"] = json!(
-                        "raw Q8 range rejected by plausibility gate (need -50..200 C bounds \
-                         and max > min); range_c omitted"
-                    );
-                }
-            }
+            attach_thermal_range_fields(&mut entry, c.min_temp, c.max_temp);
             entry
         })).collect::<Vec<_>>(),
         "status_supported": snap.status.is_some(),
@@ -8538,6 +8608,97 @@ mod review_fix_helpers_tests {
     }
 
     #[test]
+    fn thermal_channel_range_fields_split_plausible_and_rejected() {
+        // Plausible range: raw Q8 + verdict + Celsius range, no note.
+        let mut plausible = json!({"channel": 0});
+        attach_thermal_range_fields(&mut plausible, -41 * 256, 149 * 256);
+        assert_eq!(plausible["range_raw_q8"], json!([-41 * 256, 149 * 256]));
+        assert_eq!(plausible["range_plausible"], json!(true));
+        assert_eq!(plausible["range_c"], json!([-41, 149]));
+        assert!(plausible.get("range_note").is_none());
+
+        // Rejected H200 ch6 sentinel: raw Q8 + verdict false + note, no range_c.
+        let mut rejected = json!({"channel": 6});
+        attach_thermal_range_fields(&mut rejected, -256 * 256, 255 * 256);
+        assert_eq!(rejected["range_raw_q8"], json!([-256 * 256, 255 * 256]));
+        assert_eq!(rejected["range_plausible"], json!(false));
+        assert!(rejected.get("range_c").is_none());
+        assert_eq!(
+            rejected["range_note"],
+            json!(
+                "raw Q8 range rejected by plausibility gate (need -50..200 C bounds and max > min); range_c omitted"
+            )
+        );
+
+        // Zero/zero payload omits every range field (previous behavior).
+        let mut zero = json!({"channel": 7});
+        attach_thermal_range_fields(&mut zero, 0, 0);
+        for key in ["range_raw_q8", "range_plausible", "range_c", "range_note"] {
+            assert!(zero.get(key).is_none(), "{key} should be absent: {zero}");
+        }
+    }
+
+    #[test]
+    fn ecc_provenance_fails_closed_when_fallback_declined() {
+        // Supported ECC whose NVAPI payload is all-zero while the NVML
+        // fallback was unavailable/declined: errors must be null + source
+        // unavailable + explicit note, not fake measured zeros.
+        let mut ecc = serde_json::Map::new();
+        ecc.insert("supported".into(), json!(true));
+        ecc.insert("enabled".into(), json!(true));
+        ecc.insert(
+            "errors".into(),
+            json!({
+                "current": {"single_bit_errors": 0, "double_bit_errors": 0},
+                "aggregate": {"single_bit_errors": 0, "double_bit_errors": 0}
+            }),
+        );
+        assert!(apply_linux_ecc_provenance(&mut ecc, "unavailable", None));
+        assert_eq!(ecc["errors_source"], json!("unavailable"));
+        assert_eq!(ecc["errors"], Value::Null);
+        assert!(
+            ecc["note"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable, not measured zeros")
+        );
+        // Existing supported/enabled semantics are preserved.
+        assert_eq!(ecc["supported"], json!(true));
+        assert_eq!(ecc["enabled"], json!(true));
+
+        // A missing payload is treated as unavailable regardless of the
+        // reported source label.
+        let mut ecc = serde_json::Map::new();
+        assert!(apply_linux_ecc_provenance(&mut ecc, "nvml", None));
+        assert_eq!(ecc["errors_source"], json!("unavailable"));
+        assert_eq!(ecc["errors"], Value::Null);
+
+        // NVAPI and NVML sources keep their counters and carry no fail-closed
+        // note.
+        for (source, counters) in [
+            (
+                "nvapi",
+                json!({"current": {"single_bit_errors": 3}, "aggregate": {}}),
+            ),
+            (
+                "nvml",
+                json!({"current": {"single_bit_errors": 0}, "aggregate": {"double_bit_errors": 46}}),
+            ),
+        ] {
+            let mut ecc = serde_json::Map::new();
+            ecc.insert("supported".into(), json!(true));
+            assert!(!apply_linux_ecc_provenance(
+                &mut ecc,
+                source,
+                Some(counters.clone())
+            ));
+            assert_eq!(ecc["errors_source"], json!(source));
+            assert_eq!(ecc["errors"], counters);
+            assert!(ecc.get("note").is_none());
+        }
+    }
+
+    #[test]
     fn power_control_unit_marks_non_current_unbounded_sentinel_raw() {
         // Writable SET-sanctioned rows keep their known units.
         assert_eq!(
@@ -8548,16 +8709,23 @@ mod review_fix_helpers_tests {
             power_control_row_unit(true, 23, false, false, false),
             ("mA", "current")
         );
-        // H200 ch0-like current-like policy: mA stays trustworthy.
+        // Any matched unbounded sentinel is not a real limit: even a
+        // current-like policy reports raw/raw so unit fields agree with the
+        // display path ("raw (not a real limit)").
         assert_eq!(
             power_control_row_unit(false, 14, true, true, true),
-            ("mA", "current")
+            ("raw", "raw")
         );
         // H200 ch12-like non-current policy with the same 5001000 sentinel:
         // no trustworthy unit, so raw/raw instead of mW/power.
         assert_eq!(
             power_control_row_unit(false, 14, true, false, true),
             ("raw", "raw")
+        );
+        // Non-sentinel current-like mirror rows keep mA/current.
+        assert_eq!(
+            power_control_row_unit(false, 14, true, true, false),
+            ("mA", "current")
         );
         // Non-sentinel power mirror rows keep mW/power.
         assert_eq!(
@@ -8599,6 +8767,16 @@ mod review_fix_helpers_tests {
         assert_eq!(out["timer_ns_kind"], json!("unix_epoch"));
         assert_eq!(out["policy_timers_ns_kind"], json!("boot_uptime"));
         let note = out["timer_note"].as_str().unwrap();
+        // Note reflects the observation basis and uncertainty rather than
+        // asserting universal clock semantics.
+        assert!(note.contains("appears to be"), "{note}");
+        assert!(
+            note.contains("observed on Linux 580 H200 and Windows 621.01"),
+            "{note}"
+        );
+        assert!(note.contains("unconfirmed"), "{note}");
+        assert!(note.contains("raw values are preserved"), "{note}");
+        assert!(note.contains("do not compare"), "{note}");
         assert!(note.contains("Unix-epoch"), "{note}");
         assert!(note.contains("boot-uptime"), "{note}");
     }

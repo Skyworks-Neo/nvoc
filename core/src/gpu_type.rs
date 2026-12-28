@@ -138,12 +138,11 @@ pub fn detect_gpu_type(gpu_name: &str, codename: &str) -> GpuType {
         && !combined.contains("GeForce");
     let is_quadro = combined.contains("Quadro");
     let is_tesla = combined.contains("Tesla");
+    // Hopper SKU tokens use the same exact alphanumeric-boundary matching as
+    // the final Hopper fallback: "H2000"/"H1000"/"GH2000" must not mark a
+    // non-Hopper codename as server.
     let is_server = is_tesla
-        || combined.contains("H100")
-        || combined.contains("H200")
-        || combined.contains("H800")
-        || combined.contains("H20")
-        || combined.contains("GH200")
+        || has_hopper_product_token(gpu_name, codename)
         || combined.contains("A100")
         || combined.contains("A800")
         || combined.contains("B100")
@@ -1297,9 +1296,30 @@ mod tests {
                 "{name:?}/{codename:?}"
             );
         }
-        // Boundary matching: H2000/H1000-like tokens must not overmatch.
+        // Boundary matching: H2000/H1000-like tokens must not overmatch,
+        // including when combined with a non-Hopper codename (the server
+        // token check must not flip Ada/Ampere parts to server families).
         assert_eq!(detect_gpu_type("NVIDIA H2000", ""), GpuType::Unknown);
         assert_eq!(detect_gpu_type("NVIDIA H1000", ""), GpuType::Unknown);
+        assert_eq!(detect_gpu_type("NVIDIA GH2000", ""), GpuType::Unknown);
+        assert_eq!(
+            detect_gpu_type("NVIDIA H2000", "AD102"),
+            GpuType::Desktop40Series
+        );
+        assert_eq!(
+            detect_gpu_type("NVIDIA H1000", "GA102"),
+            GpuType::Desktop30Series
+        );
+        assert_eq!(
+            detect_gpu_type("NVIDIA GH2000", "GB202"),
+            GpuType::Desktop50Series
+        );
+        // Real Hopper tokens still classify as server when paired with a
+        // non-empty codename (kept behavior for actual server SKUs).
+        assert_eq!(
+            detect_gpu_type("NVIDIA H200", "AD102"),
+            GpuType::ServerLovelace
+        );
 
         let hopper_arch = ::nvapi::ArchInfo {
             arch: ::nvapi::Architecture::from_raw(

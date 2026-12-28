@@ -60,6 +60,46 @@ pub const SMI_QUERY_ARG: &str = "--query-gpu=name,uuid,driver_version,vbios_vers
 const SMI_LEGACY_QUERY_ARG: &str = "--query-gpu=name,uuid,driver_version,vbios_version,pci.bus_id,pstate,temperature.gpu,power.draw,utilization.gpu";
 const SMI_LEGACY_FIELD_COUNT: usize = 9;
 
+/// True when a failed primary health query failed specifically because the
+/// `nvidia-smi` build does not recognize the requested recovery field/query.
+/// Timeouts, spawn errors, and unrelated failures must keep the primary
+/// diagnostics instead of falling back to the legacy 9-field query.
+fn recovery_query_field_unsupported(res: &RunResult) -> bool {
+    if res.spawn_error.is_some() || res.timed_out || res.rc == Some(0) {
+        return false;
+    }
+    let stderr = res.stderr.to_ascii_lowercase();
+    stderr.contains("gpu_recovery_action")
+        || stderr.contains("not a valid field")
+        || stderr.contains("invalid field")
+        || stderr.contains("unknown field")
+        || stderr.contains("invalid query")
+        || stderr.contains("unknown query")
+}
+
+/// True when a kernel-log payload is empty or contains only no-entries
+/// placeholder notices (e.g. journalctl's `-- No entries --`). Such payloads
+/// are not proof that the kernel log was readable.
+fn kernel_log_payload_is_placeholder(stdout: &str) -> bool {
+    for line in stdout.lines() {
+        let normalized = line
+            .trim()
+            .trim_matches(|ch: char| ch == '-' || ch == '[' || ch == ']' || ch.is_whitespace())
+            .trim()
+            .to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        if !matches!(
+            normalized.as_str(),
+            "no entries" | "no entries found" | "no kernel entries"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Child environment as a vector of key/value pairs.
 pub type ChildEnv = Vec<(OsString, OsString)>;
 
@@ -566,7 +606,10 @@ impl XidGuard {
                 "cat".to_string(),
             ];
             let res = exec.run(&argv, Duration::from_secs(15), &self.scan_env);
-            if res.rc == Some(0) && !res.timed_out && !res.stdout.trim().is_empty() {
+            if res.rc == Some(0)
+                && !res.timed_out
+                && !kernel_log_payload_is_placeholder(&res.stdout)
+            {
                 self.backend = "journalctl".to_string();
                 self.baseline_hits = extract_xid_lines(&res.stdout);
                 return Ok(());
@@ -575,7 +618,10 @@ impl XidGuard {
         if let Some(dmesg) = &self.dmesg {
             let argv = vec![dmesg.to_string_lossy().into_owned()];
             let res = exec.run(&argv, Duration::from_secs(15), &self.scan_env);
-            if res.rc == Some(0) && !res.timed_out && !res.stdout.trim().is_empty() {
+            if res.rc == Some(0)
+                && !res.timed_out
+                && !kernel_log_payload_is_placeholder(&res.stdout)
+            {
                 self.backend = "dmesg".to_string();
                 self.baseline_hits = extract_xid_lines(&res.stdout);
                 return Ok(());
@@ -772,7 +818,58 @@ pub struct HealthReport {
     pub query_stderr: String,
 }
 
+/// Normalize a `gpu_recovery_action` cell by trimming whitespace and any
+/// enclosing brackets/parentheses (e.g. `[N/A]`, `[Not Supported]`).
+fn normalize_recovery_action_value(value: &str) -> &str {
+    let mut trimmed = value.trim();
+    loop {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2
+            && matches!(
+                (bytes[0], bytes[bytes.len() - 1]),
+                (b'[', b']') | (b'(', b')') | (b'{', b'}')
+            )
+        {
+            trimmed = trimmed[1..trimmed.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
+/// `nvidia-smi` reports no recovery action with `None`, `N/A` or
+/// `Not Supported` (case-insensitive, optionally bracketed).
+fn is_benign_recovery_action(value: &str) -> bool {
+    matches!(
+        normalize_recovery_action_value(value)
+            .to_ascii_lowercase()
+            .as_str(),
+        "none" | "n/a" | "not supported"
+    )
+}
+
+fn gpu_row_identity(row: &BTreeMap<String, String>) -> String {
+    let uuid = row.get("uuid").map(|v| v.trim()).filter(|v| !v.is_empty());
+    let pci_bus_id = row
+        .get("pci_bus_id")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
+    match (uuid, pci_bus_id) {
+        (Some(uuid), Some(pci_bus_id)) => format!("uuid={uuid}, pci_bus_id={pci_bus_id}"),
+        (Some(uuid), None) => format!("uuid={uuid}"),
+        (None, Some(pci_bus_id)) => format!("pci_bus_id={pci_bus_id}"),
+        (None, None) => "identity=unknown".to_string(),
+    }
+}
+
 /// Verify `nvidia-smi` works and the GPU does not report "requires reset".
+///
+/// The `nvidia-smi` query is host-global (no `-g` selector):
+/// `gpu_recovery_action` is checked for every visible GPU, so one GPU marked
+/// `Reset` fails the health check even when a probe targets another GPU with
+/// `-g`. This is intentional — a reset-required GPU makes the host unsafe for
+/// further catalog probes.
 pub fn check_gpu_health(
     exec: &dyn ProcessExecutor,
     child_env: &[(OsString, OsString)],
@@ -792,9 +889,7 @@ pub fn check_gpu_health(
     let plain = exec.run(&plain_argv, timeout, child_env);
     let mut query = exec.run(&query_argv, timeout, child_env);
     let mut query_fields: &[&str] = &SMI_QUERY_FIELDS;
-    if query.spawn_error.is_none()
-        && (query.rc != Some(0) || query.timed_out || query.stdout.trim().is_empty())
-    {
+    if recovery_query_field_unsupported(&query) {
         let legacy = exec.run(&legacy_query_argv, timeout, child_env);
         if legacy.spawn_error.is_none()
             && legacy.rc == Some(0)
@@ -830,19 +925,36 @@ pub fn check_gpu_health(
             }
         }
     }
-    let recovery_action = rows.iter().find_map(|row| {
-        row.get("gpu_recovery_action").and_then(|action| {
-            let trimmed = action.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            let benign = trimmed.is_empty()
-                || matches!(lower.as_str(), "none" | "n/a" | "[n/a]" | "not supported");
-            (!benign).then(|| trimmed.to_string())
-        })
-    });
+    let recovery_field_requested = query_fields.contains(&"gpu_recovery_action");
+    let mut recovery_match: Option<String> = None;
+    let mut recovery_unavailable = false;
+    if query.rc == Some(0) && !query.stdout.trim().is_empty() && recovery_field_requested {
+        for row in &rows {
+            let identity = gpu_row_identity(row);
+            match row.get("gpu_recovery_action").map(|value| value.trim()) {
+                Some(value) if !value.is_empty() => {
+                    if !is_benign_recovery_action(value) {
+                        recovery_match = Some(format!(
+                            "gpu_recovery_action={} ({identity})",
+                            normalize_recovery_action_value(value)
+                        ));
+                        break;
+                    }
+                }
+                Some(_) => {
+                    recovery_unavailable = true;
+                    recovery_match = Some(format!("gpu_recovery_action=<empty> ({identity})"));
+                    break;
+                }
+                None => {
+                    recovery_unavailable = true;
+                    recovery_match = Some(format!("gpu_recovery_action=<missing> ({identity})"));
+                    break;
+                }
+            }
+        }
+    }
     let bad_match = find_unhealthy_marker(&combined);
-    let recovery_match = recovery_action
-        .as_deref()
-        .map(|action| format!("gpu_recovery_action={action}"));
     let mut ok = plain.rc == Some(0)
         && query.rc == Some(0)
         && !rows.is_empty()
@@ -862,7 +974,11 @@ pub fn check_gpu_health(
         reason = format!("unhealthy marker: {marker}");
     } else if let Some(marker) = &recovery_match {
         ok = false;
-        reason = format!("unhealthy GPU recovery action: {marker}");
+        reason = if recovery_unavailable {
+            format!("GPU recovery action missing or empty: {marker}")
+        } else {
+            format!("unhealthy GPU recovery action: {marker}")
+        };
     } else if plain.rc != Some(0) || query.rc != Some(0) {
         ok = false;
         let stderr = if !plain.stderr.is_empty() {

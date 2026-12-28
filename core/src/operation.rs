@@ -281,20 +281,92 @@ impl GpuOperation for QueryGpuStatus {
         // and the shim's GetECCErrorInfoEx returns zeros on H200/GH100. When
         // NVAPI has no nonzero counters, fill from NVML total ECC counters
         // (same source as nvidia-smi) so get-status does not display fake
-        // zeros.
-        if cfg!(target_os = "linux") {
-            let nvapi_errors = target.nvapi()?.inner().ecc_errors().ok();
-            let nvapi_has_counters = nvapi_errors
-                .as_ref()
-                .is_some_and(|errors| !ecc_errors_all_zero(errors));
-            if !nvapi_has_counters
-                && let Ok(nvml) = target.nvml()
-                && let Some(errors) = low_nvml::query_nvml_ecc_errors(nvml, target.id.0)
-            {
-                status.ecc.errors = errors;
-            }
+        // zeros. Callers that need provenance/fail-closed presentation use
+        // [`resolve_status_ecc_errors`] (get-status does).
+        if cfg!(target_os = "linux")
+            && let (Some(errors), EccErrorsSource::Nvml) = resolve_status_ecc_errors(target)
+        {
+            status.ecc.errors = errors;
         }
         Ok(status)
+    }
+}
+
+/// Provenance of the ECC error counters reported by `get-status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EccErrorsSource {
+    /// NVAPI `NvAPI_GPU_GetECCErrorInfo` returned nonzero counters.
+    Nvapi,
+    /// NVAPI had no nonzero counters and NVML's four total-ECC queries
+    /// (`nvmlDeviceGetTotalEccErrors`) all answered.
+    Nvml,
+    /// Neither source produced trustworthy counters. The serialized zero
+    /// defaults are placeholders and must not be presented as measurements.
+    Unavailable,
+}
+
+impl EccErrorsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvapi => "nvapi",
+            Self::Nvml => "nvml",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Pure Linux ECC error source selection for `get-status`.
+///
+/// `nvapi_has_counters` is true only when NVAPI returned a non-all-zero
+/// counter payload (the shim's all-zero payload is not treated as measured);
+/// `nvml_fallback_available` is true only when all four NVML total-ECC
+/// queries answered. NVAPI wins when it has real counters, otherwise NVML
+/// fills, otherwise the result is [`EccErrorsSource::Unavailable`] and
+/// callers must fail closed (null errors + note), never present the all-zero
+/// NVAPI defaults as measured.
+pub fn select_ecc_errors_source(
+    nvapi_has_counters: bool,
+    nvml_fallback_available: bool,
+) -> EccErrorsSource {
+    if nvapi_has_counters {
+        EccErrorsSource::Nvapi
+    } else if nvml_fallback_available {
+        EccErrorsSource::Nvml
+    } else {
+        EccErrorsSource::Unavailable
+    }
+}
+
+/// Resolve ECC error counters + provenance consistently with
+/// [`QueryGpuStatus`]'s Linux NVML fallback.
+///
+/// `None` with [`EccErrorsSource::Unavailable`] means neither NVAPI nor NVML
+/// produced trustworthy counters; callers must fail closed rather than emit
+/// the all-zero NVAPI defaults as measured values. On non-Linux platforms the
+/// NVML fallback is never attempted (Windows NVML device queries are unsafe
+/// on stale handles), so only nonzero NVAPI counters yield a source.
+pub fn resolve_status_ecc_errors(
+    target: &GpuTarget<'_>,
+) -> (Option<::nvapi::EccErrors>, EccErrorsSource) {
+    let nvapi_errors = target
+        .nvapi()
+        .ok()
+        .and_then(|gpu| gpu.inner().ecc_errors().ok());
+    let nvapi_has_counters = nvapi_errors
+        .as_ref()
+        .is_some_and(|errors| !ecc_errors_all_zero(errors));
+    let nvml_errors = if cfg!(target_os = "linux") && !nvapi_has_counters {
+        target
+            .nvml()
+            .ok()
+            .and_then(|nvml| low_nvml::query_nvml_ecc_errors(nvml, target.id.0))
+    } else {
+        None
+    };
+    match select_ecc_errors_source(nvapi_has_counters, nvml_errors.is_some()) {
+        EccErrorsSource::Nvapi => (nvapi_errors, EccErrorsSource::Nvapi),
+        EccErrorsSource::Nvml => (nvml_errors, EccErrorsSource::Nvml),
+        EccErrorsSource::Unavailable => (None, EccErrorsSource::Unavailable),
     }
 }
 
@@ -303,6 +375,46 @@ fn ecc_errors_all_zero(errors: &::nvapi::EccErrors) -> bool {
         && errors.current.double_bit_errors == 0
         && errors.aggregate.single_bit_errors == 0
         && errors.aggregate.double_bit_errors == 0
+}
+
+#[cfg(test)]
+mod ecc_source_tests {
+    use super::{EccErrorsSource, ecc_errors_all_zero, select_ecc_errors_source};
+
+    #[test]
+    fn source_selection_prefers_nvapi_then_nvml_then_unavailable() {
+        assert_eq!(
+            select_ecc_errors_source(true, false),
+            EccErrorsSource::Nvapi
+        );
+        assert_eq!(select_ecc_errors_source(true, true), EccErrorsSource::Nvapi);
+        assert_eq!(select_ecc_errors_source(false, true), EccErrorsSource::Nvml);
+        // Declined fallback (NVAPI all-zero/unavailable and any of the four
+        // NVML queries failed) must report unavailable, never fake zeros.
+        assert_eq!(
+            select_ecc_errors_source(false, false),
+            EccErrorsSource::Unavailable
+        );
+        assert_eq!(EccErrorsSource::Nvapi.as_str(), "nvapi");
+        assert_eq!(EccErrorsSource::Nvml.as_str(), "nvml");
+        assert_eq!(EccErrorsSource::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn all_zero_detection_rejects_every_nonzero_counter() {
+        let zeros = ::nvapi::EccErrors::default();
+        assert!(ecc_errors_all_zero(&zeros));
+        for field in 0..4 {
+            let mut errors = ::nvapi::EccErrors::default();
+            match field {
+                0 => errors.current.single_bit_errors = 1,
+                1 => errors.current.double_bit_errors = 1,
+                2 => errors.aggregate.single_bit_errors = 1,
+                _ => errors.aggregate.double_bit_errors = 1,
+            }
+            assert!(!ecc_errors_all_zero(&errors), "field {field}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2598,7 +2710,10 @@ pub struct NvapiComputeCapsReport {
 /// unreadable ArchInfo fail closed: the RM `GR_GET_GLOBAL_SM_ORDER` lane has
 /// not been verified on Hopper (on Linux 580 `GetTotalTPCCount` is
 /// LinuxAbsent, so the fallback would always open `/dev/nvidiactl` for
-/// O_RDWR). Turing/Ampere/Ada/Blackwell keep the existing fallback.
+/// O_RDWR). This fail-closed scope is intentionally broader than GH100 — any
+/// older/unenumerated architecture that maps to `Architecture::Unknown` also
+/// disables the RM fallback. Turing/Ampere/Ada/Blackwell keep the existing
+/// fallback.
 #[cfg(feature = "rm")]
 pub(crate) fn compute_caps_rm_fallback_allowed(arch: Option<&::nvapi::Architecture>) -> bool {
     !matches!(
@@ -9175,6 +9290,9 @@ mod tests {
         );
         assert!(matches!(gh100_raw, Architecture::GH100Raw(..)));
         assert!(!compute_caps_rm_fallback_allowed(Some(&gh100_raw)));
+        // Fail-closed scope is broader than GH100: any older/unenumerated
+        // architecture mapped to Unknown (and unreadable ArchInfo) disables
+        // the RM fallback.
         let unknown = Architecture::Unknown {
             id: ::nvapi::sys::gpu::NV_GPU_ARCHITECTURE_ID::with_repr(0x999),
             implementation: NV_GPU_ARCH_IMPLEMENTATION_ID::with_repr(0),

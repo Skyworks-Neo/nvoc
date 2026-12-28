@@ -2053,14 +2053,184 @@ fn check_gpu_health_detects_gpu_recovery_action_reset() {
     assert!(!health.ok);
     assert_eq!(
         health.unhealthy_match.as_deref(),
-        Some("gpu_recovery_action=Reset")
+        Some(
+            "gpu_recovery_action=Reset (uuid=GPU-0, \
+             pci_bus_id=00000000:16:00.0)"
+        )
     );
     assert!(health.reason.contains("unhealthy GPU recovery action"));
+    assert!(health.reason.contains("uuid=GPU-0"));
+    assert!(health.reason.contains("pci_bus_id=00000000:16:00.0"));
     assert_eq!(
         health.devices[0]
             .get("gpu_recovery_action")
             .map(String::as_str),
         Some("Reset")
+    );
+}
+
+#[test]
+fn check_gpu_health_rejects_missing_or_empty_recovery_action() {
+    for (case, stdout, expected_marker) in [
+        (
+            "missing",
+            "NVIDIA H200, GPU-0, 580.173.02, 96.00.cf.00.02, \
+             00000000:16:00.0, P0, 50, 107.00 W, 0",
+            "gpu_recovery_action=<missing> (uuid=GPU-0, pci_bus_id=00000000:16:00.0)",
+        ),
+        (
+            "empty",
+            "NVIDIA H200, GPU-0, 580.173.02, 96.00.cf.00.02, \
+             00000000:16:00.0, P0, 50, 107.00 W, 0, ",
+            "gpu_recovery_action=<empty> (uuid=GPU-0, pci_bus_id=00000000:16:00.0)",
+        ),
+    ] {
+        let exec = FakeExecutor::new(move |argv, _env| {
+            if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+                assert!(
+                    argv.iter().any(|arg| arg.contains("gpu_recovery_action")),
+                    "primary query must not fall back"
+                );
+                cmd_result(stdout, 0, "")
+            } else {
+                cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+            }
+        });
+        let health = check_gpu_health(&exec, &[]);
+        assert!(!health.ok, "{case}: {}", health.reason);
+        assert_eq!(
+            health.unhealthy_match.as_deref(),
+            Some(expected_marker),
+            "{case}"
+        );
+        assert!(
+            health.reason.contains("missing or empty"),
+            "{case}: {}",
+            health.reason
+        );
+    }
+}
+
+#[test]
+fn check_gpu_health_does_not_fall_back_on_non_field_failure() {
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_calls_clone = Arc::clone(&legacy_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+            cmd_result(
+                "",
+                1,
+                "nvidia-smi: permission denied opening /dev/nvidiactl",
+            )
+        } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+            legacy_calls_clone.fetch_add(1, Ordering::SeqCst);
+            cmd_result("unexpected legacy row", 0, "")
+        } else {
+            cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+        }
+    });
+    let health = check_gpu_health(&exec, &[]);
+    assert!(!health.ok);
+    assert_eq!(health.query_rc, Some(1));
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        health.query_stderr.contains("permission denied"),
+        "{}",
+        health.query_stderr
+    );
+    assert!(
+        health.reason.contains("permission denied"),
+        "{}",
+        health.reason
+    );
+}
+
+#[test]
+fn check_gpu_health_does_not_fall_back_on_primary_timeout() {
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_calls_clone = Arc::clone(&legacy_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+            RunResult {
+                rc: None,
+                stdout: String::new(),
+                stderr: "timed out after 15s".to_string(),
+                elapsed_ms: 15_000,
+                timed_out: true,
+                spawn_error: None,
+            }
+        } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+            legacy_calls_clone.fetch_add(1, Ordering::SeqCst);
+            cmd_result("unexpected legacy row", 0, "")
+        } else {
+            cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+        }
+    });
+    let health = check_gpu_health(&exec, &[]);
+    assert!(!health.ok);
+    assert_eq!(health.query_rc, None);
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        health.query_stderr.contains("timed out"),
+        "{}",
+        health.query_stderr
+    );
+    assert!(health.reason.contains("timed out"), "{}", health.reason);
+}
+
+#[test]
+fn check_gpu_health_accepts_benign_bracketed_recovery_action() {
+    for value in [
+        "None",
+        "none",
+        "N/A",
+        "n/a",
+        "[N/A]",
+        "[Not Supported]",
+        "[not supported]",
+        " Not Supported ",
+        "(N/A)",
+    ] {
+        let stdout = format!(
+            "NVIDIA H200, GPU-0, 580.173.02, 96.00.cf.00.02, \
+             00000000:16:00.0, P0, 50, 107.00 W, 0, {value}"
+        );
+        let exec = FakeExecutor::new(move |argv, _env| {
+            if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+                cmd_result(&stdout, 0, "")
+            } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+                panic!("legacy query must not run when primary query succeeds")
+            } else {
+                cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+            }
+        });
+        let health = check_gpu_health(&exec, &[]);
+        assert!(health.ok, "value {value:?}: {}", health.reason);
+        assert_eq!(health.unhealthy_match, None, "value {value:?}");
+    }
+
+    let exec = FakeExecutor::new(move |argv, _env| {
+        if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+            cmd_result(
+                "NVIDIA H200, GPU-0, 580.173.02, 96.00.cf.00.02, \
+                 00000000:16:00.0, P0, 50, 107.00 W, 0, [Reset]",
+                0,
+                "",
+            )
+        } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+            panic!("legacy query must not run when primary query succeeds")
+        } else {
+            cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+        }
+    });
+    let health = check_gpu_health(&exec, &[]);
+    assert!(!health.ok);
+    assert_eq!(
+        health.unhealthy_match.as_deref(),
+        Some(
+            "gpu_recovery_action=Reset (uuid=GPU-0, \
+             pci_bus_id=00000000:16:00.0)"
+        )
     );
 }
 
@@ -2182,6 +2352,58 @@ fn xid_guard_rejects_empty_journal_stdout_and_falls_back_or_fails_closed() {
     assert!(err.contains("--no-xid-check"), "{err}");
     assert_ne!(denied.backend, "journalctl");
     assert_ne!(denied.backend, "dmesg");
+}
+
+#[test]
+fn xid_guard_rejects_placeholder_kernel_log_payloads() {
+    // journalctl's `-- No entries --` placeholder is rc 0 but is not a
+    // readable kernel-log baseline; it must fall through to dmesg.
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_clone = Arc::clone(&calls);
+    let fallback_exec = FakeExecutor::new(move |argv, _env| {
+        let binary = argv.first().map(String::as_str).unwrap_or("");
+        calls_clone.lock().unwrap().push(binary.to_string());
+        if binary.ends_with("journalctl") {
+            cmd_result("-- No entries --\n", 0, "")
+        } else if binary.ends_with("dmesg") {
+            cmd_result("clean dmesg\n", 0, "")
+        } else {
+            cmd_result("", 1, "unexpected")
+        }
+    });
+    let mut fallback = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        Some(PathBuf::from("/fake/dmesg")),
+        Vec::new(),
+    );
+    fallback.initialize(&fallback_exec).unwrap();
+    assert_eq!(fallback.backend, "dmesg");
+    assert!(fallback.baseline_hits.is_empty());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["/fake/journalctl", "/fake/dmesg"]
+    );
+
+    // Case-insensitive/bracketed placeholders from both backends fail closed.
+    let denied_exec = FakeExecutor::new(|argv, _env| {
+        if argv[0].ends_with("journalctl") {
+            cmd_result("[NO ENTRIES]\n", 0, "")
+        } else if argv[0].ends_with("dmesg") {
+            cmd_result("-- no entries found --\n", 0, "")
+        } else {
+            cmd_result("", 1, "unexpected")
+        }
+    });
+    let mut denied = XidGuard::with_binaries(
+        true,
+        Some(PathBuf::from("/fake/journalctl")),
+        Some(PathBuf::from("/fake/dmesg")),
+        Vec::new(),
+    );
+    let err = denied.initialize(&denied_exec).unwrap_err();
+    assert!(err.contains("cannot read kernel log"), "{err}");
+    assert_eq!(denied.backend, "uninitialised");
 }
 
 #[test]
@@ -2480,8 +2702,8 @@ fn run_windows_event_log_guard_binds_numeric_index_selector_to_selected_gpu() {
         if first == "nvidia-smi" {
             if argv.iter().any(|arg| arg.contains("--query-gpu")) {
                 return cmd_result(
-                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1\n\
-                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2",
+                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1, None\n\
+                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2, None",
                     0,
                     "",
                 );
@@ -2569,8 +2791,8 @@ fn run_windows_event_log_guard_ignores_other_gpu_event_for_index_selector() {
         if first == "nvidia-smi" {
             if argv.iter().any(|arg| arg.contains("--query-gpu")) {
                 return cmd_result(
-                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1
-                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2",
+                    "NVIDIA GPU0, GPU-0, 621.40, vbios0, 00000000:01:00.0, P8, 40, 20.00 W, 1, None
+                     NVIDIA GPU1, GPU-1, 621.40, vbios1, 00000000:02:00.0, P8, 40, 20.00 W, 2, None",
                     0,
                     "",
                 );
@@ -3323,7 +3545,7 @@ fn healthy_smi_reply(argv: &[String]) -> RunResult {
     if argv.iter().any(|arg| arg.contains("--query-gpu")) {
         cmd_result(
             "NVIDIA GB10, GPU-bbc68b9e, 620.73.04, 9a.0b.34.00.00, \
-             0000000F:01:00.0, P8, 40, 20.00 W, 1",
+             0000000F:01:00.0, P8, 40, 20.00 W, 1, None",
             0,
             "",
         )
@@ -3373,9 +3595,9 @@ fn two_h100_smi_reply(argv: &[String]) -> RunResult {
     if argv.iter().any(|arg| arg.contains("--query-gpu")) {
         cmd_result(
             "NVIDIA H100 80GB HBM3, GPU-1111, 580.173.02, 96.00.74.00.01, \
-             00000000:98:00.0, P0, 40, 400.00 W, 50\n\
+             00000000:98:00.0, P0, 40, 400.00 W, 50, None\n\
              NVIDIA H100 80GB HBM3, GPU-2222, 580.173.02, 96.00.74.00.01, \
-             00000000:D8:00.0, P0, 40, 400.00 W, 50",
+             00000000:D8:00.0, P0, 40, 400.00 W, 50, None",
             0,
             "",
         )
@@ -4527,7 +4749,7 @@ fn run_reports_unhealthy_gpu_and_guard_unavailable() {
         if first == "nvidia-smi" {
             if argv.iter().any(|arg| arg.contains("--query-gpu")) {
                 cmd_result(
-                    "NVIDIA GB10, GPU-x, 620.73.04, vbios, pci, P8, 40, 20 W, 1",
+                    "NVIDIA GB10, GPU-x, 620.73.04, vbios, pci, P8, 40, 20 W, 1, None",
                     0,
                     "",
                 )

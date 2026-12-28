@@ -8,10 +8,14 @@ per-probe health checks**. The earlier documented public NVAPI getters, NVML
 queries, `doctor` QI checks, and ignored safe identity test remain valid.
 The Linux 580 public-VFP Hopper corruption was then reverse-engineered with
 IDA 9.5 and normalized in `nvapi-rs` (see the Hopper public-VFP root-cause
-section below). No counter MEASURE, FreqsEnum, direct MEASURE, raw RM ioctl,
-setter, VBIOS override/payload write, `--force`, or `NVOC_*` opt-in was used.
-See the blocked-preflight, GPU 1-only trial, recovery, and public-VFP
-sections below.
+section below). The only RM interaction was the catalog's read-only
+`get-rm-info` probe, which uses the documented `nvoc_core::rm::collect(minor)`
+collector (opens `/dev/nvidiactl` and `/dev/nvidia<minor>` `O_RDWR` and issues
+read-only RM info ioctls for FB_INFO, GR ROP, and GR SM order); no custom/raw
+RM write or MEASURE ioctl was issued. No counter MEASURE, FreqsEnum, direct
+MEASURE, setter, VBIOS override/payload write, `--force`, or `NVOC_*` opt-in
+was used. See the blocked-preflight, GPU 1-only trial, recovery, and
+public-VFP sections below.
 
 ## Host and hardware
 
@@ -75,8 +79,10 @@ a read-only kernel-log Xid diff (local Docker mount, no GPU access).
   lines (43, 62, 154) were unchanged. No direct measure or VBIOS write ran.
 - **Identity/ECC**: `get-info` reported `GH100:161`, `GH100GL-A`, 6016-bit
   HBM (`NVML` HBM3, 16896 shader cores, 8 shader pipes), NVML UUID
-  `GPU-b58b...`; `get-rm-info` via NVML `/dev/nvidia1` reported HBM3, 6016-bit,
-  60 MiB L2. NVAPI `get-status` ECC reports zeros while NVML reports the 3
+  `GPU-b58b...`; `get-rm-info` (NVML only resolves the GPU minor number; the
+  values come from the documented RM collector's FB_INFO/GR read-only ioctls
+  on `/dev/nvidia1`) reported HBM3, 6016-bit, 60 MiB L2. NVAPI `get-status`
+  ECC reports zeros while NVML reports the 3
   volatile uncorrectable DRAM errors; this mismatch needs follow-up.
 - **Clock/power/thermal**: P0 345..1980 MHz core / 3201 MHz mem; P2
   345..1980 / 2201 MHz. Private Pstates20 stamp 81044 parsed (2 P-states,
@@ -178,7 +184,7 @@ Live H200 findings (GPU 1, read-only probe):
   not usable memory bins. They are **kept and emitted as-is** for inspection
   (no filtering): decoded frequency 210000 kHz and raw voltage 11796675 µV.
   The coherent memory bins remain in the private VFP path (2201/3201 MHz,
-  690/845 mV).
+  695/845 mV).
 
 Adapter fix (`nvapi-rs/src/clock.rs`, `VfpCurve::from_raw_v3`):
 table-level detection of the Q16.16 signature (all masked nonzero current
@@ -197,9 +203,12 @@ Live verification after the fix (GPU 1, clean env, read-only):
   default 0 — driver-provided voltage/default plane is absent) + 2 `memory`
   Fixed points (indices 127/128, frequency 210000 kHz, voltage 11796675 µV,
   delta 0, default 0, kept raw for inspection).
-- `get-info.vfp_limits`: `Graphics` `210000..2100000` kHz and `Memory`
-  `210000..210000` kHz, both `derived_from_vfp=true` (Memory span reflects
-  the raw 127/128 placeholder values, not real HBM bins).
+- `get-info.vfp_limits` (pre-F6 live observation): `Graphics`
+  `210000..2100000` kHz and `Memory` `210000..210000` kHz, both
+  `derived_from_vfp=true` (Memory span reflected the raw 127/128 placeholder
+  values, not real HBM bins). After the F6 fix below, malformed memory slots
+  are excluded from derivation, so post-F6 `Memory` is `0..0` with
+  `suspect=true` while the raw 127/128 points remain in `get-public-vftable`.
 - `nvidia-smi` after the run: both cards `gpu_recovery_action=None`,
   volatile ECC unchanged. No write/direct-measure path was invoked.
 
@@ -351,29 +360,38 @@ Key hazards found before running anything else:
 ## Adaptation changes
 
 1. `core/src/gpu_type.rs`: added `H200`/`H20`/`GH200` to the server-name
-   tokens (in addition to the existing Hopper token and GH100-arch fallbacks)
-   and extended the Hopper classification test with H200 SXM/NVL and
-   `GH100GL-A`.
+   tokens (in addition to the existing Hopper token and GH100-arch fallbacks),
+   matched with exact alphanumeric-boundary tokens so e.g. `H2000`/`GH2000`
+   do not mark a non-Hopper codename as server, and extended the Hopper
+   classification test with H200 SXM/NVL and `GH100GL-A`.
 2. `tui/nvoc_tui/controllers/dashboard.py`: added `H200`/`H800`/`H20`/`GH200`
    HBM codename/name tokens so the second volt rail is labelled `MEM`; added
    TUI tests including the live `GH100GL-A` short name.
-3. `vbios/src/families.rs`: split Hopper devices (`0x230E`..`0x2348`,
-   including H200 `0x2335` and H200 NVL `0x233B`) into
-   `Family::ExcludedHopper` (`bios_version_prefix = Some("96.")`,
-   `in_scope = false`). `architecture(0x2335, ["96.00.cf.00.02"])` now reports
-   the Hopper family, H200 product, out-of-scope, and consistent 96.x prefix.
-   `vbios/src/payload.rs` emits a Hopper/data-center-specific exclusion note
-   instead of the Pascal/no-GSP message; `cli/src/lib.rs` reports
-   `excluded-architecture` for excluded PCI families whose 3x tables are not
-   parsed (falling back to `pre-vliw-legacy` only for unknown/legacy cases).
+3. `vbios/src/families.rs`: Hopper devices (`0x230E`..`0x2348`, including
+   H200 `0x2335` and H200 NVL `0x233B`) are classified as `Family::Hopper`
+   (`bios_version_prefix = Some("96.")`), and data-center Blackwell
+   (`0x2901`/`0x2909`/`0x2941`/`0x3182`/`0x31C2`/`0x31C3`, DRIVE `0x29BB`) as
+   `Family::BlackwellGb20x`; the upstream vix SCOPE exclusion was removed at
+   user direction, so **all known families are `in_scope`**. The earlier
+   `ExcludedHopper`/`Excluded` split (`in_scope = false`, `excluded-hopper`,
+   payload exclusion note, `excluded-architecture` status) was superseded:
+   `architecture(0x2335, ["96.00.cf.00.02"])` reports `hopper`, in scope, and
+   consistent 96.x prefix; `vbios/src/payload.rs` only warns for unknown
+   PCI IDs / Pascal and older; non-3x/non-Blackwell structural output reports
+   `pre-vliw-legacy`. The M4 chip-scope whitelist in `core/src/module_patch.rs`
+   was also removed so Hopper/GH100 is accepted by the patched module (later
+   stages / GSP rejection still fail closed to stock).
 4. `core/src/operation.rs`: gated the `QueryNvapiComputeCaps` RM fallback off
    for `GH100`/`GH100Raw`/`Unknown` and unreadable ArchInfo (fail closed), so
    an H200 `get-info` will not open `/dev/nvidiactl` via `core::rm`; Turing,
    Ada, Blackwell and GB10 behavior is unchanged. Added a pure unit test.
 5. `core/src/nvapi_audit/process.rs`: `XidGuard::initialize` now requires a
-   non-empty kernel-log payload for both `journalctl` and `dmesg`; empty
-   rc-0 stdout falls through to the next backend and ultimately fails closed
-   with the guard-unavailable error. Added tests for fallback and failure.
+   non-empty kernel-log payload for both `journalctl` and `dmesg` and rejects
+   no-entries placeholders such as `-- No entries --` (case-insensitive,
+   bracket/whitespace tolerant); empty or placeholder rc-0 stdout falls
+   through to the next backend and ultimately fails closed with the
+   guard-unavailable error. Added tests for fallback, placeholder rejection,
+   and failure.
 6. `cli/src/execute.rs`: Linux `exec_get_vbios` reads the sysfs ROM first and
    returns the clean no-ROM/no-option-ROM error before issuing VBIOS
    metadata getters. Windows ordering is unchanged.
@@ -381,11 +399,21 @@ Key hazards found before running anything else:
    revision, VBIOS and 6016-bit bus width; the presumed `÷4` HBM decode stays
    marked unverified.
 8. `core/src/nvapi_audit/process.rs`: `check_gpu_health` now requests
-   `gpu_recovery_action` in its main `nvidia-smi --query-gpu` call (with a
-   legacy 9-field query fallback when an older `nvidia-smi` rejects the
-   field), treats any value other than `None`/`N/A` as unhealthy, and reports
-   `gpu_recovery_action=<value>` in `unhealthy_match`/reason. Added tests for
-   `Reset` detection and legacy fallback.
+   `gpu_recovery_action` in its main `nvidia-smi --query-gpu` call. The legacy
+   9-field query fallback runs only when stderr indicates the field/query is
+   unsupported (e.g. `gpu_recovery_action` / `not a valid field` / `Invalid
+   query` / `unknown field`); timeouts and other failures keep the primary
+   query failure and diagnostics. When the primary query succeeds the recovery
+   field must be present and non-empty (missing/empty fails closed as
+   unavailable), benign values `None`/`N/A`/`Not Supported` are matched
+   case-insensitively and bracket-insensitively, and any other value is
+   unhealthy. `unhealthy_match`/reason include GPU identity
+   (`uuid`/`pci_bus_id`), e.g.
+   `gpu_recovery_action=Reset (uuid=..., pci_bus_id=...)`. The check is
+   host-global (no `-g` filter), so a reset-required GPU fails health even
+   when probes target another GPU. Added tests for `Reset`, missing/empty
+   fields, non-field failures and timeouts (no fallback), legacy fallback, and
+   benign bracketed values.
 9. `nvapi-rs/src/clock.rs`: `VfpCurve::from_raw_v3` detects the Hopper/580
    public-VFP U16.16-MHz frequency signature, converts it to kHz, and clears
    implausible overclocked values (signed-overflow corruption). Driver point
@@ -397,6 +425,11 @@ Key hazards found before running anything else:
     counters are unavailable/all-zero (Linux 580 legacy GetECCErrorInfo is
     QI-absent; GetECCErrorInfoEx returns zeros on H200). GPU 0/1 aggregate
     counters now match NVML (27 SRAM correctable / 46 DRAM uncorrectable).
+11. `core/src/nvapi.rs`: Hopper (`ServerHopper`) public-VFP default inference
+    now uses the private V/F table stock defaults (`freq_default_mhz`, like
+    Turing) and fails closed when the private table or a point row is
+    unavailable, instead of fabricating `default = current − delta`; added
+    synthetic Hopper unit tests.
 
 ## Host recovery status and remaining blockers
 

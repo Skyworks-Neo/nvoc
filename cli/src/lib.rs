@@ -71,7 +71,7 @@ mod execute;
 mod linux_vbios_lane;
 mod output;
 mod vbios;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::Path;
@@ -948,7 +948,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
             ),
             (
                 Command::GetPowerControl,
-                CommandSpec::new("get-power-control", Group::Power, "Read the mVolt engine-2 CONTROL big-packet rows (NDA 0x8B3E7343 GET, desc-driven class1/class2 geometry — the pre-Ampere-safe lane where the compact stamp faults; docs/reverse-engineering/nvapi/mvolt-ocp-control-lane.md). Full-channel sweep: each populated row carries its identity (0 = board-power request, live unit mW; 23 = NVVDD OCP request, live unit mA; other values are driver policy-id mirror rows the SET refuses with -1), the current request value, and the writable flag (identity in {0,23}). Phantom/unfilled seed-echo rows (identity 0xFFFFFFFF, e.g. class1 channel 255 on GB10) are filtered; when no identity {0,23} row exists the output is marked mirror_only with an aligned hint/class note (class2 returns the same real rows without the phantom). Live 2070 verdict: identity-0 ch2 write 175000 → power wall 175 W (retention-verified)")
+                CommandSpec::new("get-power-control", Group::Power, "Read the mVolt engine-2 CONTROL big-packet rows (NDA 0x8B3E7343 GET, desc-driven class1/class2 geometry — generation-neutral class wording: class 1 = Turing/pre-Blackwell descriptors, class 2 = the 32-channel descriptor set observed on Blackwell and Hopper/580 (H200 returns class 2); the pre-Ampere-safe lane where the compact stamp faults; docs/reverse-engineering/nvapi/mvolt-ocp-control-lane.md). Full-channel sweep: each populated row carries its identity (0 = board-power request, live unit mW; 23 = NVVDD OCP request, live unit mA; other values are driver policy-id mirror rows the SET refuses with -1), the current request value, and the writable flag (identity in {0,23}). Phantom/unfilled seed-echo rows (identity 0xFFFFFFFF, e.g. class1 channel 255 on GB10) are filtered; when no identity {0,23} row exists the output is marked mirror_only with an aligned hint/class note (class2 returns the same real rows without the phantom). Live 2070 verdict: identity-0 ch2 write 175000 → power wall 175 W (retention-verified)")
             ),
             (
                 Command::GetPowerMode,
@@ -1431,7 +1431,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                 Command::ResetVbiosPayload,
                 CommandSpec {
                     options: Box::leak(Box::new(["device", "mode", "yes", "dry-run"])),
-                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF; GPU holders require --yes) or only removes files (--mode none; takes effect at the next driver load). Preflights holders/root/module and restores removed files if apply fails. The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
+                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF; GPU holders require --yes, which only overrides the /dev/nvidia* holder check — root/module/conf preflights still apply) or only removes files (--mode none; takes effect at the next driver load). Preflights holders/root/module and restores removed files if apply fails; --dry-run reports without writing. The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
                 },
             ),
             (
@@ -2175,7 +2175,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
                         "dry-run",
                         "yes",
                     ])),
-                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w/--power-min-w/--power-default/--power-policy / --volt-*-mv / --thermal-temps / --factory-clock/--factory-offset/--factory-flag / --pascal-p0/--pascal-profile / --vp-p0/--vp-profile / --vp-ladder-max / --vf-offset-range / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. Pascal has no GSP lane (warning only — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
+                    ..CommandSpec::new("set-vbios-payload", Group::Power, "Linux B′ lane (admin): build a GSP vBIOS override payload and stage it — dump (sysfs ROM read, or --image FILE), apply the same full-surface patch set as set-vbios-override (--power-max-w/--power-min-w/--power-default/--power-policy / --volt-*-mv / --thermal-temps / --factory-clock/--factory-offset/--factory-flag / --pascal-p0/--pascal-profile / --vp-p0/--vp-profile / --vp-ladder-max / --vf-offset-range / --fan-max / --perf-cf-target / --perf-cf-policy / --pascal-ladder; offset-fragment semantics do not exist on Linux — the payload IS the whole patched image), check the GSP receiver contract as warnings (exactly one checksum-clean legacy image, PCI ID match, the reported 512 KiB GSP receiver baseline), write /lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin, maintain /etc/modprobe.d/nvoc-vbios.conf (RmLinuxVbiosOverride=2 + Size + RegistryBinaryFilePerDevice), and apply: --mode hot (per-GPU unbind/bind — re-reads the payload at probe and re-runs GSP boot args; needs the card idle, --yes overrides the /dev/nvidia* holder check) / reload (rmmod+modprobe) / none (default — files only, effective at the next driver load). A same-size payload re-hot-swaps without touching the module parameters; a size change needs --mode reload. All known VBIOS families (Turing/Ampere/Ada/Hopper/data-center Blackwell) are accepted with no Hopper exclusion; only unknown PCI IDs and Pascal/older warn (no GSP-RM lane — the payload is inert); payloads over the reported 512 KiB baseline ship with a warning and the GSP either accepts or silently falls back to stock (relocation drops the EFI image when the geometry allows). --payload FILE stages a prebuilt image byte-for-byte (still reconciled). --auto-apply polls for the device to come back after a hot/reload apply and automatically reverts THIS command's conf+payload changes (previous payload bytes and conf text restored, second reinit) when the GSP does not re-init — the boot-time rejection path already falls back to stock on its own. Rollback = reset-vbios-payload")
                 },
             ),
             (
@@ -4457,7 +4457,7 @@ fn command_specific_arg(name: &'static str) -> Arg {
         "yes" => Arg::new("yes")
             .long("yes")
             .action(ArgAction::SetTrue)
-            .help("set-vbios-payload --mode hot: proceed even though /dev/nvidia* is held by running processes (they will be killed or the unbind hangs — stop them instead)"),
+            .help("set-vbios-payload/reset-vbios-payload --mode hot: proceed even though /dev/nvidia* is held by running processes (they will be killed or the unbind hangs — stop them instead); overrides only the holder check, not root/module/conf preflights"),
         "source" => Arg::new("source")
             .long("source")
             .value_name("TREE")
@@ -6444,11 +6444,7 @@ fn structural_sections_json(image: &[u8]) -> Value {
         });
     }
     let Some((family, inferred)) = nvoc_core::vbios::tables_v3::detect_family(image) else {
-        out["status"] = json!(if arch.family.is_some() && !arch.in_scope {
-            "excluded-architecture"
-        } else {
-            "pre-vliw-legacy"
-        });
+        out["status"] = json!("pre-vliw-legacy");
         return out;
     };
     if inferred {
@@ -10035,7 +10031,7 @@ fn power_rails_confidence_legend() -> Value {
         "inferred": "~ suffix; disambiguated reading (legacy heuristic); repeated names keep the suffix after the bracket tag",
         "ambiguous": "? suffix; excluded from sum (shared full-board offset); repeated names keep the suffix after the bracket tag",
         "unavailable": "omitted",
-        "duplicate_names": "when a rail_name occurs more than once or confidence-adjusted keys collide, every occurrence keeps its own key: Name[bitN] from channel_bit, falling back to Name[ordN] (1-based occurrence order) when channel_bit is absent",
+        "duplicate_names": "when a rail_name occurs more than once or confidence-adjusted keys collide, every occurrence keeps its own key: Name[bitN] from channel_bit, falling back to Name[ordN] (1-based occurrence order) when channel_bit is absent; if that key is already taken (duplicate same-bit or a literal rail name colliding with a generated key) a deterministic #N suffix is inserted inside the bracket (Name[bitN#2] / Name[ordN#2])",
         "sum": "power_rails_sum_w includes only the driver-declared total channel (is_total_channel=true); component/aggregate rails are listed for detail"
     })
 }
@@ -10064,6 +10060,28 @@ fn power_rail_confidence_suffix(confidence_key: &str) -> &'static str {
 
 fn power_rail_base_key(name: &str, confidence_key: &str) -> String {
     format!("{name}{}", power_rail_confidence_suffix(confidence_key))
+}
+
+/// Return `desired` when unused, else a deterministic non-colliding key by
+/// inserting `#N` before any closing bracket (`Name[bit1]` ->
+/// `Name[bit1#2]`), preserving the trailing confidence suffix.
+fn power_rail_unique_key(desired: &str, suffix: &str, used: &HashSet<String>) -> String {
+    if !used.contains(desired) {
+        return desired.to_string();
+    }
+    let stem = desired.strip_suffix(suffix).unwrap_or(desired);
+    let mut n = 2usize;
+    loop {
+        let candidate = if let Some(inner) = stem.strip_suffix(']') {
+            format!("{inner}#{n}]{suffix}")
+        } else {
+            format!("{stem}#{n}{suffix}")
+        };
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRailsSummary> {
@@ -10095,6 +10113,7 @@ fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRail
     let mut detail = Vec::new();
     let mut sum_w = 0.0f64;
     let mut name_ordinals: HashMap<String, usize> = HashMap::new();
+    let mut used_keys: HashSet<String> = HashSet::new();
     for r in rail_array {
         let name = r
             .get("rail_name")
@@ -10116,25 +10135,23 @@ fn summarize_power_rails(rails: &Value, draw_w: Option<f64>) -> Option<PowerRail
             let base_key = power_rail_base_key(name, &confidence_key);
             let name_count = name_counts.get(name).copied().unwrap_or(0);
             let key_count = base_key_counts.get(&base_key).copied().unwrap_or(0);
-            let key = if name_count > 1 || key_count > 1 {
+            let suffix = power_rail_confidence_suffix(&confidence_key);
+            let desired = if name_count > 1 || key_count > 1 {
                 let ordinal = name_ordinals.entry(name.to_string()).or_insert(0);
                 *ordinal += 1;
-                let suffix = power_rail_confidence_suffix(&confidence_key);
-                let primary = match r.get("channel_bit").and_then(Value::as_u64) {
+                match r.get("channel_bit").and_then(Value::as_u64) {
                     Some(bit) => format!("{name}[bit{bit}]{suffix}"),
                     None => format!("{name}[ord{ordinal}]{suffix}"),
-                };
-                // If an upstream payload repeats the same channel_bit for a
-                // duplicate name, fall back to the occurrence ordinal rather
-                // than dropping the reading.
-                if rail_map.contains_key(&primary) {
-                    format!("{name}[ord{ordinal}]{suffix}")
-                } else {
-                    primary
                 }
             } else {
                 base_key
             };
+            // Track every emitted key: a literal unique rail name such as
+            // `Foo[bit1]` can collide with a generated duplicate-name key (and
+            // repeated same-channel_bit rows collide with each other). Choose a
+            // deterministic fallback rather than overwriting an earlier reading.
+            let key = power_rail_unique_key(&desired, suffix, &used_keys);
+            used_keys.insert(key.clone());
             rail_map.insert(key, json!(watts));
         }
         let mut detail_obj = r.as_object().cloned().unwrap_or_default();
@@ -13953,6 +13970,50 @@ mod fixer_regression_tests {
         assert_eq!(rails_w["Foo[bit4]~"], json!(4.0));
         assert_eq!(rails_w["Foo~[bit5]"], json!(5.0));
         assert_eq!(rails_w.as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn power_rails_summary_keeps_literal_and_generated_keys_distinct() {
+        // A literal unique rail named `InputNvvdd[bit1]` must not be
+        // overwritten by (or overwrite) the generated key for a duplicate
+        // `InputNvvdd` pair with channel_bit 1 — in either insertion order.
+        let literal_first = json!([
+            {"rail_name": "InputNvvdd[bit1]", "pwr_mw": 1000, "confidence": "Measured"},
+            {"rail_name": "InputNvvdd", "pwr_mw": 2000, "confidence": "Measured", "channel_bit": 1},
+            {"rail_name": "InputNvvdd", "pwr_mw": 3000, "confidence": "Measured", "channel_bit": 8}
+        ]);
+        let summary = summarize_power_rails(&literal_first, None).unwrap();
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputNvvdd[bit1]"], json!(1.0));
+        assert_eq!(rails_w["InputNvvdd[bit1#2]"], json!(2.0));
+        assert_eq!(rails_w["InputNvvdd[bit8]"], json!(3.0));
+        assert_eq!(rails_w.as_object().unwrap().len(), 3);
+
+        let generated_first = json!([
+            {"rail_name": "InputNvvdd", "pwr_mw": 2000, "confidence": "Measured", "channel_bit": 1},
+            {"rail_name": "InputNvvdd", "pwr_mw": 3000, "confidence": "Measured", "channel_bit": 8},
+            {"rail_name": "InputNvvdd[bit1]", "pwr_mw": 1000, "confidence": "Measured"}
+        ]);
+        let summary = summarize_power_rails(&generated_first, None).unwrap();
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputNvvdd[bit1]"], json!(2.0));
+        assert_eq!(rails_w["InputNvvdd[bit8]"], json!(3.0));
+        assert_eq!(rails_w["InputNvvdd[bit1#2]"], json!(1.0));
+        assert_eq!(rails_w.as_object().unwrap().len(), 3);
+
+        // Duplicate same-bit rows get deterministic #N suffixes with the
+        // confidence marker preserved at the end.
+        let same_bit = json!([
+            {"rail_name": "InputNvvdd", "pwr_mw": 1000, "confidence": "Inferred", "channel_bit": 1},
+            {"rail_name": "InputNvvdd", "pwr_mw": 2000, "confidence": "Inferred", "channel_bit": 1},
+            {"rail_name": "InputNvvdd", "pwr_mw": 3000, "confidence": "Inferred", "channel_bit": 1}
+        ]);
+        let summary = summarize_power_rails(&same_bit, None).unwrap();
+        let rails_w = summary.rails_w.unwrap();
+        assert_eq!(rails_w["InputNvvdd[bit1]~"], json!(1.0));
+        assert_eq!(rails_w["InputNvvdd[bit1#2]~"], json!(2.0));
+        assert_eq!(rails_w["InputNvvdd[bit1#3]~"], json!(3.0));
+        assert_eq!(rails_w.as_object().unwrap().len(), 3);
     }
 
     #[test]

@@ -302,3 +302,35 @@ def test_format_metric_lines_multi_cooler_labels() -> None:
     assert "FAN1 1000 RPM @ 30%" in text
     assert "FAN2 2000 RPM @ 50%" in text
     assert "FAN: FAN1" in text
+
+
+def test_format_metric_lines_power_rails_short_labels_with_duplicate_suffixes() -> None:
+    """Duplicate rails keyed Name[bitN]/Name[ordN] (and #M collision
+    fallbacks) still resolve to short labels, preserving ~/? markers."""
+    status = {
+        "power_rails_w": {
+            "InputTotalBoard": 109.4,
+            "InputNvvdd[bit1]": 35.8,
+            "InputNvvdd[bit8]~": 3.5,
+            "InputFbvdd[ord1]?": 1.0,
+            "InputNvvdd[bit1#2]": 0.5,
+        }
+    }
+    text = "\n".join(_format_metric_lines(status, "Hopper"))
+    assert "RAILS: CHIP 35.8 | CHIP~ 3.5 | MEM? 1.0 | CHIP 0.5 W" in text
+    assert "InputNvvdd" not in text
+    assert "InputFbvdd" not in text
+    # BOARD without a marker is still omitted from the RAILS line.
+    assert "BOARD" not in text
+
+
+def test_format_metric_lines_power_rails_full_short_labels() -> None:
+    status = {
+        "power_rails_w": {
+            "InputNvvdd": 20.0,
+            "InputFbvdd": 5.0,
+            "InputPex12v1": 12.5,
+        }
+    }
+    text = "\n".join(_format_metric_lines(status, "Ada"))
+    assert "RAILS: CHIP 20.0 | MEM 5.0 | PCIE 12.5 W" in text

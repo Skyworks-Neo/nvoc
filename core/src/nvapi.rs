@@ -1014,9 +1014,10 @@ enum PrivateVfpDefaults {
     /// Server/workstation Pascal: `default` field carries current and the
     /// mode-0 control offset is on the 2× axis (`(default_mhz, mode, raw)`).
     PascalFixed(HashMap<u16, (u32, u32, u32)>),
-    /// Turing (TU10x/TU11x + Tesla T4): private `freq_default_mhz` is the
-    /// stock default for the same absolute point index.
-    TuringStock(HashMap<u16, u32>),
+    /// Turing (TU10x/TU11x + Tesla T4) and Hopper (GH100/H200): private
+    /// `freq_default_mhz` is the stock default for the same absolute point
+    /// index.
+    PrivateStock(HashMap<u16, u32>),
 }
 
 /// Turing-generation GPU classes whose public VFP V3 omits `point_default`.
@@ -1032,10 +1033,37 @@ fn is_turing_gpu_type(t: GpuType) -> bool {
     )
 }
 
+/// GPU family whose public VFP omits `point_default` and whose stock defaults
+/// must come from the private V/F table (`freq_default_mhz`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateStockFamily {
+    Turing,
+    Hopper,
+}
+
+impl PrivateStockFamily {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Turing => "Turing",
+            Self::Hopper => "Hopper",
+        }
+    }
+}
+
+fn private_stock_default_family(t: GpuType) -> Option<PrivateStockFamily> {
+    if is_turing_gpu_type(t) {
+        Some(PrivateStockFamily::Turing)
+    } else if matches!(t, GpuType::ServerHopper) {
+        Some(PrivateStockFamily::Hopper)
+    } else {
+        None
+    }
+}
+
 /// Fill `point.default_frequency` when the driver left it 0.
 ///
-/// Pascal/Turing entries are explicit-error scopes: the private table must
-/// supply every missing default, because generic `current − delta` would
+/// Pascal/Turing/Hopper entries are explicit-error scopes: the private table
+/// must supply every missing default, because generic `current − delta` would
 /// fabricate stock == current. `None` keeps the generic fallback for modern
 /// drivers whose public VFP curve carries usable deltas.
 fn infer_missing_vfp_default(
@@ -1065,10 +1093,10 @@ fn infer_missing_vfp_default(
             point.default_frequency =
                 Kilohertz((def_mhz as i64 * 1000 - offset_khz as i64).max(0) as u32);
         }
-        Some(PrivateVfpDefaults::TuringStock(map)) => {
+        Some(PrivateVfpDefaults::PrivateStock(map)) => {
             let mhz = idx.and_then(|i| map.get(&i)).ok_or_else(|| {
                 Error::Custom(format!(
-                    "private V/F stock default missing for Turing point {index}"
+                    "private V/F stock default missing for point {index}"
                 ))
             })?;
             point.default_frequency = Kilohertz(mhz.saturating_mul(1000));
@@ -1081,10 +1109,10 @@ fn infer_missing_vfp_default(
     Ok(())
 }
 
-/// Turing stock-default map (absolute point index → `freq_default_mhz`)
-/// from the private V/F table: keep every positively-reported default,
-/// deduplicated by index. Pure so the 2080 Ti fixture test drives the
-/// production collection path.
+/// Turing/Hopper stock-default map (absolute point index →
+/// `freq_default_mhz`) from the private V/F table: keep every
+/// positively-reported default, deduplicated by index. Pure so the 2080 Ti
+/// fixture test drives the production collection path.
 fn turing_stock_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> HashMap<u16, u32> {
     pts.points
         .iter()
@@ -1093,17 +1121,31 @@ fn turing_stock_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> HashMap<u16, u32>
         .collect()
 }
 
-/// Build the Turing private-default scope; an empty/zero-default private
-/// table is an explicit inference failure, not a reason to fabricate stock
-/// defaults from current−delta.
-fn turing_private_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> Result<PrivateVfpDefaults, Error> {
+/// Build a private stock-default scope; an empty/zero-default private table is
+/// an explicit inference failure, not a reason to fabricate stock defaults
+/// from current−delta.
+fn private_stock_defaults(
+    pts: &::nvapi::ClkVfPointsPrivate,
+    family: &str,
+) -> Result<PrivateVfpDefaults, Error> {
     let map = turing_stock_defaults(pts);
     if map.is_empty() {
-        return Err(Error::Custom(
-            "private V/F table for Turing has no positive stock defaults".into(),
-        ));
+        return Err(Error::Custom(format!(
+            "private V/F table for {family} has no positive stock defaults"
+        )));
     }
-    Ok(PrivateVfpDefaults::TuringStock(map))
+    Ok(PrivateVfpDefaults::PrivateStock(map))
+}
+
+/// Build the Turing private-default scope.
+fn turing_private_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> Result<PrivateVfpDefaults, Error> {
+    private_stock_defaults(pts, "Turing")
+}
+
+/// Build the Hopper private-default scope (H200/580 public VFP leaves
+/// `point_default` and `delta` both 0).
+fn hopper_private_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> Result<PrivateVfpDefaults, Error> {
+    private_stock_defaults(pts, "Hopper")
 }
 
 /// Build the Pascal private-default scope; reject an empty or all-zero
@@ -1161,6 +1203,12 @@ pub fn query_domain_vf_points_indexed(
     // +60 MHz bias; memory bins already match). The private table's
     // `freq_default_mhz` (+0x24) holds the stock default on the same absolute
     // point index (graphics 0..127, memory 128..132). Use it verbatim.
+    //
+    // Hopper: public VFP on H200/580.173.02 likewise reports
+    // `point_default = 0` and `delta = 0`, so `current − delta` would
+    // fabricate stock == current. Derive the stock defaults from the private
+    // V/F table (`freq_default_mhz`) and fail closed if the private read or a
+    // row is unavailable.
     let private_defaults = if infer_missing_default {
         let gpu_type = fetch_gpu_type(&gpu.info()?).ok();
         match gpu_type {
@@ -1181,20 +1229,28 @@ pub fn query_domain_vf_points_indexed(
                     }
                 }
             }
-            Some(t) if is_turing_gpu_type(t) => match gpu.inner().clk_vf_points_private() {
-                Ok(pts) => Some(turing_private_defaults(&pts)?),
-                // Same fabrication hazard as Pascal: Turing's public table
-                // copies the running curve into point_overclocked, so the
-                // generic inference would fabricate default == current
-                // (+60 MHz bias, live 2080 Ti). Surface the read failure
-                // instead of silently reporting wrong stock defaults.
-                Err(err) => {
-                    return Err(Error::Custom(format!(
-                        "private V/F table unavailable for Turing default inference: {err}"
-                    )));
-                }
+            Some(t) => match private_stock_default_family(t) {
+                Some(family) => match gpu.inner().clk_vf_points_private() {
+                    Ok(pts) => Some(match family {
+                        PrivateStockFamily::Turing => turing_private_defaults(&pts)?,
+                        PrivateStockFamily::Hopper => hopper_private_defaults(&pts)?,
+                    }),
+                    // Same fabrication hazard as Pascal: Turing/Hopper public
+                    // tables leave the default plane empty (Turing copies the
+                    // running curve into point_overclocked; Hopper reports
+                    // default=0/delta=0), so the generic inference would
+                    // fabricate default == current. Surface the read failure
+                    // instead of silently reporting wrong stock defaults.
+                    Err(err) => {
+                        return Err(Error::Custom(format!(
+                            "private V/F table unavailable for {} default inference: {err}",
+                            family.label()
+                        )));
+                    }
+                },
+                None => None,
             },
-            _ => None,
+            None => None,
         }
     } else {
         None
@@ -1629,7 +1685,8 @@ pub fn set_legacy_clocks_nvapi(gpu: &Gpu, core_mhz: u32, mem_mhz: u32) -> Result
 #[cfg(test)]
 mod vfp_default_inference_tests {
     use super::{
-        PrivateVfpDefaults, infer_missing_vfp_default, is_turing_gpu_type, pascal_private_defaults,
+        PrivateStockFamily, PrivateVfpDefaults, hopper_private_defaults, infer_missing_vfp_default,
+        is_turing_gpu_type, pascal_private_defaults, private_stock_default_family,
         turing_private_defaults, turing_stock_defaults,
     };
     use ::nvapi::hi::{Kilohertz, KilohertzDelta, Microvolts, VfPoint, VfPointType};
@@ -1654,7 +1711,7 @@ mod vfp_default_inference_tests {
             138,
             "every fixture row carries a positive default"
         );
-        PrivateVfpDefaults::TuringStock(map)
+        PrivateVfpDefaults::PrivateStock(map)
     }
 
     fn load_private_points(doc: &serde_json::Value) -> ::nvapi::ClkVfPointsPrivate {
@@ -1741,7 +1798,7 @@ mod vfp_default_inference_tests {
 
     #[test]
     fn missing_private_entry_is_refused_and_present_default_kept() {
-        let defaults = PrivateVfpDefaults::TuringStock(HashMap::new());
+        let defaults = PrivateVfpDefaults::PrivateStock(HashMap::new());
         let mut point = VfPoint {
             point_type: VfPointType::Prog,
             voltage: Microvolts(900_000),
@@ -1774,7 +1831,75 @@ mod vfp_default_inference_tests {
         let ctrl = ::nvapi::ClkVfControlPrivate::default();
         assert!(turing_stock_defaults(&pts).is_empty());
         assert!(turing_private_defaults(&pts).is_err());
+        assert!(hopper_private_defaults(&pts).is_err());
         assert!(pascal_private_defaults(&pts, &ctrl).is_err());
+    }
+
+    #[test]
+    fn hopper_public_vfp_defaults_use_private_stock_and_fail_closed() {
+        use ::nvapi::{ClkVfPointPrivate, ClkVfPointsPrivate};
+
+        assert_eq!(
+            private_stock_default_family(super::GpuType::ServerHopper),
+            Some(PrivateStockFamily::Hopper)
+        );
+        assert_eq!(
+            private_stock_default_family(super::GpuType::Desktop20Series),
+            Some(PrivateStockFamily::Turing)
+        );
+        assert_eq!(
+            private_stock_default_family(super::GpuType::Desktop40Series),
+            None
+        );
+
+        // Synthetic H200-like Hopper private table: stock defaults on the
+        // same absolute indices as the public graphics curve; current may be
+        // higher when an offset is active.
+        let pts = ClkVfPointsPrivate {
+            points: vec![
+                ClkVfPointPrivate {
+                    bank: 0,
+                    index: 0,
+                    record_type: 8,
+                    voltage_uV: 450_000,
+                    freq_default_mhz: 210,
+                    freq_current_mhz: 210,
+                    ..Default::default()
+                },
+                ClkVfPointPrivate {
+                    bank: 0,
+                    index: 1,
+                    record_type: 8,
+                    voltage_uV: 1_000_000,
+                    freq_default_mhz: 1_980,
+                    freq_current_mhz: 2_040,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let defaults = hopper_private_defaults(&pts).unwrap();
+
+        // Public H200 VFP: default_frequency=0 and delta=0. Hopper inference
+        // must take the private stock default, never current − delta.
+        let mut point = VfPoint {
+            point_type: VfPointType::Fixed,
+            voltage: Microvolts(1_000_000),
+            frequency: Kilohertz(2_040_000),
+            delta: KilohertzDelta(0),
+            default_frequency: Kilohertz(0),
+        };
+        infer_missing_vfp_default(&mut point, 1, Some(&defaults)).unwrap();
+        assert_eq!(point.default_frequency.0, 1_980_000);
+        assert_eq!(point.frequency.0, 2_040_000);
+
+        // A point with no private stock row is an explicit failure and keeps
+        // default_frequency=0 (no fabricated current − delta default).
+        let mut missing = point.clone();
+        missing.default_frequency = Kilohertz(0);
+        let err = infer_missing_vfp_default(&mut missing, 9, Some(&defaults)).unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+        assert_eq!(missing.default_frequency.0, 0);
     }
 
     #[test]

@@ -281,6 +281,31 @@ pub(super) fn format_gpu_info(output: &Value) -> Vec<String> {
     if let Some(map) = rest.as_object_mut() {
         map.remove("nvapi_interface_version");
     }
+    // A suspect `vfp_limits` domain is a derived range that collapsed to
+    // zero-width after malformed public-VFP placeholders were excluded; call
+    // it out explicitly rather than letting `0 ~ 0` read like a real range.
+    if let Some(limits) = output.get("vfp_limits").and_then(Value::as_object) {
+        for (domain, limit) in sorted_object_entries(limits) {
+            let is_suspect = limit
+                .get("suspect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let derived = limit
+                .get("derived_from_vfp")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_suspect {
+                lines.push(nvoc_cli_common::color::stylize(
+                    &format!(
+                        "Warning: VFP range for {domain} is suspect (derived_from_vfp={derived}): \
+                         no coherent span remained after excluding malformed placeholder records \
+                         — the 0 ~ 0 range is not a real clock range"
+                    ),
+                    true,
+                ));
+            }
+        }
+    }
     lines.extend(format_value_block(&rest, 1));
     lines
 }
@@ -760,7 +785,10 @@ pub(super) fn format_power_rails(output: &Value) -> Vec<String> {
     }
     lines.push(styled_field(
         "Legend",
-        "Measured plain / Inferred ~ / Ambiguous ? (excluded from sum) / Unavailable omitted",
+        "Measured plain / Inferred ~ / Ambiguous ? (excluded from sum) / Unavailable omitted; \
+         duplicate rail names are disambiguated as Name[bitN] from channel_bit, or Name[ordN] \
+         (1-based occurrence) when channel_bit is absent; a colliding key gains a #M suffix \
+         inside the bracket (Name[bitN#2] / Name[ordN#2])",
     ));
     lines
 }
@@ -810,6 +838,12 @@ pub(super) fn format_get_settings_output(output: &Value) -> Vec<String> {
 
 pub(super) fn format_vfp_output(output: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    // Public-VFP points above this voltage are malformed/placeholder driver
+    // records (H200 memory slots 127/128 read ~11.8 V). The raw values stay in
+    // JSON and human output for inspection; call them out so they are not read
+    // as real voltage points.
+    const IMPLAUSIBLE_VOLTAGE_MV: f64 = 2000.0;
+    let mut implausible_points = 0usize;
     if let Some(object) = output.as_object() {
         for key in ["domain", "indexed", "infer_missing_field"] {
             if let Some(value) = object.get(key) {
@@ -861,11 +895,39 @@ pub(super) fn format_vfp_output(output: &Value) -> Vec<String> {
                 let frequency = field_text(point, "frequency_mhz");
                 let delta = field_text(point, "delta_mhz");
                 let default_frequency = field_text(point, "default_frequency_mhz");
+                let implausible = point
+                    .get("voltage_uv")
+                    .and_then(Value::as_u64)
+                    .map(|uv| uv as f64 > IMPLAUSIBLE_VOLTAGE_MV * 1000.0)
+                    .or_else(|| {
+                        point
+                            .get("voltage_mv")
+                            .and_then(Value::as_f64)
+                            .map(|mv| mv > IMPLAUSIBLE_VOLTAGE_MV)
+                    })
+                    .unwrap_or(false);
+                let marker = if implausible {
+                    implausible_points += 1;
+                    " [WARNING: implausible voltage > 2000 mV — malformed/placeholder record; \
+                     excluded from derived VFP ranges]"
+                } else {
+                    ""
+                };
                 lines.push(nvoc_cli_common::color::stylize(
                     &format!(
-                        "    #{index} [{point_type}]: {voltage}, {frequency}, delta {delta}, default {default_frequency}"
+                        "    #{index} [{point_type}]: {voltage}, {frequency}, delta {delta}, default {default_frequency}{marker}"
                     ),
                     false,
+                ));
+            }
+            if implausible_points > 0 {
+                lines.push(nvoc_cli_common::color::stylize(
+                    &format!(
+                        "  Note: {implausible_points} V-F point(s) carry an implausible voltage \
+                         (> 2000 mV) — malformed driver placeholder records are retained raw for \
+                         inspection and excluded from derived vfp_limits ranges"
+                    ),
+                    true,
                 ));
             }
         }
@@ -6673,6 +6735,71 @@ mod tests {
         assert!(rendered.contains("--- graphics (index 12..12) ---"));
         assert!(rendered.contains("--- memory (index 127..127) ---"));
         assert!(!rendered.contains("\"points\""));
+        assert!(!rendered.contains("implausible voltage"), "{rendered}");
+    }
+
+    #[test]
+    fn human_output_flags_malformed_public_vfp_voltage_points() {
+        nvoc_cli_common::color::init(true);
+        // H200 memory slots 127/128: retained raw (~11.8 V) for inspection,
+        // but clearly marked as malformed placeholders.
+        let output = json!({
+            "domain": "memory",
+            "indexed": true,
+            "segments": [
+                {"domain": "memory", "count": 2, "first_index": 127, "last_index": 128},
+            ],
+            "points": [
+                {
+                    "domain": "memory",
+                    "index": 127,
+                    "point_type": "fixed",
+                    "voltage_uv": 11796675,
+                    "voltage_mv": 11796.675,
+                    "frequency_khz": 210000,
+                    "frequency_mhz": 210.0,
+                    "delta_khz": 0,
+                    "delta_mhz": 0.0,
+                    "default_frequency_khz": 210000,
+                    "default_frequency_mhz": 210.0,
+                },
+                {
+                    "domain": "memory",
+                    "index": 129,
+                    "point_type": "fixed",
+                    "voltage_uv": 600000,
+                    "voltage_mv": 600.0,
+                    "frequency_khz": 405000,
+                    "frequency_mhz": 405.0,
+                    "delta_khz": 0,
+                    "delta_mhz": 0.0,
+                    "default_frequency_khz": 405000,
+                    "default_frequency_mhz": 405.0,
+                }
+            ],
+        });
+        let rendered = render_command_output(Command::GetPublicVftable, &output).join("\n");
+        // Raw value is retained, with a visible marker and a summary note.
+        assert!(rendered.contains("11796.675 mV"), "{rendered}");
+        assert!(
+            rendered.contains("#127 [fixed]: 11796.675 mV")
+                && rendered.contains("WARNING: implausible voltage > 2000 mV"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Note: 1 V-F point(s) carry an implausible voltage"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("excluded from derived vfp_limits ranges"),
+            "{rendered}"
+        );
+        // The plausible point stays unmarked.
+        let normal_line = rendered
+            .lines()
+            .find(|line| line.contains("#129 [fixed]"))
+            .unwrap_or("");
+        assert!(!normal_line.contains("WARNING"), "{rendered}");
     }
 
     #[test]
@@ -6750,6 +6877,12 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("Legend:"), "{rendered}");
+        assert!(
+            rendered.contains("duplicate rail names are disambiguated as Name[bitN]")
+                && rendered.contains("Name[ordN]")
+                && rendered.contains("Name[bitN#2]"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -7177,6 +7310,35 @@ mod tests {
         assert!(rendered.contains("Range: Max 1500 MHz, Min -500 MHz"));
         // Frame-buffer sizes are KiB -> MB (6291456 KiB = 6144 MB).
         assert!(rendered.contains("Virtual Frame Buffer: 6144 MB"));
+        assert!(!rendered.contains("is suspect"), "{rendered}");
+    }
+
+    #[test]
+    fn human_output_warns_when_vfp_limit_range_is_suspect() {
+        nvoc_cli_common::color::init(true);
+        let output = json!({
+            "vfp_limits": {
+                "graphics": {
+                    "range": {"max": 500000, "min": -500000},
+                    "derived_from_vfp": true,
+                },
+                "memory": {
+                    "range": {"max": 0, "min": 0},
+                    "derived_from_vfp": true,
+                    "suspect": true,
+                },
+            },
+        });
+        let rendered = render_command_output(Command::GetInfo, &output).join("\n");
+        assert!(
+            rendered.contains("Warning: VFP range for memory is suspect (derived_from_vfp=true)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("not a real clock range"), "{rendered}");
+        assert!(
+            !rendered.contains("VFP range for graphics is suspect"),
+            "{rendered}"
+        );
     }
 
     #[test]

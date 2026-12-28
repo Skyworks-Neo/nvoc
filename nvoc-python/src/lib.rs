@@ -39,7 +39,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use serde_json::{Map, Number, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type PyResultValue = PyResult<Value>;
@@ -681,15 +681,7 @@ fn normalize_info(target: &GpuTarget<'_>) -> PyResultValue {
             ClockDomain::Memory => "mem_clock",
             _ => continue,
         };
-        map.insert(format!("{key_prefix}_range"), text(limit.range));
-        map.insert(
-            format!("{key_prefix}_min"),
-            i64_value(khz_to_mhz_i64(limit.range.min.0)),
-        );
-        map.insert(
-            format!("{key_prefix}_max"),
-            i64_value(khz_to_mhz_i64(limit.range.max.0)),
-        );
+        insert_vfp_clock_limit(&mut map, key_prefix, limit);
     }
 
     if let Some(limit) = info.power_limits.first() {
@@ -791,27 +783,92 @@ fn power_rail_map(rails: &[nvapi::PowerRailReading]) -> Map<String, Value> {
         *key_counts.entry(base_key(r)).or_insert(0) += 1;
     }
     let mut ordinals: HashMap<&str, usize> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
     let mut out = Map::new();
     for r in rails.iter().filter(|r| r.pwr_mw != 0) {
         let base = base_key(r);
-        let key = if name_counts.get(r.rail_name.as_str()).copied().unwrap_or(0) > 1
-            || key_counts.get(&base).copied().unwrap_or(0) > 1
-        {
-            let suffix = confidence_suffix(r.confidence);
+        let duplicated = name_counts.get(r.rail_name.as_str()).copied().unwrap_or(0) > 1
+            || key_counts.get(&base).copied().unwrap_or(0) > 1;
+        let suffix = confidence_suffix(r.confidence);
+        let desired = if duplicated {
             let ord = ordinals.entry(r.rail_name.as_str()).or_insert(0);
             *ord += 1;
-            let primary = format!("{}[bit{}]{}", r.rail_name, r.channel_bit, suffix);
-            if out.contains_key(&primary) {
-                format!("{}[ord{}]{}", r.rail_name, *ord, suffix)
-            } else {
-                primary
-            }
+            format!("{}[bit{}]{}", r.rail_name, r.channel_bit, suffix)
         } else {
             base
         };
+        let key = rail_unique_key(&desired, suffix, &used);
+        used.insert(key.clone());
         out.insert(key, f64_value(r.pwr_mw as f64 / 1000.0));
     }
     out
+}
+
+/// Return `desired` when unused, else a deterministic non-colliding key by
+/// inserting `#N` before any closing bracket (so `Name[bit1]` becomes
+/// `Name[bit1#2]`, preserving the confidence suffix at the end).
+fn rail_unique_key(desired: &str, suffix: &str, used: &HashSet<String>) -> String {
+    if !used.contains(desired) {
+        return desired.to_string();
+    }
+    let stem = desired.strip_suffix(suffix).unwrap_or(desired);
+    let mut n = 2usize;
+    loop {
+        let candidate = if let Some(inner) = stem.strip_suffix(']') {
+            format!("{inner}#{n}]{suffix}")
+        } else {
+            format!("{stem}#{n}{suffix}")
+        };
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Insert one normalized `vfp_limits` domain into the info map.
+///
+/// Existing `{prefix}_range` / `_min` / `_max` keys are preserved for
+/// compatibility, but the provenance/quality flags are always emitted:
+/// `{prefix}_derived_from_vfp` (range came from the public VFP curve because
+/// ClkDomainsGetInfo returned zero-width data) and `{prefix}_suspect` (derived
+/// range is still zero-width after excluding malformed public-VFP placeholders,
+/// e.g. H200 memory slots 127/128). A suspect domain also gets
+/// `{prefix}_range_available=false` and `{prefix}_range_note` so consumers
+/// do not present the raw `0 ~ 0` span as a real clock range.
+fn insert_vfp_clock_limit(
+    map: &mut Map<String, Value>,
+    key_prefix: &str,
+    limit: &nvapi::hi::VfpRange,
+) {
+    map.insert(format!("{key_prefix}_range"), text(limit.range));
+    map.insert(
+        format!("{key_prefix}_min"),
+        i64_value(khz_to_mhz_i64(limit.range.min.0)),
+    );
+    map.insert(
+        format!("{key_prefix}_max"),
+        i64_value(khz_to_mhz_i64(limit.range.max.0)),
+    );
+    map.insert(
+        format!("{key_prefix}_derived_from_vfp"),
+        bool_value(limit.derived_from_vfp),
+    );
+    map.insert(format!("{key_prefix}_suspect"), bool_value(limit.suspect));
+    map.insert(
+        format!("{key_prefix}_range_available"),
+        bool_value(!limit.suspect),
+    );
+    if limit.suspect {
+        map.insert(
+            format!("{key_prefix}_range_note"),
+            text(
+                "range is derived from public VFP but no coherent span remained after \
+                 excluding malformed placeholder records; the 0 ~ 0 range is not a real \
+                 clock range",
+            ),
+        );
+    }
 }
 
 fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
@@ -6707,5 +6764,93 @@ mod tests {
             power_rail_map(&unique).get("OutputSram"),
             Some(&json!(8.702))
         );
+    }
+
+    #[test]
+    fn power_rail_map_keeps_literal_and_generated_keys_distinct() {
+        let rail = |name: &str, bit: u32, mw: u32, c: nvapi::Confidence| nvapi::PowerRailReading {
+            channel_bit: bit,
+            pwr_rail: 0,
+            rail_name: name.to_string(),
+            pwr_mw: mw,
+            confidence: c,
+            ..Default::default()
+        };
+        // Generated InputNvvdd[bit1] collides with a literal unique rail named
+        // InputNvvdd[bit1] (both insertion orders must preserve both readings).
+        let literal_first = vec![
+            rail("InputNvvdd[bit1]", 0, 1_000, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 1, 2_000, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 8, 3_000, nvapi::Confidence::Measured),
+        ];
+        let map = power_rail_map(&literal_first);
+        assert_eq!(map.get("InputNvvdd[bit1]"), Some(&json!(1.0)));
+        assert_eq!(map.get("InputNvvdd[bit1#2]"), Some(&json!(2.0)));
+        assert_eq!(map.get("InputNvvdd[bit8]"), Some(&json!(3.0)));
+        assert_eq!(map.len(), 3);
+
+        let generated_first = vec![
+            rail("InputNvvdd", 1, 2_000, nvapi::Confidence::Measured),
+            rail("InputNvvdd", 8, 3_000, nvapi::Confidence::Measured),
+            rail("InputNvvdd[bit1]", 0, 1_000, nvapi::Confidence::Measured),
+        ];
+        let map = power_rail_map(&generated_first);
+        assert_eq!(map.get("InputNvvdd[bit1]"), Some(&json!(2.0)));
+        assert_eq!(map.get("InputNvvdd[bit8]"), Some(&json!(3.0)));
+        assert_eq!(map.get("InputNvvdd[bit1#2]"), Some(&json!(1.0)));
+        assert_eq!(map.len(), 3);
+
+        // Duplicate same-bit collisions also get deterministic #N suffixes,
+        // keeping the confidence marker at the end.
+        let same_bit = vec![
+            rail("InputNvvdd", 1, 1_000, nvapi::Confidence::Inferred),
+            rail("InputNvvdd", 1, 2_000, nvapi::Confidence::Inferred),
+            rail("InputNvvdd", 1, 3_000, nvapi::Confidence::Inferred),
+        ];
+        let map = power_rail_map(&same_bit);
+        assert_eq!(map.get("InputNvvdd[bit1]~"), Some(&json!(1.0)));
+        assert_eq!(map.get("InputNvvdd[bit1#2]~"), Some(&json!(2.0)));
+        assert_eq!(map.get("InputNvvdd[bit1#3]~"), Some(&json!(3.0)));
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn vfp_clock_limit_propagates_suspect_and_derived_flags() {
+        let mut map = Map::new();
+        let range = |min, max| nvapi::Range {
+            min: KilohertzDelta(min),
+            max: KilohertzDelta(max),
+        };
+        let graphics = nvapi::hi::VfpRange {
+            range: range(-500_000, 500_000),
+            derived_from_vfp: true,
+            suspect: false,
+        };
+        insert_vfp_clock_limit(&mut map, "core_clock", &graphics);
+        assert_eq!(
+            map.get("core_clock_range"),
+            Some(&json!("-500 MHz ~ 500 MHz"))
+        );
+        assert_eq!(map.get("core_clock_min"), Some(&json!(-500)));
+        assert_eq!(map.get("core_clock_max"), Some(&json!(500)));
+        assert_eq!(map.get("core_clock_derived_from_vfp"), Some(&json!(true)));
+        assert_eq!(map.get("core_clock_suspect"), Some(&json!(false)));
+        assert_eq!(map.get("core_clock_range_available"), Some(&json!(true)));
+        assert!(!map.contains_key("core_clock_range_note"));
+
+        let memory = nvapi::hi::VfpRange {
+            range: range(0, 0),
+            derived_from_vfp: true,
+            suspect: true,
+        };
+        insert_vfp_clock_limit(&mut map, "mem_clock", &memory);
+        assert_eq!(map.get("mem_clock_range"), Some(&json!("0 kHz ~ 0 kHz")));
+        assert_eq!(map.get("mem_clock_min"), Some(&json!(0)));
+        assert_eq!(map.get("mem_clock_max"), Some(&json!(0)));
+        assert_eq!(map.get("mem_clock_derived_from_vfp"), Some(&json!(true)));
+        assert_eq!(map.get("mem_clock_suspect"), Some(&json!(true)));
+        assert_eq!(map.get("mem_clock_range_available"), Some(&json!(false)));
+        let note = map.get("mem_clock_range_note").and_then(Value::as_str);
+        assert!(note.unwrap_or("").contains("malformed"), "{note:?}");
     }
 }

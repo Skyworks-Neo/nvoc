@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import re
+
 # Pure formatting helpers for the dashboard metrics panel. Kept separate from
 # the Textual controller so they can be unit-tested without a widget app.
+
+# Duplicate power rails are keyed as `Name[bitN]` / `Name[ordN]` (plus a
+# collision-safety `#M` suffix inside the bracket); strip that tag before the
+# short-label lookup so duplicate rails keep their short label.
+_RAIL_DISAMBIGUATION_RE = re.compile(r"\[(?:bit|ord)\d+(?:#\d+)?\]$")
 
 
 def _temp_c_str(value) -> str:
@@ -146,7 +153,8 @@ def _power_rails_text(status: dict) -> str:
         if base and base[-1] in "~?":
             marker = base[-1]
             base = base[:-1]
-        label = short.get(base, base)
+        stem = _RAIL_DISAMBIGUATION_RE.sub("", base)
+        label = short.get(stem, base)
         # Skip the board-total duplicate (already on the PWR line).
         if label == "BOARD" and not marker:
             continue

@@ -129,23 +129,10 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
         status = NV_ERR_INVALID_ARGUMENT;
         goto done;
     }
-    /* Upstream reference chip scope (M4): Turing/Ampere/Ada/Blackwell chips
-     * follow the GSP boot-args/registry staging model; only Turing 2080 Ti has
-     * live evidence, so siblings are accepted by the model and fail closed
-     * (NV_ERR_NOT_SUPPORTED -> stock) when the staged override is rejected.
-     * Anything outside this list fails closed with a visible rejected log. */
-    stage = "chip-scope";
-    if (!(IsTU102(pGpu) || IsTU104(pGpu) || IsTU106(pGpu) || IsTU116(pGpu) ||
-          IsTU117(pGpu) ||
-          IsGA100(pGpu) || IsGA102(pGpu) || IsGA103(pGpu) || IsGA104(pGpu) ||
-          IsGA106(pGpu) || IsGA107(pGpu) || IsAD102(pGpu) ||
-          IsAD103(pGpu) || IsAD104(pGpu) || IsAD106(pGpu) ||
-          IsAD107(pGpu) || IsGB202(pGpu) || IsGB203(pGpu) ||
-          IsGB205(pGpu) || IsGB206(pGpu) || IsGB207(pGpu)))
-    {
-        status = NV_ERR_NOT_SUPPORTED;
-        goto done;
-    }
+    /* 不再做 chip-scope 白名单排除：Hopper/数据中心 Blackwell 与其他家族
+     * 一视同仁，统一走 GSP boot-args/registry staging 模型；不支持的接
+     * 收端由后续 image-validation/descriptor-* 阶段及 GSP 侧拒收（回落
+     * stock）兜底，并以 rejected override 日志可见。 */
     stage = "request-size";
     if (osReadRegistryDword(pGpu, NV_VBIOS_OVERRIDE_SIZE_KEY, &size) != NV_OK ||
         size < 0x200 || size > NV_VBIOS_OVERRIDE_MAX_SIZE)
@@ -680,9 +667,11 @@ mod tests {
         assert!(gsp.contains("rejected override at %s (0x%x)"));
         assert!(gsp.contains("stage = \"image-validation\""));
         assert!(gsp.contains("stage = \"mode-check\""));
-        assert!(gsp.contains("stage = \"chip-scope\""));
-        assert!(gsp.contains("IsTU102(pGpu)") && gsp.contains("IsGB207(pGpu)"));
-        assert!(gsp.contains("status = NV_ERR_NOT_SUPPORTED;"));
+        assert!(gsp.contains("stage = \"request-size\""));
+        assert!(
+            !gsp.contains("stage = \"chip-scope\"") && !gsp.contains("IsTU102(pGpu)"),
+            "no chip-scope exclusion whitelist in the patched module"
+        );
         assert!(
             !gsp.contains("NV_PRINTF(LEVEL_WARNING,\n        \"vbios_override"),
             "success log must not use NV_PRINTF(LEVEL_WARNING) (filtered in release)"
