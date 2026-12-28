@@ -2034,6 +2034,68 @@ fn unhealthy_marker_detection_is_case_insensitive() {
 }
 
 #[test]
+fn check_gpu_health_detects_gpu_recovery_action_reset() {
+    let exec = FakeExecutor::new(|argv, _env| {
+        if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+            cmd_result(
+                "NVIDIA H200, GPU-0, 580.173.02, 96.00.cf.00.02, \
+                 00000000:16:00.0, P0, 50, 107.00 W, 0, Reset",
+                0,
+                "",
+            )
+        } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+            panic!("legacy query must not run when primary query succeeds")
+        } else {
+            cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+        }
+    });
+    let health = check_gpu_health(&exec, &[]);
+    assert!(!health.ok);
+    assert_eq!(
+        health.unhealthy_match.as_deref(),
+        Some("gpu_recovery_action=Reset")
+    );
+    assert!(health.reason.contains("unhealthy GPU recovery action"));
+    assert_eq!(
+        health.devices[0]
+            .get("gpu_recovery_action")
+            .map(String::as_str),
+        Some("Reset")
+    );
+}
+
+#[test]
+fn check_gpu_health_falls_back_when_recovery_field_is_unsupported() {
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let legacy_calls_clone = Arc::clone(&legacy_calls);
+    let exec = FakeExecutor::new(move |argv, _env| {
+        if argv.iter().any(|arg| arg.contains("gpu_recovery_action")) {
+            cmd_result(
+                "",
+                2,
+                "Field 'gpu_recovery_action' is not a valid field to query.",
+            )
+        } else if argv.iter().any(|arg| arg.contains("--query-gpu")) {
+            legacy_calls_clone.fetch_add(1, Ordering::SeqCst);
+            cmd_result(
+                "NVIDIA H100 80GB HBM3, GPU-0, 580.173.02, 96.00.74.00.01, \
+                 00000000:98:00.0, P0, 40, 400.00 W, 50",
+                0,
+                "",
+            )
+        } else {
+            cmd_result("NVIDIA-SMI 580.173.02", 0, "")
+        }
+    });
+    let health = check_gpu_health(&exec, &[]);
+    assert!(health.ok, "{}", health.reason);
+    assert_eq!(health.query_rc, Some(0));
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(health.devices.len(), 1);
+    assert!(!health.devices[0].contains_key("gpu_recovery_action"));
+}
+
+#[test]
 fn xid_guard_initializes_scans_and_reports_errors() {
     let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let calls_clone = Arc::clone(&calls);

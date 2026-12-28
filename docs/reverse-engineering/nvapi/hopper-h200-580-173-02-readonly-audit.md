@@ -1,12 +1,14 @@
 # H200 / GH100 read-only NVAPI audit and adaptation (Linux 580.173.02)
 
 Status: **read-only live audit on an H200 SXM host plus branch adaptation;
-risky NVAPI surfaces were intentionally not executed**. Only documented
-public NVAPI getters, NVML queries, `doctor` QI checks, and the ignored safe
-identity test were run. No counter MEASURE, FreqsEnum, direct MEASURE, raw RM
-ioctl, private handler, setter, VBIOS override/payload write, `--force`, or
-`NVOC_*` opt-in was used. The formal `nvapi-audit` runner was not run; see
-"Still requiring explicit approval" below.
+the later formal read-only execution attempt was blocked at preflight by a
+live GPU fault on card 0 (Reset Required) and uncorrected DRAM counters on
+card 1**. Only the earlier documented public NVAPI getters, NVML queries,
+`doctor` QI checks, and the ignored safe identity test were run. No counter
+MEASURE, FreqsEnum, direct MEASURE, raw RM ioctl, private handler, setter,
+VBIOS override/payload write, `--force`, or `NVOC_*` opt-in was used. See
+"Live execution attempt blocked by host GPU fault" and "Blocked pending host
+recovery" below.
 
 ## Host and hardware
 
@@ -20,6 +22,35 @@ ioctl, private handler, setter, VBIOS override/payload write, `--force`, or
   exits 0 with empty stdout and empty stderr; `dmesg` exits 1 with
   `Operation not permitted`; `/dev/kmsg` is root-only. No `NVOC_*` environment
   variable was set.
+
+## Live execution attempt blocked by host GPU fault (2026-12-28 16:58 CST)
+
+Before starting the approved read-only execution (all catalog probes except
+the two direct-measure probes; no VBIOS writes), host health checks found:
+
+- Kernel log (`/var/log/kern.log`, read only through the local Docker group's
+  read-only bind mount; no container GPU access): earlier `Xid 43` at
+  `08:37:03 +08:00` on PCI `0000:16:00` (`pid=2499824`, `name=python`), then
+  `Xid 62` at `16:53:52.209 +08:00` on PCI `0000:16:00`
+  (`pid=2742986`, `name=nvidia-smi`) followed by
+  `Xid 154`: `GPU recovery action changed from 0x0 (None) to 0x1
+  (GPU Reset Required)` at `16:53:52.214 +08:00`.
+- `nvidia-smi --query-gpu=index,gpu_recovery_action --format=csv,noheader`:
+  card 0 = `Reset`, card 1 = `None`.
+- `nvidia-smi -q -d ECC`: card 0 volatile SRAM correctable 24 / uncorrectable
+  0; card 1 volatile DRAM uncorrectable 3, aggregate 46, remapped rows
+  uncorrectable 8. Both cards still enumerate, but card 0 is not
+  reset-clean.
+- A formal `nvoc-cli nvapi-audit` invocation with the Xid guard enabled was
+  attempted and returned exit 5 `XID_GUARD_UNAVAILABLE` before any probe
+  because the non-root session cannot read the kernel log (`journalctl`
+  empty, `dmesg` EPERM); `--no-xid-check` was not used.
+
+Because card 0 is marked GPU Reset Required and card 1 carries uncorrectable
+DRAM error counters, the approved probe battery was stopped before any NVAPI
+catalog probe; no direct measure, VBIOS write, reset, or `NVOC_*` opt-in was
+attempted. Re-run only after root/host maintenance resets card 0 and both
+cards report `gpu_recovery_action=None` with a clean kernel-log baseline.
 
 ## Safe live results
 
@@ -114,6 +145,10 @@ Key hazards found before running anything else:
 - Linux `get-vbios` ran private/unwrapped VBIOS metadata getters
   (`GetVbiosSecurityInfo` / `OemInfo` / `MxmVersion` / `StatusString`) before
   checking whether a sysfs ROM exists.
+- `check_gpu_health` only scanned plain `nvidia-smi` text and its 9-column
+  query; the live card 0 `GPU Recovery Action: Reset` state was not part of
+  the query, so a reset-required GPU could look healthy when the kernel-log
+  guard was disabled.
 
 ## Adaptation changes
 
@@ -147,18 +182,30 @@ Key hazards found before running anything else:
 7. `nvapi-rs` comments record the confirmed live H200 GH100 raw identity,
    revision, VBIOS and 6016-bit bus width; the presumed `÷4` HBM decode stays
    marked unverified.
+8. `core/src/nvapi_audit/process.rs`: `check_gpu_health` now requests
+   `gpu_recovery_action` in its main `nvidia-smi --query-gpu` call (with a
+   legacy 9-field query fallback when an older `nvidia-smi` rejects the
+   field), treats any value other than `None`/`N/A` as unhealthy, and reports
+   `gpu_recovery_action=<value>` in `unhealthy_match`/reason. Added tests for
+   `Reset` detection and legacy fallback.
 
-## Still requiring explicit approval (read-only only)
+## Blocked pending host recovery
 
-1. Direct one-call MEASURE (`0x527FC458`, RM `0x20809006`) on GPC/MEM to
-   compare against NVML memory clock and validate the presumed HBM `÷4`
-   divisor. Counter MEASURE (`0xFB8F61EC`) and FreqsEnum (`0x40BDDB36`) remain
-   blocked and must stay unset (no `NVOC_*` opt-ins).
+1. Card 0 (`0000:16:00.0`) is marked `GPU Recovery Action: Reset` after
+   Xid 62/154; a privileged reset or host maintenance is required before any
+   further GPU probing. Card 1 (`0000:38:00.0`) also has volatile/aggregate
+   uncorrectable DRAM ECC counters. Do not run probes until both cards report
+   `gpu_recovery_action=None` and the kernel log baseline is clean.
 2. Full `get-info` / `clock` / `vfp` / thermal / ECC / private-handler probes
-   under an active Xid guard; these can still reach private/unwrapped
-   getters and must not be assumed safe from this pass.
-3. Formal `nvoc-cli nvapi-audit` requires a working Xid guard: root or a user
-   with kernel journal read permission. Non-root on this host now fails
-   closed as intended; do not pass `--no-xid-check`.
-4. Any VBIOS override/payload or power/clock/voltage write path — none was
-   attempted, and H200 exposes no sysfs ROM BAR on this host.
+   remain unexecuted; run only after a healthy baseline and with an active Xid
+   guard.
+3. Direct one-call MEASURE (`0x527FC458`, RM `0x20809006`) was explicitly
+   excluded from the approved execution scope; counter MEASURE
+   (`0xFB8F61EC`) and FreqsEnum (`0x40BDDB36`) remain blocked and must stay
+   unset (no `NVOC_*` opt-ins).
+4. Formal `nvoc-cli nvapi-audit` requires a working Xid guard: root or a user
+   with kernel journal read permission. Non-root on this host fails closed as
+   intended; do not pass `--no-xid-check`.
+5. VBIOS override/payload and all power/clock/voltage/VBIOS write paths are
+   forbidden; none was attempted, and H200 exposes no sysfs ROM BAR on this
+   host.

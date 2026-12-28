@@ -42,7 +42,7 @@ pub const TIMEOUT_DRAIN_SECONDS: f64 = 5.0;
 /// Maximum Xid lines retained per scan.
 pub const XID_LINE_LIMIT: usize = 50;
 /// `nvidia-smi --query-gpu` fields read by the health check.
-pub const SMI_QUERY_FIELDS: [&str; 9] = [
+pub const SMI_QUERY_FIELDS: [&str; 10] = [
     "name",
     "uuid",
     "driver_version",
@@ -52,9 +52,13 @@ pub const SMI_QUERY_FIELDS: [&str; 9] = [
     "temperature_gpu",
     "power_draw",
     "utilization_gpu",
+    "gpu_recovery_action",
 ];
 /// `nvidia-smi --query-gpu` argument matching [`SMI_QUERY_FIELDS`].
-pub const SMI_QUERY_ARG: &str = "--query-gpu=name,uuid,driver_version,vbios_version,pci.bus_id,pstate,temperature.gpu,power.draw,utilization.gpu";
+pub const SMI_QUERY_ARG: &str = "--query-gpu=name,uuid,driver_version,vbios_version,pci.bus_id,pstate,temperature.gpu,power.draw,utilization.gpu,gpu_recovery_action";
+/// Legacy query (pre-recovery-action nvidia-smi) with the first 9 fields.
+const SMI_LEGACY_QUERY_ARG: &str = "--query-gpu=name,uuid,driver_version,vbios_version,pci.bus_id,pstate,temperature.gpu,power.draw,utilization.gpu";
+const SMI_LEGACY_FIELD_COUNT: usize = 9;
 
 /// Child environment as a vector of key/value pairs.
 pub type ChildEnv = Vec<(OsString, OsString)>;
@@ -780,8 +784,27 @@ pub fn check_gpu_health(
         SMI_QUERY_ARG.to_string(),
         "--format=csv,noheader".to_string(),
     ];
+    let legacy_query_argv = vec![
+        "nvidia-smi".to_string(),
+        SMI_LEGACY_QUERY_ARG.to_string(),
+        "--format=csv,noheader".to_string(),
+    ];
     let plain = exec.run(&plain_argv, timeout, child_env);
-    let query = exec.run(&query_argv, timeout, child_env);
+    let mut query = exec.run(&query_argv, timeout, child_env);
+    let mut query_fields: &[&str] = &SMI_QUERY_FIELDS;
+    if query.spawn_error.is_none()
+        && (query.rc != Some(0) || query.timed_out || query.stdout.trim().is_empty())
+    {
+        let legacy = exec.run(&legacy_query_argv, timeout, child_env);
+        if legacy.spawn_error.is_none()
+            && legacy.rc == Some(0)
+            && !legacy.timed_out
+            && !legacy.stdout.trim().is_empty()
+        {
+            query = legacy;
+            query_fields = &SMI_QUERY_FIELDS[..SMI_LEGACY_FIELD_COUNT];
+        }
+    }
     let combined = format!(
         "{}\n{}\n{}\n{}",
         plain.stdout, plain.stderr, query.stdout, query.stderr
@@ -798,8 +821,8 @@ pub fn check_gpu_health(
             }
             let mut row = BTreeMap::new();
             for (idx, cell) in cells.into_iter().enumerate() {
-                if idx < SMI_QUERY_FIELDS.len() {
-                    row.insert(SMI_QUERY_FIELDS[idx].to_string(), cell);
+                if let Some(field) = query_fields.get(idx) {
+                    row.insert((*field).to_string(), cell);
                 }
             }
             if !row.is_empty() {
@@ -807,9 +830,24 @@ pub fn check_gpu_health(
             }
         }
     }
+    let recovery_action = rows.iter().find_map(|row| {
+        row.get("gpu_recovery_action").and_then(|action| {
+            let trimmed = action.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let benign = trimmed.is_empty()
+                || matches!(lower.as_str(), "none" | "n/a" | "[n/a]" | "not supported");
+            (!benign).then(|| trimmed.to_string())
+        })
+    });
     let bad_match = find_unhealthy_marker(&combined);
-    let mut ok =
-        plain.rc == Some(0) && query.rc == Some(0) && !rows.is_empty() && bad_match.is_none();
+    let recovery_match = recovery_action
+        .as_deref()
+        .map(|action| format!("gpu_recovery_action={action}"));
+    let mut ok = plain.rc == Some(0)
+        && query.rc == Some(0)
+        && !rows.is_empty()
+        && bad_match.is_none()
+        && recovery_match.is_none();
     let mut reason = "healthy".to_string();
     let spawn_error = plain
         .spawn_error
@@ -822,6 +860,9 @@ pub fn check_gpu_health(
     } else if let Some(marker) = &bad_match {
         ok = false;
         reason = format!("unhealthy marker: {marker}");
+    } else if let Some(marker) = &recovery_match {
+        ok = false;
+        reason = format!("unhealthy GPU recovery action: {marker}");
     } else if plain.rc != Some(0) || query.rc != Some(0) {
         ok = false;
         let stderr = if !plain.stderr.is_empty() {
@@ -839,12 +880,13 @@ pub fn check_gpu_health(
         ok = false;
         reason = "nvidia-smi query returned no GPU rows".to_string();
     }
+    let unhealthy_match = bad_match.or(recovery_match);
     HealthReport {
         ok,
         reason,
         plain_rc: plain.rc,
         query_rc: query.rc,
-        unhealthy_match: bad_match,
+        unhealthy_match,
         devices: rows,
         plain_output_excerpt: truncate_text(&plain.stdout, 1500),
         plain_stderr: truncate_text(&plain.stderr, 500),
