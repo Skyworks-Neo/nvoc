@@ -1,13 +1,16 @@
 # H200 / GH100 read-only NVAPI audit and adaptation (Linux 580.173.02)
 
 Status: **read-only live audit on an H200 SXM host plus branch adaptation;
-card 0 remains blocked by a live GPU fault (Reset Required), so the operator
-ran a GPU 1-only trial of 57 catalog read-only probes (2 direct-measure
-probes excluded) with per-probe health checks**. The earlier documented
-public NVAPI getters, NVML queries, `doctor` QI checks, and ignored safe
-identity test remain valid. No counter MEASURE, FreqsEnum, direct MEASURE,
-raw RM ioctl, setter, VBIOS override/payload write, `--force`, or `NVOC_*`
-opt-in was used. See the blocked-preflight, GPU 1-only trial, and recovery
+card 0 was later recovered by the administrator through a driver
+unload/PCI-reset/reload, and the earlier GPU 1-only trial of 57 catalog
+read-only probes (2 direct-measure probes excluded) completed with
+per-probe health checks**. The earlier documented public NVAPI getters, NVML
+queries, `doctor` QI checks, and ignored safe identity test remain valid.
+The Linux 580 public-VFP Hopper corruption was then reverse-engineered with
+IDA 9.5 and normalized in `nvapi-rs` (see the Hopper public-VFP root-cause
+section below). No counter MEASURE, FreqsEnum, direct MEASURE, raw RM ioctl,
+setter, VBIOS override/payload write, `--force`, or `NVOC_*` opt-in was used.
+See the blocked-preflight, GPU 1-only trial, recovery, and public-VFP
 sections below.
 
 ## Host and hardware
@@ -84,17 +87,121 @@ a read-only kernel-log Xid diff (local Docker mount, no GPU access).
   `0x3`, P0 current 670/845 mV, walls 1000 mV, VRM range 400..1300 mV.
   VFE tables read completely (20 vars / 347 equations, all four tables);
   no VFE setter was called.
-- **VFP anomaly found**: `get-private-vftable` is coherent (gpc/xbar
-  127 points each, 450..1240 mV, 210..2100 MHz; mem 2 bins 2201/3201 MHz,
-  695/845 mV; fabric relations sys/msd/host), and
+- **VFP anomaly found (then root-caused and repaired)**: `get-private-vftable`
+  is coherent (gpc/xbar 127 points each, 450..1240 mV, 210..2100 MHz; mem
+  2 bins 2201/3201 MHz, 695/845 mV; fabric relations sys/msd/host), and
   `get-private-freq-domain-info` exposes mask `0x7F` with 7 records (types
-  10/2). In contrast, `get-public-vftable` returns malformed points on
-  H200/580 (129 fixed points, frequencies 608174..4294896518 kHz, memory
-  voltage 11.8 V, all default 0), and `get-info.vfp_limits` derives inverted
-  ranges from that curve (`Graphics min 608174 / max -70778`). Treat the
-  public VFP/get-info VFP-derived limits as untrusted on H200 until the
-  Hopper public VFP layout is RE'd; the private VFP/rail paths are the
-  coherent reads.
+  10/2). In contrast, the unpatched `get-public-vftable` returned malformed
+  points on H200/580 (129 fixed points, frequencies 608174..4294896518 kHz,
+  memory voltage 11.8 V, all default 0), and `get-info.vfp_limits` derived
+  inverted ranges from that curve (`Graphics min 608174 / max -70778`).
+  The Hopper public-VFP root cause is now RE'd and the frequency plane is
+  normalized (below); public voltage/default/memory slots remain unavailable
+  on 580 and the private VFP/rail paths stay the full coherent source.
+
+## GPU 0 administrator recovery (2026-12-28 20:32 CST)
+
+The administrator recovered card 0 with a driver unload / PCI function reset /
+driver reload sequence. Kernel log (`/var/log/kern.log`, read-only Docker
+mount, no GPU devices in the container) recorded `nvidia 0000:16:00.0:
+resetting`, an in-reset `Xid 79: GPU has fallen off the bus`, then `reset
+done` and nvidia-modeset/DRM reload at `20:32:57..20:33:27 +08:00`. Current
+`nvidia-smi` reports:
+
+- both cards `gpu_recovery_action=None`;
+- card 0 volatile ECC 0/0 (aggregate SRAM correctable 27), card 1 volatile
+  ECC 0/0 with aggregate DRAM uncorrectable 46 still recorded;
+- host uptime unchanged since 2026-12-15.
+
+The historical kernel-log lines (Xid 43, 62, 154, and the reset-window
+Xid 79) remain in the log, so the full-log Xid baseline is not "clean" and
+the non-root formal `nvapi-audit` still fails closed at
+`XID_GUARD_UNAVAILABLE`. No `--no-xid-check` was used.
+
+## Hopper / 580 public-VFP root cause and adapter fix (IDA 9.5)
+
+Static reverse engineering of `/usr/lib/x86_64-linux-gnu/libnvidia-api.so.1`
+(580.173.02, sha256 `4a199f9b259a1098ab9c01d31c67f882a2531a0fbb9c3595ad3d016c7d131d8c`)
+using local IDA 9.5/Hex-Rays pinned the public VFP handlers in the QI table:
+
+- `0x38230` `NvAPI_GPU_ClockClientClkVfPointsGetStatus` (public VFP GetStatus);
+- `0x37fa0` `NvAPI_GPU_ClockClientClkVfPointsGetInfo` (mask/point type);
+- `0x38830` `NvAPI_GPU_ClockClientClkVfPointsGetControl` (delta table);
+- `0x37c80` `NvAPI_GPU_ClockClientClkDomainsGetInfo` (domain ranges/indices).
+
+`sub_38230` accepts status stamps `{0x11C28, 0x21C28, 0x35B0C}` (V3's
+`NvVersion::with_struct` ORs version 3 with size `0x15B0C`, producing
+`0x35B0C`; a raw `0x15B0C` stamp is rejected `-9`). The internal V3 buffer
+has a 104-byte header (version, 32-byte mask, byte-36 default-plane flag) and
+255 × 348-byte entries at `+0x68`; entries hold current `{freq@+4, volt@+8}`,
+default at `+12/+16`, overclocked at `+52/+56`. The V1/V2 converter
+`sub_2A030` copies V3 entry dwords `[0],[13],[14]` into V1's 28-byte
+`{clock_type@+0, freq@+4, volt@+8}` entries (header 68 bytes).
+
+GetStatus issues RM command `0x2080902B` under escape 11 (buffer 623128 B,
+32-byte caller mask copied into RM header, 24-byte records starting at
+`+0x38`):
+
+1. RM record byte 0 maps to internal `clock_type` (0/2/4 → Fixed=1;
+   1/3/5/6/7 → Prog=0; other values abort).
+2. RM record dword 1 is copied verbatim to `point.freq_kHz` and dword 2 to
+   `point.voltage_uV`; both are also copied into the overclocked pair.
+3. Byte 52 is the default-plane flag (`v5+36`); on this H200 driver it is 0,
+   so the default pair is forced to 0.
+4. `sub_29B50` then scales both the overclocked frequency (`entry+52`) and
+   default frequency (`entry+12`) by the public-clock-info percentage
+   (`value * pct / 100`, pct=100 observed) using **signed 32-bit integer**
+   arithmetic.
+
+Live H200 findings (GPU 1, read-only probe):
+
+- RM returns frequencies as **U16.16 MHz**, not u32 kHz. Examples:
+  210 MHz = `0x00D20000` (13,762,560), 345 MHz = `0x01590000`,
+  2100 MHz = `0x08340000` (137,625,600). All 129 masked current-frequency
+  fields are exact integer-MHz Q16.16 values, while the shim interprets them
+  as kHz.
+- Because `sub_29B50` multiplies by 100 in signed 32-bit, every raw value
+  above ~327.68 MHz overflows: 345 MHz yields `0xFEC9A3D8` and 2100 MHz
+  yields `0x0085EB85` in `point_overclocked.freq_kHz` (indices 0..9 ≤300 MHz
+  happen to survive; 10..126 are corrupted). The signed-overflow formula was
+  matched against all 129 live entries (129/129). The intact current field is
+  `point.freq_kHz` (entry dword 1); V1 fallback copies the corrupted
+  overclocked pair (`entry[13]`/`[14]`) into V1 freq/volt and therefore cannot
+  recover the curve.
+- After Q16.16 conversion the 127 graphics frequencies match the private VFP
+  GPC segment point-for-point (127/127 live compared). Public
+  `point.voltage_uV` is 0 for every graphics point and the default plane is
+  absent.
+- Public memory slots 127/128 (ClkDomainsGetInfo reports Memory clockType 4,
+  vfpIndex 127..128) return `freq=0x00D20000` (210 MHz, same as graphics
+  minimum) and `volt=0x00B400C3` (11,796,675 µV ≈ 11.8 V): malformed records,
+  not usable memory bins. The coherent memory bins remain in the private VFP
+  path (2201/3201 MHz, 690/845 mV).
+
+Adapter fix (`nvapi-rs/src/clock.rs`, `VfpCurve::from_raw_v3`):
+table-level detection of the Q16.16 signature (all masked nonzero current
+frequencies are exact integer-MHz Q16.16 and the max raw value exceeds the
+plausible kHz ceiling), conversion to kHz, dropping the corrupted
+overclocked plane when it is not a plausible Q16.16 value so `configured()`
+uses current, and dropping records with implausible voltage (>2.5 V; drops
+the broken memory slots). Normal kHz tables are untouched. Added unit tests
+for the Hopper fixture and the non-Q16.16 path.
+
+Live verification after the fix (GPU 1, clean env, read-only):
+
+- `get-public-vftable`: 127 `graphics` Fixed points, frequency
+  210000..2100000 kHz (210..2100 MHz), delta 0, voltage 0, default 0
+  (driver-provided voltage/default plane is absent), memory segment count 0
+  (`memory` records dropped as malformed).
+- `get-info.vfp_limits`: `Graphics` `210000..2100000` kHz with
+  `derived_from_vfp=true`; `Memory` `0..0` (no valid public memory points).
+- `nvidia-smi` after the run: both cards `gpu_recovery_action=None`,
+  volatile ECC unchanged. No write/direct-measure path was invoked.
+
+Remaining public-API limitation: 580's public VFP GetStatus does not expose
+voltage/default for graphics and returns malformed memory slots on
+H200/GH100; use `get-private-vftable` for the complete voltage/frequency
+table. No public V1 fallback is usable for this signature.
 
 ## Safe live results
 
@@ -232,24 +339,30 @@ Key hazards found before running anything else:
    field), treats any value other than `None`/`N/A` as unhealthy, and reports
    `gpu_recovery_action=<value>` in `unhealthy_match`/reason. Added tests for
    `Reset` detection and legacy fallback.
+9. `nvapi-rs/src/clock.rs`: `VfpCurve::from_raw_v3` detects the Hopper/580
+   public-VFP U16.16-MHz frequency signature, converts it to kHz, drops
+   implausible overclocked values (signed-overflow corruption) and malformed
+   voltage records (H200 memory slots). Unit tests cover the live H200 shape
+   and confirm normal kHz tables are unchanged.
 
-## Blocked pending host recovery
+## Host recovery status and remaining blockers
 
-1. Card 0 (`0000:16:00.0`) is marked `GPU Recovery Action: Reset` after
-   Xid 62/154; a privileged reset or host maintenance is required before any
-   further GPU probing. Card 1 (`0000:38:00.0`) also has volatile/aggregate
-   uncorrectable DRAM ECC counters. Do not run probes until both cards report
-   `gpu_recovery_action=None` and the kernel log baseline is clean.
-2. GPU 1-only read-only trial completed 57 catalog probes (above); card 0
-   probes remain unexecuted pending a privileged reset. The two direct-measure
-   probes remain excluded, and no probe ran on card 0.
+1. Card 0 (`0000:16:00.0`) was recovered by the administrator's
+   unload/PCI-reset/reload; both cards now report `gpu_recovery_action=None`.
+   Card 1 (`0000:38:00.0`) still carries aggregate uncorrectable DRAM ECC
+   counter 46 (volatile 0). The kernel log still contains the historical Xid
+   43/62/154 lines plus the reset-window Xid 79, so the full-log Xid baseline
+   is not clean.
+2. GPU 1-only read-only trial completed 57 catalog probes (above). The
+   public-VFP repair was verified read-only on GPU 1 after card 0 recovery;
+   the two direct-measure probes remain excluded.
 3. Direct one-call MEASURE (`0x527FC458`, RM `0x20809006`) was explicitly
    excluded from the approved execution scope; counter MEASURE
    (`0xFB8F61EC`) and FreqsEnum (`0x40BDDB36`) remain blocked and must stay
    unset (no `NVOC_*` opt-ins).
-4. Formal `nvoc-cli nvapi-audit` requires a working Xid guard: root or a user
-   with kernel journal read permission. Non-root on this host fails closed as
-   intended; do not pass `--no-xid-check`.
+4. Formal `nvoc-cli nvapi-audit` still requires a working Xid guard: non-root
+   on this host cannot read the kernel log and fails closed as intended
+   (`XID_GUARD_UNAVAILABLE`); do not pass `--no-xid-check`.
 5. VBIOS override/payload and all power/clock/voltage/VBIOS write paths are
    forbidden; none was attempted, and H200 exposes no sysfs ROM BAR on this
    host.
