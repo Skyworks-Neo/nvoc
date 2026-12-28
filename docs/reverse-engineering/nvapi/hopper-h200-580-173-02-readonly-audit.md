@@ -175,26 +175,31 @@ Live H200 findings (GPU 1, read-only probe):
 - Public memory slots 127/128 (ClkDomainsGetInfo reports Memory clockType 4,
   vfpIndex 127..128) return `freq=0x00D20000` (210 MHz, same as graphics
   minimum) and `volt=0x00B400C3` (11,796,675 µV ≈ 11.8 V): malformed records,
-  not usable memory bins. The coherent memory bins remain in the private VFP
-  path (2201/3201 MHz, 690/845 mV).
+  not usable memory bins. They are **kept and emitted as-is** for inspection
+  (no filtering): decoded frequency 210000 kHz and raw voltage 11796675 µV.
+  The coherent memory bins remain in the private VFP path (2201/3201 MHz,
+  690/845 mV).
 
 Adapter fix (`nvapi-rs/src/clock.rs`, `VfpCurve::from_raw_v3`):
 table-level detection of the Q16.16 signature (all masked nonzero current
 frequencies are exact integer-MHz Q16.16 and the max raw value exceeds the
-plausible kHz ceiling), conversion to kHz, dropping the corrupted
+plausible kHz ceiling), conversion to kHz, and clearing the corrupted
 overclocked plane when it is not a plausible Q16.16 value so `configured()`
-uses current, and dropping records with implausible voltage (>2.5 V; drops
-the broken memory slots). Normal kHz tables are untouched. Added unit tests
-for the Hopper fixture and the non-Q16.16 path.
+uses current. Driver-reported point records are not filtered; H200 memory
+slots 127/128 remain present with their raw voltage field (`0x00B400C3`)
+preserved. Normal kHz tables are untouched. Added unit tests for the Hopper
+fixture and the non-Q16.16 path.
 
 Live verification after the fix (GPU 1, clean env, read-only):
 
-- `get-public-vftable`: 127 `graphics` Fixed points, frequency
-  210000..2100000 kHz (210..2100 MHz), delta 0, voltage 0, default 0
-  (driver-provided voltage/default plane is absent), memory segment count 0
-  (`memory` records dropped as malformed).
-- `get-info.vfp_limits`: `Graphics` `210000..2100000` kHz with
-  `derived_from_vfp=true`; `Memory` `0..0` (no valid public memory points).
+- `get-public-vftable`: 129 points = 127 `graphics` Fixed points
+  (frequency 210000..2100000 kHz = 210..2100 MHz, delta 0, voltage 0,
+  default 0 — driver-provided voltage/default plane is absent) + 2 `memory`
+  Fixed points (indices 127/128, frequency 210000 kHz, voltage 11796675 µV,
+  delta 0, default 0, kept raw for inspection).
+- `get-info.vfp_limits`: `Graphics` `210000..2100000` kHz and `Memory`
+  `210000..210000` kHz, both `derived_from_vfp=true` (Memory span reflects
+  the raw 127/128 placeholder values, not real HBM bins).
 - `nvidia-smi` after the run: both cards `gpu_recovery_action=None`,
   volatile ECC unchanged. No write/direct-measure path was invoked.
 
@@ -340,9 +345,10 @@ Key hazards found before running anything else:
    `gpu_recovery_action=<value>` in `unhealthy_match`/reason. Added tests for
    `Reset` detection and legacy fallback.
 9. `nvapi-rs/src/clock.rs`: `VfpCurve::from_raw_v3` detects the Hopper/580
-   public-VFP U16.16-MHz frequency signature, converts it to kHz, drops
-   implausible overclocked values (signed-overflow corruption) and malformed
-   voltage records (H200 memory slots). Unit tests cover the live H200 shape
+   public-VFP U16.16-MHz frequency signature, converts it to kHz, and clears
+   implausible overclocked values (signed-overflow corruption). Driver point
+   records are kept as-is, including H200 memory slots 127/128 with their raw
+   11.8 V voltage field for inspection. Unit tests cover the live H200 shape
    and confirm normal kHz tables are unchanged.
 
 ## Host recovery status and remaining blockers
