@@ -406,15 +406,23 @@ pub fn memory_info_from_nvml(
 /// display. Callers on those platforms must keep `memory: null`.
 pub fn query_nvml_memory_info(nvml: &Nvml, gpu_id: u32) -> Option<::nvapi::hi::MemoryInfo> {
     let (used_kib, total_kib, free_kib) = query_nvml_memory_kib(nvml, gpu_id)?;
-    if total_kib == 0 {
-        return None;
-    }
-    Some(memory_info_from_nvml(used_kib, total_kib, free_kib))
+    memory_info_from_nvml_nonzero(used_kib, total_kib, free_kib)
+}
+
+/// Pure zero-size gate for [`query_nvml_memory_info`]: unified-memory SoCs
+/// may report `total_kib == 0` on success, which must map to `None` rather
+/// than a fabricated all-zero memory block.
+fn memory_info_from_nvml_nonzero(
+    used_kib: u64,
+    total_kib: u64,
+    free_kib: u64,
+) -> Option<::nvapi::hi::MemoryInfo> {
+    (total_kib != 0).then(|| memory_info_from_nvml(used_kib, total_kib, free_kib))
 }
 
 #[cfg(test)]
 mod memory_fallback_tests {
-    use super::memory_info_from_nvml;
+    use super::{memory_info_from_nvml, memory_info_from_nvml_nonzero};
 
     #[test]
     fn nvml_memory_maps_total_and_free_into_memory_info() {
@@ -425,6 +433,15 @@ mod memory_fallback_tests {
         assert_eq!(info.system.0, 0);
         assert_eq!(info.shared.0, 0);
         assert_eq!(info.dedicated_evictions, 0);
+    }
+
+    #[test]
+    fn nvml_zero_total_is_rejected_as_unavailable() {
+        assert!(memory_info_from_nvml_nonzero(0, 0, 0).is_none());
+        assert!(memory_info_from_nvml_nonzero(1, 0, 1).is_none());
+        let info = memory_info_from_nvml_nonzero(1024, 4096, 3072).unwrap();
+        assert_eq!(info.dedicated.0, 4096);
+        assert_eq!(info.dedicated_available.0, 3072);
     }
 }
 

@@ -1125,7 +1125,7 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
             (
                 Command::GetVbiosPayloadStatus,
                 CommandSpec {
-                    ..CommandSpec::new("get-vbios-payload-status", Group::Power, "Linux B′ lane: read-only reconciliation of the GSP vBIOS override state — driver version + kernel, whether the loaded nvidia module carries the vbios_override_per_gpu marker (the patch judge), per-GPU /proc+/sys identity, the nvoc modprobe conf entries (mode=2/size/image), the installed payload files with SHA256, the kernel log's vbios_override lines (staged/rejected) and an nvidia-smi power-limit summary (recovered with valid power.*_limit fields when the core status query returned none). Meta command: JSON is the raw status object (not the per-GPU Execution envelope). Companion of set/reset-vbios-payload and build-vbios-module")
+                    ..CommandSpec::new("get-vbios-payload-status", Group::Power, "Linux B′ lane: read-only reconciliation of the GSP vBIOS override state — driver version + kernel, whether the installed nvidia module carries the vbios_override_per_gpu marker and whether that module is actually loaded (installed vs loaded srcversion), whether loaded module registry parameters match nvoc-vbios.conf, per-GPU /proc+/sys identity, the nvoc modprobe conf entries (mode=2/size/image), the installed payload files with SHA256, the kernel log's vbios_override lines (staged/rejected) and an nvidia-smi power-limit summary (recovered with valid power.*_limit fields when the core status query returned none). Meta command: JSON is the raw status object (not the per-GPU Execution envelope). Companion of set/reset-vbios-payload and build-vbios-module")
                 },
             ),
             (
@@ -1430,8 +1430,8 @@ fn command_specs() -> &'static [(Command, CommandSpec)] {
             (
                 Command::ResetVbiosPayload,
                 CommandSpec {
-                    options: Box::leak(Box::new(["device", "mode", "dry-run"])),
-                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF) or only removes files (--mode none; takes effect at the next driver load). The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
+                    options: Box::leak(Box::new(["device", "mode", "yes", "dry-run"])),
+                    ..CommandSpec::new("reset-vbios-payload", Group::Power, "Linux B′ lane: remove the GSP vBIOS override — deletes /etc/modprobe.d/nvoc-vbios.conf (nvoc-owned) and the installed payload(s) under /lib/firmware/nvidia/nvoc/, then reloads the modules (--mode reload, default) or hot-unbinds/bind one GPU (--mode hot --device BDF; GPU holders require --yes) or only removes files (--mode none; takes effect at the next driver load). Preflights holders/root/module and restores removed files if apply fails. The GSP falls back to the on-flash VBIOS automatically when no payload is staged; --device BDF clears just that card's conf entry (single-GPU conf removal deletes the whole file). Recovery entry point when a rejected payload leaves the card on stock anyway")
                 },
             ),
             (

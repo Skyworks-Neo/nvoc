@@ -117,30 +117,54 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
     NvU64 allocSize;
     NvP64 va = NvP64_NULL, priv = NvP64_NULL;
     NV_STATUS status = NV_OK;
+    const char *stage = "mode-check";
 
     _kgspVbiosOverrideFree(pKernelGsp);
     if ((osReadRegistryDword(NULL, NV_VBIOS_OVERRIDE_DISABLE_KEY, &disabled) == NV_OK) && disabled)
         return;
     if (osReadRegistryDword(pGpu, NV_VBIOS_OVERRIDE_MODE_KEY, &mode) != NV_OK || mode == 0)
         return;
-    if (mode != 2 ||
-        osReadRegistryDword(pGpu, NV_VBIOS_OVERRIDE_SIZE_KEY, &size) != NV_OK ||
+    if (mode != 2)
+    {
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto done;
+    }
+    /* Upstream reference chip scope (M4): only Turing/Ampere/Ada/Blackwell
+     * chips whose GSP boot-args/registry staging was validated may consume
+     * the override; anything else fails closed with a visible rejected log. */
+    stage = "chip-scope";
+    if (!(IsTU102(pGpu) || IsTU104(pGpu) || IsTU106(pGpu) || IsTU116(pGpu) ||
+          IsTU117(pGpu) ||
+          IsGA100(pGpu) || IsGA102(pGpu) || IsGA103(pGpu) || IsGA104(pGpu) ||
+          IsGA106(pGpu) || IsGA107(pGpu) || IsAD102(pGpu) ||
+          IsAD103(pGpu) || IsAD104(pGpu) || IsAD106(pGpu) ||
+          IsAD107(pGpu) || IsGB202(pGpu) || IsGB203(pGpu) ||
+          IsGB205(pGpu) || IsGB206(pGpu) || IsGB207(pGpu)))
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+        goto done;
+    }
+    stage = "request-size";
+    if (osReadRegistryDword(pGpu, NV_VBIOS_OVERRIDE_SIZE_KEY, &size) != NV_OK ||
         size < 0x200 || size > NV_VBIOS_OVERRIDE_MAX_SIZE)
     {
         status = NV_ERR_INVALID_ARGUMENT;
         goto done;
     }
 
+    stage = "image-allocation";
     image = portMemAllocNonPaged(size);
     if (image == NULL)
     {
         status = NV_ERR_NO_MEMORY;
         goto done;
     }
+    stage = "registry-image";
     actualSize = size;
     status = osReadRegistryBinary(pGpu, NV_VBIOS_OVERRIDE_IMAGE_KEY, image, &actualSize);
     if (status != NV_OK)
         goto done;
+    stage = "image-validation";
     if (actualSize != size ||
         !kgspVbiosOverrideFindLegacy(image, size, pGpu->idInfo.PCIDeviceID, &skip))
     {
@@ -148,6 +172,7 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
         goto done;
     }
 
+    stage = "descriptor-create";
     allocSize = NV_ALIGN_UP64((NvU64)(size - skip), RM_PAGE_SIZE);
     status = memdescCreate(&pKernelGsp->pVbiosOverrideDescriptor, pGpu,
                            allocSize, RM_PAGE_SIZE, NV_TRUE, ADDR_SYSMEM,
@@ -157,6 +182,7 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
         pKernelGsp->pVbiosOverrideDescriptor = NULL;
         goto done;
     }
+    stage = "descriptor-allocation";
     memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_BOOTLOADER_ARGS,
                     pKernelGsp->pVbiosOverrideDescriptor);
     if (status != NV_OK)
@@ -165,11 +191,13 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
         pKernelGsp->pVbiosOverrideDescriptor = NULL;
         goto done;
     }
+    stage = "descriptor-contiguity";
     if (!memdescCheckContiguity(pKernelGsp->pVbiosOverrideDescriptor, AT_GPU))
     {
         status = NV_ERR_MEMORY_ERROR;
         goto done;
     }
+    stage = "descriptor-map";
     status = memdescMap(pKernelGsp->pVbiosOverrideDescriptor, 0, allocSize,
                         NV_TRUE, NV_PROTECT_READ_WRITE, &va, &priv);
     if (status != NV_OK)
@@ -178,8 +206,11 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
     portMemCopy(NvP64_VALUE(va), allocSize, image + skip, size - skip);
     memdescUnmap(pKernelGsp->pVbiosOverrideDescriptor, NV_TRUE, va, priv);
     pKernelGsp->vbiosOverrideSize = size - skip;
-    NV_PRINTF(LEVEL_WARNING,
-        "vbios_override: GPU %04x:%02x:%02x selected: %u bytes from offset 0x%x staged for GSP\n",
+    /* portDbgPrintf routes to nv_printf(0xFFFFFFFF, ...) and reaches dmesg
+     * even in release builds where NV_PRINTF(LEVEL_WARNING) is filtered by
+     * nvDbg_PrintMsg (debuglevel_min = LEVEL_ERROR). */
+    portDbgPrintf(
+        "NVRM: vbios_override: GPU %04x:%02x:%02x selected: %u bytes from offset 0x%x staged for GSP\n",
         gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), size - skip, skip);
 
 done:
@@ -187,9 +218,9 @@ done:
     if (status != NV_OK)
     {
         _kgspVbiosOverrideFree(pKernelGsp);
-        NV_PRINTF(LEVEL_ERROR,
-            "vbios_override: GPU %04x:%02x:%02x rejected override (0x%x); using stock VBIOS\n",
-            gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), status);
+        portDbgPrintf(
+            "NVRM: vbios_override: GPU %04x:%02x:%02x rejected override at %s (0x%x); using stock VBIOS\n",
+            gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), stage, status);
     }
 }
 
@@ -639,7 +670,21 @@ mod tests {
         assert!(gsp.contains("pVbiosOverrideDescriptor = NULL;"));
         assert!(gsp.contains("_kgspVbiosOverridePrepare(pGpu, pKernelGsp, memdescFlags);"));
         assert!(gsp.contains("pGspArgs->vbiosOverrideArgs.pa"));
-        assert!(gsp.contains("vbios_override: GPU %04x:%02x:%02x selected"));
+        assert!(
+            gsp.contains("portDbgPrintf("),
+            "release-safe kernel logging"
+        );
+        assert!(gsp.contains("NVRM: vbios_override: GPU %04x:%02x:%02x selected"));
+        assert!(gsp.contains("rejected override at %s (0x%x)"));
+        assert!(gsp.contains("stage = \"image-validation\""));
+        assert!(gsp.contains("stage = \"mode-check\""));
+        assert!(gsp.contains("stage = \"chip-scope\""));
+        assert!(gsp.contains("IsTU102(pGpu)") && gsp.contains("IsGB207(pGpu)"));
+        assert!(gsp.contains("status = NV_ERR_NOT_SUPPORTED;"));
+        assert!(
+            !gsp.contains("NV_PRINTF(LEVEL_WARNING,\n        \"vbios_override"),
+            "success log must not use NV_PRINTF(LEVEL_WARNING) (filtered in release)"
+        );
         assert!(gsp.contains("kgspAllocBootArgsCommon"));
         let nvoc = std::fs::read_to_string(root.join(GSP_NVOC_H)).unwrap();
         assert!(nvoc.contains("MEMORY_DESCRIPTOR *pVbiosOverrideDescriptor;"));

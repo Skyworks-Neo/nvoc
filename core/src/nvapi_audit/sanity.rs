@@ -663,12 +663,17 @@ pub fn run_sanity_checks(
                     || map
                         .get("notes")
                         .and_then(Value::as_array)
-                        .is_some_and(|notes| !notes.is_empty());
+                        .is_some_and(|notes| {
+                            notes
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|note| note.contains("power_summary"))
+                        });
                 if !has_provenance {
                     add_reason(
                         &mut checks,
-                        "power_summary is null with no power_summary_source/notes \
-                         provenance"
+                        "power_summary is null with no power_summary_source/power_summary \
+                         note provenance"
                             .to_string(),
                     );
                 }

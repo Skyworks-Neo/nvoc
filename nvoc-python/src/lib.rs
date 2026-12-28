@@ -428,6 +428,17 @@ fn value_object(entries: impl IntoIterator<Item = (impl Into<String>, Value)>) -
     Value::Object(map)
 }
 
+/// Like [`value_object`], but keeps explicit `null` entries. Use this for
+/// CLI-aligned schemas where an absent `Option` must still be a key with a
+/// `null` value (e.g. pynvoc `pstate_bin_ext`, V1 fan cooler percent fields).
+fn value_object_keep_nulls(entries: impl IntoIterator<Item = (impl Into<String>, Value)>) -> Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(key.into(), value);
+    }
+    Value::Object(map)
+}
+
 fn py_value(py: Python, value: &Value) -> PyResult<Py<PyAny>> {
     match value {
         Value::Null => Ok(py.None()),
@@ -1523,31 +1534,48 @@ fn normalize_fan_info(target: &GpuTarget<'_>) -> PyResultValue {
 /// the legacy verdict — NVML fans ≥1 with an EMPTY private NVAPI cooler
 /// family is the ≤Kepler-driver signature (GT730 live); modern cards report
 /// their coolers through the family too (1650S/A4000 both count=1 live).
+fn cooler_info_entry_value(c: &nvoc_core::NvapiCoolerInfoEntry) -> Value {
+    value_object_keep_nulls([
+        ("index", u64_value(c.index as u64)),
+        ("type", u64_value(c.cooler_type as u64)),
+        ("min", u64_value(c.min as u64)),
+        ("max", u64_value(c.max as u64)),
+        ("current", u64_value(c.current as u64)),
+        // None (V1-only driver) → explicit null key matching CLI JSON.
+        ("current_level_percent", option_u32(c.current_level_percent)),
+        ("current_pwm_percent", option_u32(c.current_pwm_percent)),
+        ("public_level_percent", option_u32(c.public_level_percent)),
+    ])
+}
+
+/// NVAPI cooler-family descriptors (private FanCoolerGetInfo 0x65CE5BFC):
+/// per-cooler info + count. The frontends pair this with NVML fan info for
+/// the legacy verdict — NVML fans ≥1 with an EMPTY private NVAPI cooler
+/// family is the ≤Kepler-driver signature (GT730 live); modern cards report
+/// their coolers through the family too (1650S/A4000 both count=1 live).
 fn normalize_cooler_info(target: &GpuTarget<'_>) -> PyResultValue {
     let coolers = run(target, QueryNvapiCoolerInfo).map_err(to_py_err)?.output;
     let count = coolers.len();
-    let entries = Value::Array(
-        coolers
-            .into_iter()
-            .map(|c| {
-                value_object([
-                    ("index", u64_value(c.index as u64)),
-                    ("type", u64_value(c.cooler_type as u64)),
-                    ("min", u64_value(c.min as u64)),
-                    ("max", u64_value(c.max as u64)),
-                    ("current", u64_value(c.current as u64)),
-                    // None (V1-only driver) → null.
-                    ("current_level_percent", option_u32(c.current_level_percent)),
-                    ("current_pwm_percent", option_u32(c.current_pwm_percent)),
-                    ("public_level_percent", option_u32(c.public_level_percent)),
-                ])
-            })
-            .collect(),
-    );
+    let entries = Value::Array(coolers.iter().map(cooler_info_entry_value).collect());
     Ok(value_object([
         ("count", u64_value(count as u64)),
         ("coolers", entries),
     ]))
+}
+
+/// Serialize the pstate-bin record's slot-0 pair exactly like the CLI:
+/// `{"slot":0,"value":…,"volt_uV":…}` when populated, explicit `null` on
+/// curve records.
+fn pstate_bin_ext_value(ext: [u32; 2]) -> Value {
+    if ext[0] != 0 || ext[1] != 0 {
+        value_object([
+            ("slot", Value::from(0u32)),
+            ("value", Value::from(ext[0])),
+            ("volt_uV", Value::from(ext[1])),
+        ])
+    } else {
+        Value::Null
+    }
 }
 
 fn normalize_temperature_thresholds(target: &GpuTarget<'_>) -> PyResultValue {
@@ -3492,7 +3520,7 @@ fn query_private_vftable(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                         v.points
                             .iter()
                             .map(|p| {
-                                value_object([
+                                value_object_keep_nulls([
                                     ("bank", Value::from(p.bank)),
                                     ("index", Value::from(p.index)),
                                     ("type", Value::from(p.record_type)),
@@ -3537,17 +3565,9 @@ fn query_private_vftable(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                                         // same shape as the CLI JSON:
                                         // {"slot":0,"value":…,"volt_uV":…}
                                         // (mem = PCIe gen mode, disp = Hub
-                                        // MHz); null on curve records.
+                                        // MHz); explicit null on curve records.
                                         "pstate_bin_ext",
-                                        if p.pstate_bin_ext[0] != 0 || p.pstate_bin_ext[1] != 0 {
-                                            value_object([
-                                                ("slot", Value::from(0u32)),
-                                                ("value", Value::from(p.pstate_bin_ext[0])),
-                                                ("volt_uV", Value::from(p.pstate_bin_ext[1])),
-                                            ])
-                                        } else {
-                                            Value::Null
-                                        },
+                                        pstate_bin_ext_value(p.pstate_bin_ext),
                                     ),
                                     // default MHz at this voltage
                                     ("freq_default_mhz", Value::from(p.freq_default_mhz)),
@@ -6583,6 +6603,32 @@ mod tests {
         assert_eq!(non_empty_trimmed(Some("")), None);
         assert_eq!(non_empty_trimmed(Some("   ")), None);
         assert_eq!(non_empty_trimmed(Some(" /opt/nv ")), Some("/opt/nv"));
+    }
+
+    #[test]
+    fn null_option_fields_are_preserved_as_null_keys() {
+        let cooler = nvoc_core::NvapiCoolerInfoEntry {
+            index: 0,
+            cooler_type: 1,
+            min: 0,
+            max: 100,
+            current: 40,
+            current_level_percent: None,
+            current_pwm_percent: None,
+            public_level_percent: Some(41),
+            control_policy: None,
+            default_policy: None,
+        };
+        let value = cooler_info_entry_value(&cooler);
+        let obj = value.as_object().unwrap();
+        assert_eq!(obj.get("current_level_percent"), Some(&Value::Null));
+        assert_eq!(obj.get("current_pwm_percent"), Some(&Value::Null));
+        assert_eq!(obj.get("public_level_percent"), Some(&json!(41)));
+
+        let curve = value_object_keep_nulls([("pstate_bin_ext", pstate_bin_ext_value([0, 0]))]);
+        assert_eq!(curve.get("pstate_bin_ext"), Some(&Value::Null));
+        let populated = pstate_bin_ext_value([3, 12]);
+        assert_eq!(populated, json!({"slot": 0, "value": 3, "volt_uV": 12}));
     }
 
     #[test]

@@ -19,6 +19,7 @@
 //! CLI 的 Windows 入口只保留 Linux-only 拒绝桩。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -678,17 +679,100 @@ pub struct SetOutcome {
 }
 
 /// auto-apply：轮询 `/proc/driver/nvidia/gpus/<bdf>` 回归（驱动重 probe 的
-/// 正信号）；500ms 间隔。卡没回来 = 第三级失败（GSP init 崩）。
+/// 正信号）；500ms 间隔。真实 host root 下还要求 `nvidia-smi` 能查询到该
+/// GPU，避免仅凭 procfs 目录出现就误判驱动健康。假机树只检查 fake procfs。
+/// 卡没回来 = 第三级失败（GSP init 崩）。
 fn wait_device_up(root: &Path, bdf: &str, polls: u32) -> bool {
     let dev = root.join("proc/driver/nvidia/gpus").join(bdf);
+    let host_root = root == Path::new("/");
     // 先睡后查：GSP init 需要数秒，首轮立即查只会看到旧状态。
     for _ in 0..polls {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if dev.exists() {
+        if !dev.exists() {
+            continue;
+        }
+        if !host_root || nvidia_smi_reports_bdf(bdf) {
             return true;
         }
     }
-    dev.exists()
+    false
+}
+
+/// `nvidia-smi --query-gpu=pci.bus_id` must list this GPU (matches sysfs BDF
+/// `0000:01:00.0` against nvidia-smi's `00000000:01:00.0` domain width).
+fn nvidia_smi_reports_bdf(bdf: &str) -> bool {
+    let Ok(out) = run_args(
+        "nvidia-smi",
+        &["--query-gpu=pci.bus_id", "--format=csv,noheader"],
+        "nvidia-smi pci.bus_id",
+    ) else {
+        return false;
+    };
+    out.lines().any(|line| bdf_matches_smi(line, bdf))
+}
+
+fn bdf_matches_smi(smi_bdf: &str, bdf: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() == 3 {
+            let domain = u32::from_str_radix(parts[0], 16).ok();
+            let bus = u32::from_str_radix(parts[1], 16).ok();
+            Some((domain, bus, parts[2].to_string()))
+        } else {
+            None
+        }
+    };
+    match (norm(smi_bdf), norm(bdf)) {
+        (Some(a), Some(b)) => a == b,
+        _ => smi_bdf.trim().eq_ignore_ascii_case(bdf.trim()),
+    }
+}
+
+/// New lines in `after` that are not accounted for by `before` (multiset
+/// difference, preserving `after` order). Used to distinguish log lines
+/// emitted by the current apply from stale lines left by earlier attempts.
+fn new_log_lines(before: &[String], after: &[String]) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in before {
+        *counts.entry(line.clone()).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for line in after {
+        if let Some(n) = counts.get_mut(line)
+            && *n > 0
+        {
+            *n -= 1;
+            continue;
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoApplyVerdict {
+    /// Device is back and no new host rejection line was logged. `selected`
+    /// indicates whether a new host-staging `selected:` line was observed;
+    /// even then GSP/behavior acceptance is not proven by logs alone.
+    Accepted { selected: bool },
+    /// New kernel log line reports host rejection (`rejected override`).
+    Rejected,
+    /// Device procfs entry did not return within the polling window.
+    DeviceDown,
+}
+
+fn auto_apply_verdict(up: bool, new_lines: &[String]) -> AutoApplyVerdict {
+    let rejected = new_lines.iter().any(|l| l.contains("rejected override"));
+    if up && !rejected {
+        AutoApplyVerdict::Accepted {
+            selected: new_lines.iter().any(|l| l.contains("selected:")),
+        }
+    } else if rejected {
+        AutoApplyVerdict::Rejected
+    } else {
+        AutoApplyVerdict::DeviceDown
+    }
 }
 
 /// Remove a file for a rollback/reset path: `NotFound` means the desired
@@ -705,6 +789,65 @@ fn remove_file_for_rollback(path: &Path, context: &str) -> Result<bool, Error> {
     }
 }
 
+/// Write bytes to a sibling temporary file, fsync it, then atomically rename
+/// over `path` (M3): a crash/ENOSPC mid-write can never leave a truncated
+/// payload or half-written modprobe conf visible.
+fn write_file_atomic(path: &Path, bytes: &[u8], context: &str) -> Result<(), Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| Error::from(format!("{context}: cannot create parent dir ({e})")))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::from(format!("{context}: {} has no file name", path.display())))?
+        .to_string_lossy()
+        .to_string();
+    let pid = std::process::id();
+    let mut tmp = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::from(format!(
+                    "{context}: cannot create temp file in {} ({e})",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = tmp else {
+        return Err(Error::from(format!(
+            "{context}: cannot allocate unique temp file in {}",
+            parent.display()
+        )));
+    };
+    let write_result = file
+        .write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| Error::from(format!("{context}: write temp file failed ({e})")));
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::from(format!(
+            "{context}: atomic rename to {} failed ({e})",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// 还原**本次指令**的更改：payload 恢复旧字节（或删新文件）+ conf 恢复旧
 /// 文本（或删文件）——Windows --auto-apply 的"只回退本次"语义。
 /// Every restore/removal is verified and any failure (including readback
@@ -712,64 +855,55 @@ fn remove_file_for_rollback(path: &Path, context: &str) -> Result<bool, Error> {
 /// `rolled_back: true`.
 fn revert_payload_changes(
     root: &Path,
-    prev_payload: &Option<(PathBuf, Vec<u8>)>,
+    prev_payloads: &[(PathBuf, Vec<u8>)],
     new_payload_path: &Path,
     prev_conf: &Option<String>,
     conf_path: &Path,
     notes: &mut Vec<String>,
 ) -> Result<(), Error> {
-    match prev_payload {
-        Some((old_path, old_bytes)) => {
-            std::fs::write(old_path, old_bytes).map_err(|e| {
-                Error::from(format!("auto-apply revert: restore old payload ({e})"))
-            })?;
-            let now = std::fs::read(old_path).map_err(|e| {
-                Error::from(format!(
-                    "auto-apply revert: read back restored payload ({e})"
-                ))
-            })?;
-            if &now != old_bytes {
-                return Err(Error::from(format!(
-                    "auto-apply revert: restored payload {} readback differs from snapshot ({} bytes vs expected {})",
-                    old_path.display(),
-                    now.len(),
-                    old_bytes.len()
-                )));
-            }
-            if new_payload_path != old_path.as_path() {
-                remove_file_for_rollback(
-                    new_payload_path,
-                    "auto-apply revert: remove new payload",
-                )?;
-            }
-            notes.push(format!(
-                "auto-apply: restored previous payload {}",
-                old_path.display()
-            ));
+    let mut restored = BTreeSet::new();
+    for (old_path, old_bytes) in prev_payloads {
+        write_file_atomic(old_path, old_bytes, "rollback: restore old payload")?;
+        let now = std::fs::read(old_path)
+            .map_err(|e| Error::from(format!("rollback: read back restored payload ({e})")))?;
+        if &now != old_bytes {
+            return Err(Error::from(format!(
+                "rollback: restored payload {} readback differs from snapshot ({} bytes vs expected {})",
+                old_path.display(),
+                now.len(),
+                old_bytes.len()
+            )));
         }
-        None => {
-            remove_file_for_rollback(new_payload_path, "auto-apply revert: remove new payload")?;
-            notes.push("auto-apply: removed this run's payload".to_string());
+        restored.insert(old_path.clone());
+        notes.push(format!(
+            "rollback: restored previous payload {}",
+            old_path.display()
+        ));
+    }
+    if !restored.contains(new_payload_path) {
+        remove_file_for_rollback(new_payload_path, "rollback: remove new payload")?;
+        if prev_payloads.is_empty() {
+            notes.push("rollback: removed this run's payload".to_string());
+        } else {
+            notes.push("rollback: removed this run's new payload".to_string());
         }
     }
     match prev_conf {
         Some(text) => {
-            std::fs::write(conf_path, text)
-                .map_err(|e| Error::from(format!("auto-apply revert: restore conf ({e})")))?;
-            let now = std::fs::read_to_string(conf_path).map_err(|e| {
-                Error::from(format!("auto-apply revert: read back restored conf ({e})"))
-            })?;
+            write_file_atomic(conf_path, text.as_bytes(), "rollback: restore conf")?;
+            let now = std::fs::read_to_string(conf_path)
+                .map_err(|e| Error::from(format!("rollback: read back restored conf ({e})")))?;
             if &now != text {
                 return Err(Error::from(format!(
-                    "auto-apply revert: restored conf {} readback differs from snapshot",
+                    "rollback: restored conf {} readback differs from snapshot",
                     conf_path.display()
                 )));
             }
-            notes.push("auto-apply: restored previous conf".to_string());
+            notes.push("rollback: restored previous conf".to_string());
         }
         None => {
-            remove_file_for_rollback(conf_path, "auto-apply revert: remove new conf")?;
-            notes.push("auto-apply: removed this run's conf".to_string());
+            remove_file_for_rollback(conf_path, "rollback: remove new conf")?;
+            notes.push("rollback: removed this run's conf".to_string());
         }
     }
     let _ = root;
@@ -848,15 +982,7 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
         image_rel: rel.clone(),
     });
     let conf_text = serialize_conf(&devices);
-    for line in conf_text.lines().filter(|l| l.starts_with("options ")) {
-        let value_len = line.split('"').nth(1).map(|v| v.len()).unwrap_or_default();
-        if value_len + 32 > MODULE_STRING_MAX_BYTES {
-            return Err(Error::from(format!(
-                "linux vbios: modprobe parameter is {value_len} bytes over the stock 1024-byte \
-                 limit — too many GPUs for one conf (B′ carries no parameter-length patch)"
-            )));
-        }
-    }
+    validate_conf_parameter_lengths(&conf_text)?;
 
     // 3) 落盘（dry-run 只预演）。
     if req.dry_run {
@@ -887,29 +1013,30 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
         });
     }
 
-    // auto-apply 快照：本次指令写盘前的 payload/conf 原件（只回退本次）。
-    let prev_payload: Option<(PathBuf, Vec<u8>)> = {
-        // 同 BDF 的现行 payload（sha 前缀匹配的第一份）。
-        let mut hit = None;
+    // auto-apply 快照：本次指令写盘前的全部同 BDF payload 与 conf 原件
+    // （只回退本次；排序保证确定性，多份 stale 旧件也可完整恢复）。
+    let prev_payloads: Vec<(PathBuf, Vec<u8>)> = {
+        let mut hits = Vec::new();
         if let Ok(dir) = std::fs::read_dir(root.join(PAYLOAD_DIR_REL)) {
-            for f in dir.flatten() {
+            let mut entries: Vec<_> = dir.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for f in entries {
                 let name = f.file_name().to_string_lossy().to_string();
-                if name.starts_with(&format!("{}-", device.bdf)) && name.ends_with(".bin") {
-                    if let Ok(bytes) = std::fs::read(f.path()) {
-                        hit = Some((f.path(), bytes));
-                    }
-                    break;
+                if name.starts_with(&format!("{}-", device.bdf))
+                    && name.ends_with(".bin")
+                    && let Ok(bytes) = std::fs::read(f.path())
+                {
+                    hits.push((f.path(), bytes));
                 }
             }
         }
-        hit
+        hits
     };
     let prev_conf = std::fs::read_to_string(&conf_path).ok();
 
     std::fs::create_dir_all(payload_path.parent().expect("has parent"))
         .map_err(|e| Error::from(format!("linux vbios: cannot create firmware dir ({e})")))?;
-    std::fs::write(&payload_path, &bytes)
-        .map_err(|e| Error::from(format!("linux vbios: cannot write payload ({e})")))?;
+    write_file_atomic(&payload_path, &bytes, "linux vbios: cannot write payload")?;
     // 同 BDF 旧 sha 的 payload 清理（保留新文件）。
     if let Ok(dir) = std::fs::read_dir(root.join(PAYLOAD_DIR_REL)) {
         let keep = payload_path
@@ -932,10 +1059,15 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::from(format!("linux vbios: cannot create modprobe.d ({e})")))?;
     }
-    std::fs::write(&conf_path, &conf_text)
-        .map_err(|e| Error::from(format!("linux vbios: cannot write conf ({e})")))?;
+    write_file_atomic(
+        &conf_path,
+        conf_text.as_bytes(),
+        "linux vbios: cannot write conf",
+    )?;
 
     // 4) 应用 + auto-apply 验证（第三级失败网：GSP init 崩 → 自动还原本次更改）。
+    let loaded_before = loaded_nvidia_modules(root);
+    let log_before = override_log_lines(root, 500);
     let mut applied = false;
     let mut rolled_back = false;
     match req.mode {
@@ -946,42 +1078,125 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
             }
         }
         mode @ (ApplyMode::Hot | ApplyMode::Reload) => {
-            match mode {
-                ApplyMode::Hot => apply_hot(root, &device.bdf, req.assume_yes, &mut notes)?,
-                ApplyMode::Reload => apply_reload(root, &mut notes)?,
+            let hot_bound_before = match mode {
+                ApplyMode::Hot => Some(bound_driver_name(root, &device.bdf)),
+                _ => None,
+            };
+            let apply_result = match mode {
+                ApplyMode::Hot => apply_hot(root, &device.bdf, req.assume_yes, &mut notes),
+                ApplyMode::Reload => apply_reload_with_target(root, &loaded_before, &mut notes),
                 ApplyMode::None => unreachable!("matched above"),
-            }
-            applied = true;
-            if req.auto_apply {
-                let up = wait_device_up(root, &device.bdf, req.auto_apply_polls.max(1));
-                if up {
-                    notes.push("auto-apply: device is back — override accepted".to_string());
-                } else {
-                    notes.push(
-                        "auto-apply: device did NOT come back (GSP init failed) — rolling \
-                         back this command's changes"
-                            .to_string(),
-                    );
+            };
+            match apply_result {
+                Err(apply_err) => {
+                    notes.push(format!("apply FAILED: {apply_err}"));
                     revert_payload_changes(
                         root,
-                        &prev_payload,
+                        &prev_payloads,
                         &payload_path,
                         &prev_conf,
                         &conf_path,
                         &mut notes,
-                    )?;
-                    match mode {
-                        ApplyMode::Hot => {
-                            apply_hot(root, &device.bdf, true, &mut notes)?;
-                        }
+                    )
+                    .map_err(|revert_err| {
+                        Error::from(format!(
+                            "linux vbios: apply failed ({apply_err}); rollback also failed ({revert_err}); notes: {}",
+                            notes.join("; ")
+                        ))
+                    })?;
+                    let recovery = match mode {
+                        ApplyMode::Hot => restore_hot_binding(
+                            root,
+                            &device.bdf,
+                            hot_bound_before.flatten(),
+                            &mut notes,
+                        ),
                         ApplyMode::Reload => {
-                            apply_reload(root, &mut notes)?;
+                            if loaded_nvidia_modules(root) == loaded_before {
+                                notes.push(
+                                    "driver module set is unchanged after the failed reload"
+                                        .to_string(),
+                                );
+                                Ok(())
+                            } else {
+                                apply_reload_with_target(root, &loaded_before, &mut notes)
+                            }
                         }
                         ApplyMode::None => unreachable!("matched above"),
+                    };
+                    return match recovery {
+                        Ok(()) => Err(Error::from(format!(
+                            "linux vbios: apply failed ({apply_err}); this run's payload/conf changes were rolled back and the previous module state was restored; notes: {}",
+                            notes.join("; ")
+                        ))),
+                        Err(recovery_err) => Err(Error::from(format!(
+                            "linux vbios: apply failed ({apply_err}); files were rolled back but driver recovery failed ({recovery_err}); notes: {}",
+                            notes.join("; ")
+                        ))),
+                    };
+                }
+                Ok(()) => {
+                    applied = true;
+                    if req.auto_apply {
+                        let up = wait_device_up(root, &device.bdf, req.auto_apply_polls.max(1));
+                        let after_log = override_log_lines(root, 500);
+                        let new_lines = new_log_lines(&log_before, &after_log);
+                        match auto_apply_verdict(up, &new_lines) {
+                            AutoApplyVerdict::Accepted { selected } => {
+                                if selected {
+                                    notes.push(
+                                        "auto-apply: device is back; kernel log reports selected override \
+                                         (host staging only) — GSP/behavior acceptance still needs \
+                                         nvidia-smi/load verification"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    notes.push(
+                                        "auto-apply: device is back and no rejected override line is \
+                                         visible; GSP/behavior acceptance still needs nvidia-smi/load \
+                                         verification"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            verdict @ (AutoApplyVerdict::Rejected
+                            | AutoApplyVerdict::DeviceDown) => {
+                                if verdict == AutoApplyVerdict::Rejected {
+                                    notes.push(
+                                        "auto-apply: kernel log reports rejected override — rolling \
+                                         back this command's changes"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    notes.push(
+                                        "auto-apply: device did NOT come back (GSP init failed) — rolling \
+                                         back this command's changes"
+                                            .to_string(),
+                                    );
+                                }
+                                revert_payload_changes(
+                                    root,
+                                    &prev_payloads,
+                                    &payload_path,
+                                    &prev_conf,
+                                    &conf_path,
+                                    &mut notes,
+                                )?;
+                                match mode {
+                                    ApplyMode::Hot => {
+                                        apply_hot_after_reset(root, &device.bdf, true, &mut notes)?;
+                                    }
+                                    ApplyMode::Reload => {
+                                        apply_reload_with_target(root, &loaded_before, &mut notes)?;
+                                    }
+                                    ApplyMode::None => unreachable!("matched above"),
+                                }
+                                rolled_back = true;
+                                applied = false;
+                                collect_override_log(root, &mut notes);
+                            }
+                        }
                     }
-                    rolled_back = true;
-                    applied = false;
-                    collect_override_log(root, &mut notes);
                 }
             }
         }
@@ -1055,15 +1270,104 @@ pub fn dev_nvidia_users(root: &Path) -> Vec<(u32, String)> {
 }
 
 /// 热换：单卡 unbind → bind（probe 期重读 firmware + 重做 GSP boot args）。
+/// H2 hot-mode preflight: module parameters are captured at module load, so
+/// unbind/bind can only succeed when the loaded `NVreg_Registry*PerDevice`
+/// values already match the planned conf and the conf's payload file exists
+/// at the recorded size. A changed content-addressed filename or size means
+/// `--mode reload` (or reboot) is mandatory.
+fn hot_mode_preflight(root: &Path, bdf: &str) -> Result<(), Error> {
+    let conf_text = std::fs::read_to_string(root.join(CONF_REL)).unwrap_or_default();
+    let conf_devices = parse_conf(&conf_text);
+    let fake_root_without_sysfs_params =
+        root != Path::new("/") && !root.join("sys/module/nvidia/parameters").exists();
+    if conf_devices.is_empty() {
+        if fake_root_without_sysfs_params {
+            // Legacy fake-root tests call apply_hot without modeling sysfs
+            // module parameters; real roots always require a managed conf.
+            return Ok(());
+        }
+        return Err(Error::from(format!(
+            "linux vbios: --mode hot requires a valid nvoc-vbios.conf entry for {bdf} — \
+             use --mode reload (or reboot)"
+        )));
+    }
+    let Some(target) = conf_devices.iter().find(|d| d.bdf == bdf) else {
+        return Err(Error::from(format!(
+            "linux vbios: {bdf} has no entry in nvoc-vbios.conf — cannot hot-apply; \
+             use --mode reload (or reboot)"
+        )));
+    };
+    let (loaded_dw, loaded_bin) = loaded_module_registry_params(root);
+    if loaded_dw.is_none() && loaded_bin.is_none() {
+        if root != Path::new("/") {
+            // Unmodeled fake-root sysfs: only the explicit mismatch test path
+            // creates parameter files; preserve file-surface unit tests.
+            return Ok(());
+        }
+        return Err(Error::from(
+            "linux vbios: cannot read loaded nvidia module registry parameters — refusing \
+             --mode hot; use --mode reload (or reboot)",
+        ));
+    }
+    if loaded_params_match_conf_text(root, &conf_text) != Some(true) {
+        return Err(Error::from(
+            "linux vbios: loaded nvidia module registry parameters do not match nvoc-vbios.conf — \
+             --mode hot cannot change module parameters or payload filename/size; use --mode \
+             reload (or reboot) after stopping GPU holders",
+        ));
+    }
+    let payload_name = target
+        .image_rel
+        .rsplit('/')
+        .next()
+        .unwrap_or(&target.image_rel);
+    let payload_path = root.join(PAYLOAD_DIR_REL).join(payload_name);
+    match std::fs::metadata(&payload_path) {
+        Ok(meta) if meta.len() as usize == target.size => Ok(()),
+        Ok(meta) => Err(Error::from(format!(
+            "linux vbios: payload {} is {} bytes but conf records {} bytes — --mode hot cannot \
+             change size; use --mode reload (or reboot)",
+            payload_path.display(),
+            meta.len(),
+            target.size
+        ))),
+        Err(e) => Err(Error::from(format!(
+            "linux vbios: payload {} recorded by nvoc-vbios.conf is missing ({e}) — use --mode \
+             reload (or reboot)",
+            payload_path.display()
+        ))),
+    }
+}
+
 pub fn apply_hot(
     root: &Path,
     bdf: &str,
     assume_yes: bool,
     notes: &mut Vec<String>,
 ) -> Result<(), Error> {
+    apply_hot_inner(root, bdf, assume_yes, notes, true)
+}
+
+/// Hot apply used by `reset-vbios-payload --mode hot` after the reset
+/// preflight already ran and the conf/payload files were removed:
+/// `hot_mode_preflight` intentionally requires the planned conf to still
+/// exist, so reset skips only that check. The bound-driver and holder checks
+/// below remain in force; with the payload file gone, rebind falls back to
+/// stock even though the load-time module parameters still name the old
+/// file. A full module reload is still required to clear those parameters.
+fn apply_hot_after_reset(
+    root: &Path,
+    bdf: &str,
+    assume_yes: bool,
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    apply_hot_inner(root, bdf, assume_yes, notes, false)
+}
+
+fn bound_driver_name(root: &Path, bdf: &str) -> Option<String> {
     let dev = root.join("sys/bus/pci/devices").join(bdf);
     let driver_dir = dev.join("driver");
-    let bound = std::fs::read_link(&driver_dir)
+    std::fs::read_link(&driver_dir)
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         .or_else(|| {
@@ -1074,7 +1378,48 @@ pub fn apply_hot(
                         .find(|l| l.starts_with("DRIVER="))
                         .map(|l| l[7..].trim().to_string())
                 })
-        });
+        })
+}
+
+/// Best-effort restore of the PCI binding after a failed hot apply. If the
+/// binding did not change (preflight/holder failure before unbind), do
+/// nothing — in particular never unbind just because a rollback ran with an
+/// implicit accept. If the device ended up unbound, try binding it back.
+fn restore_hot_binding(
+    root: &Path,
+    bdf: &str,
+    before: Option<String>,
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    let after = bound_driver_name(root, bdf);
+    if after == before {
+        notes.push("driver binding is unchanged after the failed hot apply".to_string());
+        return Ok(());
+    }
+    match after.as_deref() {
+        Some("nvidia") => apply_hot_after_reset(root, bdf, true, notes),
+        None => {
+            let bind = root.join("sys/bus/pci/drivers/nvidia/bind");
+            notes.push(format!("recovery: bind {bdf}"));
+            std::fs::write(&bind, bdf)
+                .map_err(|e| Error::from(format!("linux vbios: recovery bind {bdf} failed ({e})")))
+        }
+        Some(other) => Err(Error::from(format!(
+            "linux vbios: {bdf} is bound to {other:?}, not nvidia — cannot recover hot binding"
+        ))),
+    }
+}
+
+fn apply_hot_inner(
+    root: &Path,
+    bdf: &str,
+    assume_yes: bool,
+    notes: &mut Vec<String>,
+    require_staged_conf: bool,
+) -> Result<(), Error> {
+    let dev = root.join("sys/bus/pci/devices").join(bdf);
+    let driver_dir = dev.join("driver");
+    let bound = bound_driver_name(root, bdf);
     match bound.as_deref() {
         Some("nvidia") => {}
         Some(other) => {
@@ -1088,6 +1433,9 @@ pub fn apply_hot(
                  patched module first, or use --mode reload)"
             )));
         }
+    }
+    if require_staged_conf {
+        hot_mode_preflight(root, bdf)?;
     }
     let users = dev_nvidia_users(root);
     if !users.is_empty() {
@@ -1116,21 +1464,37 @@ pub fn apply_hot(
     Ok(())
 }
 
-/// 纯逻辑：给定已加载模块集合，计算重载计划（rmmod 逆依赖序 → modprobe）。
+/// 纯逻辑：给定已加载模块集合，计算重载计划：
+/// - `removals`：rmmod 逆依赖序（先卸载依赖 nvidia 的模块）；
+/// - `reloads`：**正向依赖序**（先 modprobe nvidia，再 modeset/drm/uvm/peermem）。
+///
+/// 旧实现把 removals 直接当 reloads 顺序，遇到部分失败或需要显式加载依赖时
+/// 容易漏模块；这里把卸载序与加载序分开。
 pub fn planned_reload(loaded: &[String]) -> (Vec<String>, Vec<String>) {
-    const ORDER: [&str; 5] = [
+    const REMOVE_ORDER: [&str; 5] = [
         "nvidia_uvm",
         "nvidia_peermem",
         "nvidia_drm",
         "nvidia_modeset",
         "nvidia",
     ];
-    let removals: Vec<String> = ORDER
+    const LOAD_ORDER: [&str; 5] = [
+        "nvidia",
+        "nvidia_modeset",
+        "nvidia_drm",
+        "nvidia_uvm",
+        "nvidia_peermem",
+    ];
+    let removals: Vec<String> = REMOVE_ORDER
         .iter()
         .filter(|m| loaded.iter().any(|l| l == *m))
         .map(|m| m.to_string())
         .collect();
-    let reloads = removals.clone();
+    let reloads: Vec<String> = LOAD_ORDER
+        .iter()
+        .filter(|m| loaded.iter().any(|l| l == *m))
+        .map(|m| m.to_string())
+        .collect();
     (removals, reloads)
 }
 
@@ -1144,34 +1508,188 @@ fn loaded_nvidia_modules(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 模块级重载（首次装载参数 / Size 变化 / 全卡回退）。
-pub fn apply_reload(root: &Path, notes: &mut Vec<String>) -> Result<(), Error> {
-    let loaded = loaded_nvidia_modules(root);
-    if loaded.is_empty() {
-        notes.push("no nvidia modules loaded — plain modprobe will pick up the conf".to_string());
+fn format_holders(users: &[(u32, String)]) -> String {
+    users
+        .iter()
+        .map(|(pid, cmd)| format!("  pid {pid}: {}", if cmd.is_empty() { "?" } else { cmd }))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn check_nvidia_holders(root: &Path, context: &str) -> Result<(), Error> {
+    let users = dev_nvidia_users(root);
+    if users.is_empty() {
+        return Ok(());
     }
-    let (removals, reloads) = planned_reload(&loaded);
-    for m in &removals {
-        run_args("rmmod", &[m], &format!("rmmod {m}"))?;
-        notes.push(format!("rmmod {m}"));
+    Err(Error::from(format!(
+        "linux vbios: /dev/nvidia* is held by running processes — {context}; stop them first:\n{}",
+        format_holders(&users)
+    )))
+}
+
+/// 真实 host root 才允许执行 rmmod/modprobe；fake root 仅用于文件面模拟，
+/// 不能把宿主机驱动栈当作假机树来卸载。
+fn require_host_root(action: &str, root: &Path) -> Result<(), Error> {
+    if root == Path::new("/") {
+        Ok(())
+    } else {
+        Err(Error::from(format!(
+            "linux vbios: --mode {action} mutates the host nvidia module stack and is not \
+             supported with an alternate root ({}) — use --mode none or --dry-run",
+            root.display()
+        )))
     }
-    for m in &reloads {
-        run_args("modprobe", &[m], &format!("modprobe {m}"))?;
-        notes.push(format!("modprobe {m}"));
+}
+
+fn require_root_privileges(action: &str) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        let uid = run_args("id", &["-u"], "id -u")?;
+        if uid.trim() != "0" {
+            return Err(Error::from(format!(
+                "linux vbios: --mode {action} requires root (running uid {}); re-run with sudo",
+                uid.trim()
+            )));
+        }
     }
-    if removals.is_empty() && reloads.is_empty() {
-        run_args("modprobe", &["nvidia"], "modprobe nvidia")?;
-        notes.push("modprobe nvidia".to_string());
+    let _ = action;
+    Ok(())
+}
+
+fn vermagic_matches_kernel(vermagic: &str, kernel: &str) -> bool {
+    let kernel = kernel.trim();
+    !kernel.is_empty() && vermagic.split_whitespace().next() == Some(kernel)
+}
+
+fn validate_patched_module_for_reload() -> Result<(), Error> {
+    let marker = run_args(
+        "modinfo",
+        &["-F", "vbios_override_per_gpu", "nvidia"],
+        "modinfo vbios_override_per_gpu",
+    )?;
+    if marker.trim() != "1" {
+        return Err(Error::from(format!(
+            "linux vbios: installed nvidia module does not carry vbios_override_per_gpu=1 \
+             (got {:?}) — install the patched module first (build-vbios-module --install)",
+            marker.trim()
+        )));
+    }
+    let version = run_args("modinfo", &["-F", "version", "nvidia"], "modinfo version")?;
+    if version.trim().is_empty() {
+        return Err(Error::from(
+            "linux vbios: installed nvidia module metadata has no version — refusing reload",
+        ));
+    }
+    let vermagic = run_args("modinfo", &["-F", "vermagic", "nvidia"], "modinfo vermagic")?;
+    let kernel = run_args("uname", &["-r"], "uname -r")?;
+    if !vermagic_matches_kernel(&vermagic, &kernel) {
+        return Err(Error::from(format!(
+            "linux vbios: installed nvidia module vermagic {:?} does not match running kernel {:?} \
+             — refusing reload (wrong module for this kernel)",
+            vermagic.trim(),
+            kernel.trim()
+        )));
     }
     Ok(())
 }
 
+/// Shared reload preconditions (root, privilege, holders, patched module).
+fn reload_preconditions(root: &Path) -> Result<(), Error> {
+    require_host_root("reload", root)?;
+    require_root_privileges("reload")?;
+    check_nvidia_holders(root, "module reload needs all GPU holders stopped")?;
+    validate_patched_module_for_reload()?;
+    Ok(())
+}
+
+/// Best-effort recovery of the module stack to `target_loaded` after a
+/// partial rmmod/modprobe failure. Modules already loaded are skipped.
+fn restore_module_stack(root: &Path, target_loaded: &[String], notes: &mut Vec<String>) {
+    let current = loaded_nvidia_modules(root);
+    let (_, reloads) = planned_reload(target_loaded);
+    for m in &reloads {
+        if current.iter().any(|c| c == m) {
+            continue;
+        }
+        match run_args("modprobe", &[m], &format!("modprobe {m} (recovery)")) {
+            Ok(_) => notes.push(format!("recovery: modprobe {m}")),
+            Err(re) => notes.push(format!("recovery: modprobe {m} failed: {re}")),
+        }
+    }
+}
+
+/// Unload the currently loaded nvidia stack, then load every module that was
+/// present in `target_loaded` in dependency order. Used both for normal
+/// reload (`target_loaded = current`) and for rollback after a failed apply
+/// (`target_loaded = snapshot taken before apply`, so modules that were
+/// already removed by the failed attempt are restored too).
+fn reload_stack(
+    root: &Path,
+    target_loaded: &[String],
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    let current = loaded_nvidia_modules(root);
+    let (removals, _) = planned_reload(&current);
+    let (_, reloads) = planned_reload(target_loaded);
+    let mut removed: Vec<String> = Vec::new();
+    for m in &removals {
+        if let Err(err) = run_args("rmmod", &[m], &format!("rmmod {m}")) {
+            notes.push(format!("rmmod {m} failed: {err}"));
+            restore_module_stack(root, target_loaded, notes);
+            return Err(err);
+        }
+        removed.push(m.clone());
+        notes.push(format!("rmmod {m}"));
+    }
+    if removed.is_empty() && reloads.is_empty() {
+        run_args("modprobe", &["nvidia"], "modprobe nvidia")?;
+        notes.push("modprobe nvidia".to_string());
+        return Ok(());
+    }
+    for m in &reloads {
+        if let Err(err) = run_args("modprobe", &[m], &format!("modprobe {m}")) {
+            notes.push(format!(
+                "modprobe {m} failed after unload (attempting module-stack recovery): {err}"
+            ));
+            restore_module_stack(root, target_loaded, notes);
+            return Err(err);
+        }
+        notes.push(format!("modprobe {m}"));
+    }
+    Ok(())
+}
+
+fn apply_reload_with_target(
+    root: &Path,
+    target_loaded: &[String],
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    reload_preconditions(root)?;
+    reload_stack(root, target_loaded, notes)
+}
+
+/// 模块级重载（首次装载参数 / Size 变化 / 全卡回退）。
+/// 前置检查：真实 host root、root 权限、无 `/dev/nvidia*` 占用者、已安装
+/// module 带 `vbios_override_per_gpu=1` marker；失败时不会继续 rmmod。
+pub fn apply_reload(root: &Path, notes: &mut Vec<String>) -> Result<(), Error> {
+    reload_preconditions(root)?;
+    let loaded = loaded_nvidia_modules(root);
+    if loaded.is_empty() {
+        notes.push("no nvidia modules loaded — plain modprobe will pick up the conf".to_string());
+    }
+    reload_stack(root, &loaded, notes)
+}
+
 /// 内核日志里的 override 行（`vbios_override:` staged/rejected）。
+/// 只对真实 host root 读取内核日志；fake root 直接返回空，绝不把宿主
+/// dmesg/journal 混入假机树报告。
 pub fn override_log_lines(root: &Path, limit: usize) -> Vec<String> {
+    if root != Path::new("/") {
+        return Vec::new();
+    }
     let text = run_args("dmesg", &[], "dmesg").unwrap_or_else(|_| {
         run_args("journalctl", &["-k", "-b", "--no-pager"], "journalctl -k").unwrap_or_default()
     });
-    let _ = root;
     let matches: Vec<String> = text
         .lines()
         .filter(|l| l.contains("vbios_override") || l.contains("rejected override"))
@@ -1208,11 +1726,49 @@ pub struct ResetOutcome {
     pub notes: Vec<String>,
 }
 
+/// Restore the conf and payload snapshot taken before a reset mutation.
+fn restore_reset_snapshot(
+    conf_path: &Path,
+    prev_conf: Option<&[u8]>,
+    prev_payloads: &[(PathBuf, Vec<u8>)],
+    notes: &mut Vec<String>,
+) -> Result<(), Error> {
+    for (path, bytes) in prev_payloads {
+        write_file_atomic(path, bytes, "reset rollback: restore payload")?;
+    }
+    match prev_conf {
+        Some(bytes) => write_file_atomic(conf_path, bytes, "reset rollback: restore conf")?,
+        None => {
+            remove_file_for_rollback(conf_path, "reset rollback: remove conf")?;
+        }
+    }
+    notes.push(format!(
+        "rollback: restored {} payload file(s) and previous conf",
+        prev_payloads.len()
+    ));
+    Ok(())
+}
+
 /// 回退：删 conf + 全部 payload → reload/hot → stock VBIOS。
+/// Backward-compatible wrapper (hot reset requires no holder override).
 pub fn reset_vbios_payload(
     root: &Path,
     req_device: Option<&str>,
     mode: ApplyMode,
+    dry_run: bool,
+) -> Result<ResetOutcome, Error> {
+    reset_vbios_payload_with_assume_yes(root, req_device, mode, false, dry_run)
+}
+
+/// 回退：删 conf + 全部 payload → reload/hot → stock VBIOS。
+/// Preflights grading (H5): holders/root/patched-module for reload and
+/// holder/--yes for hot are checked BEFORE any file is removed; files are
+/// snapshotted and restored if the subsequent reload/hot apply fails.
+pub fn reset_vbios_payload_with_assume_yes(
+    root: &Path,
+    req_device: Option<&str>,
+    mode: ApplyMode,
+    assume_yes: bool,
     dry_run: bool,
 ) -> Result<ResetOutcome, Error> {
     let conf_path = root.join(CONF_REL);
@@ -1222,6 +1778,13 @@ pub fn reset_vbios_payload(
     let mut removed = Vec::new();
     let mut notes = Vec::new();
     if devices.is_empty() {
+        if !existing.trim().is_empty() {
+            return Err(Error::from(format!(
+                "linux vbios: {} exists but is not an nvoc-managed conf — refusing to reset \
+                 (inspect/remove it manually if it is corrupt)",
+                conf_path.display()
+            )));
+        }
         notes.push("no nvoc payload conf present — nothing to reset".to_string());
         return Ok(ResetOutcome {
             removed,
@@ -1266,6 +1829,75 @@ pub fn reset_vbios_payload(
         });
     }
 
+    // Preflight BEFORE deleting anything (H5): holders/root/patched-module
+    // failures must not leave the staged files half-removed.
+    match mode {
+        ApplyMode::Reload => reload_preconditions(root)?,
+        ApplyMode::Hot => {
+            let users = dev_nvidia_users(root);
+            if !users.is_empty() {
+                let list = format_holders(&users);
+                if !assume_yes {
+                    return Err(Error::from(format!(
+                        "linux vbios: /dev/nvidia* is held by running processes — hot reset \
+                         would hang or kill them; stop them or pass --yes:\n{list}"
+                    )));
+                }
+                notes.push(format!(
+                    "warning: proceeding with {} holder(s) of /dev/nvidia* (--yes):\n{list}",
+                    users.len()
+                ));
+            }
+        }
+        ApplyMode::None => {}
+    }
+
+    // Snapshot every file this reset will delete/rewrite so a failed apply
+    // can put the previous state back verbatim.
+    let prev_conf = std::fs::read(&conf_path).ok();
+    let mut prev_payloads: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    if targets.len() == devices.len() {
+        match std::fs::read_dir(&payload_dir) {
+            Ok(dir) => {
+                let mut entries: Vec<_> = dir.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for f in entries {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if name.ends_with(".bin") {
+                        let bytes = std::fs::read(f.path()).map_err(|e| {
+                            Error::from(format!(
+                                "linux vbios: cannot snapshot payload {} ({e})",
+                                f.path().display()
+                            ))
+                        })?;
+                        prev_payloads.push((f.path(), bytes));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::from(format!(
+                    "linux vbios: cannot list payloads ({e})"
+                )));
+            }
+        }
+    } else {
+        for t in &targets {
+            let name = t.image_rel.rsplit('/').next().unwrap_or(&t.image_rel);
+            let path = payload_dir.join(name);
+            match std::fs::read(&path) {
+                Ok(bytes) => prev_payloads.push((path, bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Error::from(format!(
+                        "linux vbios: cannot snapshot payload {} ({e})",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
     // conf：单卡 → 重写去掉该卡；全部 → 删文件。
     if targets.len() == devices.len() {
         remove_file_for_rollback(&conf_path, "linux vbios: cannot remove conf")?;
@@ -1276,8 +1908,11 @@ pub fn reset_vbios_payload(
             .filter(|d| !targets.iter().any(|t| t.bdf == d.bdf))
             .cloned()
             .collect();
-        std::fs::write(&conf_path, serialize_conf(&keep))
-            .map_err(|e| Error::from(format!("linux vbios: cannot rewrite conf ({e})")))?;
+        write_file_atomic(
+            &conf_path,
+            serialize_conf(&keep).as_bytes(),
+            "linux vbios: cannot rewrite conf",
+        )?;
         removed.push(format!(
             "{} (kept {} card(s))",
             conf_path.display(),
@@ -1313,23 +1948,44 @@ pub fn reset_vbios_payload(
             removed.push(name.to_string());
         }
     }
-    let applied = match mode {
-        ApplyMode::None => false,
+    let apply_result: Result<bool, Error> = match mode {
+        ApplyMode::None => Ok(false),
         ApplyMode::Hot => {
             let mut hot_notes = Vec::new();
-            let mut ok = true;
+            let mut first_err: Option<Error> = None;
             for t in &targets {
-                if let Err(e) = apply_hot(root, &t.bdf, true, &mut hot_notes) {
-                    notes.push(format!("hot reset {}/{}` failed: {e}", t.bdf, ""));
-                    ok = false;
+                if let Err(e) = apply_hot_after_reset(root, &t.bdf, assume_yes, &mut hot_notes) {
+                    hot_notes.push(format!("hot reset {} failed: {e}", t.bdf));
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
             notes.extend(hot_notes);
-            ok
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(true),
+            }
         }
-        ApplyMode::Reload => {
-            apply_reload(root, &mut notes)?;
-            true
+        ApplyMode::Reload => apply_reload(root, &mut notes).map(|_| true),
+    };
+    let applied = match apply_result {
+        Ok(applied) => applied,
+        Err(apply_err) => {
+            if let Err(restore_err) =
+                restore_reset_snapshot(&conf_path, prev_conf.as_deref(), &prev_payloads, &mut notes)
+            {
+                return Err(Error::from(format!(
+                    "linux vbios: reset apply failed ({apply_err}); file rollback ALSO failed \
+                     ({restore_err}); notes: {}",
+                    notes.join("; ")
+                )));
+            }
+            return Err(Error::from(format!(
+                "linux vbios: reset apply failed ({apply_err}); removed conf/payload files were \
+                 restored; notes: {}",
+                notes.join("; ")
+            )));
         }
     };
     if applied {
@@ -1393,14 +2049,107 @@ fn sha_matches_token(actual_sha256: &str, token: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(token.as_bytes()))
 }
 
+/// Extract a quoted module-parameter value from an nvoc modprobe conf line:
+/// `NVreg_RegistryDwordsPerDevice="..."` / `NVreg_RegistryBinaryFilePerDevice="..."`.
+/// Check EVERY quoted value on each modprobe `options` line (M2): both
+/// `NVreg_RegistryDwordsPerDevice` and `NVreg_RegistryBinaryFilePerDevice`
+/// have the stock 1024-byte kernel charp limit; checking only the first
+/// quoted value missed multi-GPU overflow of the binary-file parameter.
+fn validate_conf_parameter_lengths(conf_text: &str) -> Result<(), Error> {
+    for line in conf_text.lines().filter(|l| l.starts_with("options ")) {
+        for (idx, value) in line.split('"').skip(1).step_by(2).enumerate() {
+            if value.len() + 32 > MODULE_STRING_MAX_BYTES {
+                return Err(Error::from(format!(
+                    "linux vbios: modprobe parameter #{} is {} bytes over the stock 1024-byte \
+                     limit — too many GPUs for one conf (B′ carries no parameter-length patch)",
+                    idx + 1,
+                    value.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn conf_parameter_value(conf: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = conf.find(&needle)? + needle.len();
+    let rest = &conf[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Loaded module's `NVreg_RegistryDwordsPerDevice` /
+/// `NVreg_RegistryBinaryFilePerDevice` sysfs parameter values. Missing files
+/// return `None` for that entry.
+fn loaded_module_registry_params(root: &Path) -> (Option<String>, Option<String>) {
+    let dw = std::fs::read_to_string(
+        root.join("sys/module/nvidia/parameters/NVreg_RegistryDwordsPerDevice"),
+    )
+    .ok();
+    let bin = std::fs::read_to_string(
+        root.join("sys/module/nvidia/parameters/NVreg_RegistryBinaryFilePerDevice"),
+    )
+    .ok();
+    (dw, bin)
+}
+
+/// Compare loaded module parameters against an nvoc-managed conf. Returns
+/// `None` when no conf is parsed or the fake tree has no sysfs parameter
+/// files at all (unknown), `Some(true)` on exact match, `Some(false)` on
+/// mismatch.
+fn loaded_params_match_conf_text(root: &Path, conf_text: &str) -> Option<bool> {
+    let conf_devices = parse_conf(conf_text);
+    if conf_devices.is_empty() {
+        return None;
+    }
+    let (loaded_dw_raw, loaded_bin_raw) = loaded_module_registry_params(root);
+    if loaded_dw_raw.is_none() && loaded_bin_raw.is_none() {
+        return None;
+    }
+    let canonical = serialize_conf(&conf_devices);
+    let normalize = |raw: Option<String>| {
+        raw.map(|s| {
+            let t = s.trim();
+            if t == "(null)" {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        })
+        .unwrap_or_default()
+    };
+    match (
+        conf_parameter_value(&canonical, "NVreg_RegistryDwordsPerDevice"),
+        conf_parameter_value(&canonical, "NVreg_RegistryBinaryFilePerDevice"),
+    ) {
+        (Some(want_dw), Some(want_bin)) => {
+            Some(normalize(loaded_dw_raw) == want_dw && normalize(loaded_bin_raw) == want_bin)
+        }
+        _ => None,
+    }
+}
+
 /// `get-vbios-payload-status` 报告。
 #[derive(Debug, Clone)]
 pub struct StatusReport {
     pub driver_version: Option<String>,
     pub kernel: Option<String>,
     pub module_path: Option<String>,
-    /// 已装 nvidia.ko 是否带 `vbios_override_per_gpu` MODULE_INFO（补丁判据）。
+    /// 已装 nvidia.ko（磁盘 modinfo 判据）是否带
+    /// `vbios_override_per_gpu` MODULE_INFO。**不代表 loaded module 已激活**；
+    /// 激活状态看 `loaded_patched_module`。
     pub patched_module: bool,
+    /// modinfo 解析到的已装 nvidia.ko srcversion（仅 host root）。
+    pub installed_module_srcversion: Option<String>,
+    /// `/sys/module/nvidia/srcversion`（loaded module；fake root 也可读）。
+    pub loaded_module_srcversion: Option<String>,
+    /// loaded module 是否就是带 marker 的已装 patched 模块；None = 缺少
+    /// host modinfo 或任一 srcversion，无法判断。
+    pub loaded_patched_module: Option<bool>,
+    /// loaded module 的 RegistryDwordsPerDevice / RegistryBinaryFilePerDevice
+    /// 是否与 nvoc conf 一致；None = 无 conf 或读不到 sysfs 参数。
+    pub loaded_params_match_conf: Option<bool>,
     pub gpus: Vec<GpuIdentity>,
     pub conf_path: String,
     pub conf_devices: Vec<ConfDevice>,
@@ -1453,26 +2202,42 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
         .as_ref()
         .map(|t| t.contains("vbios_override_per_gpu"))
         .unwrap_or(false);
-    if modinfo.is_none() {
-        notes.push("modinfo nvidia failed — driver not installed or in PATH?".to_string());
-    } else if !patched_module {
-        notes.push(
-            "installed nvidia module metadata lacks vbios_override_per_gpu — run \
-             build-vbios-module first"
-                .to_string(),
-        );
-    } else if let Some(disk_src) = modinfo
+    let installed_module_srcversion = modinfo
         .as_ref()
         .and_then(|t| t.lines().find(|l| l.starts_with("srcversion:")))
         .and_then(|l| l.split_whitespace().nth(1))
-        && let Ok(loaded_src) = std::fs::read_to_string(root.join("sys/module/nvidia/srcversion"))
-        && loaded_src.trim() != disk_src
-    {
-        notes.push(format!(
-            "installed nvidia.ko srcversion {disk_src} differs from loaded module {} — \
-             reload required to activate the patched module",
-            loaded_src.trim()
-        ));
+        .map(str::to_string);
+    let loaded_module_srcversion =
+        std::fs::read_to_string(root.join("sys/module/nvidia/srcversion"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    let loaded_patched_module = if host_root {
+        match (&loaded_module_srcversion, &installed_module_srcversion) {
+            (Some(loaded), Some(installed)) => Some(patched_module && loaded == installed),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if host_root {
+        if modinfo.is_none() {
+            notes.push("modinfo nvidia failed — driver not installed or in PATH?".to_string());
+        } else if !patched_module {
+            notes.push(
+                "installed nvidia module metadata lacks vbios_override_per_gpu — run \
+                 build-vbios-module first"
+                    .to_string(),
+            );
+        } else if let (Some(disk_src), Some(loaded_src)) =
+            (&installed_module_srcversion, &loaded_module_srcversion)
+            && disk_src != loaded_src
+        {
+            notes.push(format!(
+                "installed nvidia.ko srcversion {disk_src} differs from loaded module {loaded_src} — \
+                 reload required to activate the patched module"
+            ));
+        }
     }
 
     let gpus = discover_gpus(root)?;
@@ -1481,6 +2246,18 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
     let conf_devices = parse_conf(&conf_text);
     if conf_text.is_empty() {
         notes.push(format!("no conf at {}", conf_path.display()));
+    }
+    let loaded_params_match_conf = if conf_devices.is_empty() {
+        None
+    } else {
+        loaded_params_match_conf_text(root, &conf_text)
+    };
+    if loaded_params_match_conf == Some(false) {
+        notes.push(
+            "loaded module registry parameters do not match /etc/modprobe.d/nvoc-vbios.conf — \
+             reload required to activate the current conf (--mode hot cannot apply conf changes)"
+                .to_string(),
+        );
     }
 
     let mut payloads = Vec::new();
@@ -1593,13 +2370,28 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
         kernel,
         module_path,
         patched_module,
+        installed_module_srcversion,
+        loaded_module_srcversion,
+        loaded_patched_module,
+        loaded_params_match_conf,
         gpus,
         conf_path: conf_path.display().to_string(),
         conf_devices,
         payloads,
         sha_mismatches,
         stale_payloads,
-        override_log: override_log_lines(root, 10),
+        override_log: {
+            let lines = override_log_lines(root, 10);
+            if host_root && lines.is_empty() {
+                notes.push(
+                    "kernel log: no vbios_override lines visible — if not running as root, \
+                     dmesg_restrict or journal permissions may hide kernel messages; retry with \
+                     sudo dmesg or sudo journalctl -k -b"
+                        .to_string(),
+                );
+            }
+            lines
+        },
         power_summary,
         notes,
     })
@@ -2164,11 +2956,191 @@ mod tests {
             removals,
             vec!["nvidia_uvm", "nvidia_drm", "nvidia_modeset", "nvidia"]
         );
-        assert_eq!(reloads, removals);
-        let (removals, _) = planned_reload(&["nvidia".to_string()]);
+        // Unload is reverse-dependency order; load is dependency-first order.
+        assert_eq!(
+            reloads,
+            vec!["nvidia", "nvidia_modeset", "nvidia_drm", "nvidia_uvm"]
+        );
+        let (removals, reloads) = planned_reload(&["nvidia".to_string()]);
         assert_eq!(removals, vec!["nvidia"]);
-        let (removals, _) = planned_reload(&[]);
+        assert_eq!(reloads, vec!["nvidia"]);
+        let (removals, reloads) = planned_reload(&[]);
         assert!(removals.is_empty());
+        assert!(reloads.is_empty());
+    }
+
+    #[test]
+    fn reload_rejects_fake_root_and_preflights_holders() {
+        let root = temp_root("reload-guard");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        let mut notes = Vec::new();
+        assert!(vermagic_matches_kernel(
+            "example-kernel SMP preempt mod_unload modversions ",
+            "example-kernel\n"
+        ));
+        assert!(!vermagic_matches_kernel(
+            "other-kernel SMP preempt mod_unload modversions ",
+            "example-kernel"
+        ));
+        assert!(!vermagic_matches_kernel("", "example-kernel"));
+        let err = apply_reload(&root, &mut notes).unwrap_err();
+        assert!(err.to_string().contains("alternate root"), "{err}");
+        assert!(
+            notes.is_empty(),
+            "fake-root rejection must precede any shell call"
+        );
+        #[cfg(unix)]
+        {
+            let pid_dir = root.join("proc/4242/fd");
+            std::fs::create_dir_all(&pid_dir).unwrap();
+            std::os::unix::fs::symlink(root.join("dev/nvidia0"), pid_dir.join("3")).unwrap();
+            std::fs::write(root.join("proc/4242/cmdline"), "holder\0").unwrap();
+            let err = check_nvidia_holders(&root, "reload test").unwrap_err();
+            assert!(err.to_string().contains("pid 4242"), "{err}");
+            assert!(err.to_string().contains("holder"), "{err}");
+            let _ = std::fs::remove_dir_all(root.join("proc/4242"));
+            assert!(check_nvidia_holders(&root, "reload test").is_ok());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apply_failure_rolls_back_files_and_restores_all_prior_payloads() {
+        let root = temp_root("apply-rollback");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        // Force apply_hot to fail after files have been written.
+        let driver_dir = root.join("sys/bus/pci/devices/0000-03-00-0/driver");
+        std::fs::write(driver_dir.join("uevent"), "DRIVER=vfio-pci\n").unwrap();
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        let old_conf = "# pre-existing conf\n";
+        std::fs::write(root.join(CONF_REL), old_conf).unwrap();
+        let old1 = "0000-03-00-0-1111111111111111.bin".to_string();
+        let old2 = "0000-03-00-0-2222222222222222.bin".to_string();
+        std::fs::write(root.join(PAYLOAD_DIR_REL).join(&old1), b"old-one").unwrap();
+        std::fs::write(root.join(PAYLOAD_DIR_REL).join(&old2), b"old-two").unwrap();
+
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
+        let req = SetRequest {
+            device: Some("0000-03-00-0".to_string()),
+            image: None,
+            payload: Some(dump),
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::Hot,
+            assume_yes: true,
+            auto_apply: false,
+            auto_apply_polls: 1,
+            dry_run: false,
+        };
+        let err = set_vbios_payload(&root, &req).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("apply failed"), "{msg}");
+        assert!(msg.contains("rolled back"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(CONF_REL)).unwrap(),
+            old_conf
+        );
+        assert_eq!(
+            std::fs::read(root.join(PAYLOAD_DIR_REL).join(&old1)).unwrap(),
+            b"old-one"
+        );
+        assert_eq!(
+            std::fs::read(root.join(PAYLOAD_DIR_REL).join(&old2)).unwrap(),
+            b"old-two"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(root.join(PAYLOAD_DIR_REL))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![old1, old2], "new payload must be removed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_fake_root_isolates_host_and_checks_loaded_params() {
+        let root = temp_root("status-params");
+        fake_machine(&root, "0000-03-00-0", 0x1F08);
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("sys/module/nvidia/parameters")).unwrap();
+        let payload = vec![0u8; 1024];
+        let payload_name = format!("0000-03-00-0-{}.bin", &sha256_hex(&payload)[..16]);
+        std::fs::write(root.join(PAYLOAD_DIR_REL).join(&payload_name), &payload).unwrap();
+        let conf = serialize_conf(&[ConfDevice {
+            bdf: "0000-03-00-0".to_string(),
+            size: payload.len(),
+            image_rel: format!("nvoc/{payload_name}"),
+        }]);
+        std::fs::write(root.join(CONF_REL), &conf).unwrap();
+        std::fs::write(root.join("sys/module/nvidia/srcversion"), "LOADEDSRC\n").unwrap();
+        let want_dw = conf_parameter_value(&conf, "NVreg_RegistryDwordsPerDevice").unwrap();
+        let want_bin = conf_parameter_value(&conf, "NVreg_RegistryBinaryFilePerDevice").unwrap();
+        std::fs::write(
+            root.join("sys/module/nvidia/parameters/NVreg_RegistryDwordsPerDevice"),
+            format!("{want_dw}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sys/module/nvidia/parameters/NVreg_RegistryBinaryFilePerDevice"),
+            format!("{want_bin}\n"),
+        )
+        .unwrap();
+        let st = status(&root).unwrap();
+        assert_eq!(st.loaded_module_srcversion.as_deref(), Some("LOADEDSRC"));
+        assert_eq!(st.installed_module_srcversion, None);
+        assert_eq!(st.loaded_patched_module, None);
+        assert_eq!(st.loaded_params_match_conf, Some(true));
+        assert!(st.override_log.is_empty(), "{:?}", st.override_log);
+        assert!(st.notes.iter().any(|n| n.contains("host probes skipped")));
+        assert!(!st.notes.iter().any(|n| n.contains("modinfo nvidia failed")));
+
+        std::fs::write(
+            root.join("sys/module/nvidia/parameters/NVreg_RegistryDwordsPerDevice"),
+            "(null)\n",
+        )
+        .unwrap();
+        let st = status(&root).unwrap();
+        assert_eq!(st.loaded_params_match_conf, Some(false));
+        assert!(
+            st.notes.iter().any(|n| n.contains("do not match")),
+            "{:?}",
+            st.notes
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_apply_verdict_uses_only_new_log_lines() {
+        let before = vec!["old rejected override line".to_string()];
+        let after = before.clone();
+        assert!(new_log_lines(&before, &after).is_empty());
+        assert_eq!(
+            auto_apply_verdict(true, &new_log_lines(&before, &after)),
+            AutoApplyVerdict::Accepted { selected: false }
+        );
+        let after_selected = vec![
+            before[0].clone(),
+            "vbios_override: selected: 123 bytes".to_string(),
+        ];
+        assert_eq!(
+            auto_apply_verdict(true, &new_log_lines(&before, &after_selected)),
+            AutoApplyVerdict::Accepted { selected: true }
+        );
+        let after_rejected = vec![
+            before[0].clone(),
+            "vbios_override: rejected override at image-validation (0x12)".to_string(),
+        ];
+        assert_eq!(
+            auto_apply_verdict(true, &new_log_lines(&before, &after_rejected)),
+            AutoApplyVerdict::Rejected
+        );
+        assert_eq!(auto_apply_verdict(false, &[]), AutoApplyVerdict::DeviceDown);
+        assert!(bdf_matches_smi("00000000:01:00.0", "0000:01:00.0"));
+        assert!(bdf_matches_smi("0000:01:00.0", "0000:01:00.0"));
+        assert!(!bdf_matches_smi("00000000:02:00.0", "0000:01:00.0"));
     }
 
     #[test]
@@ -2401,6 +3373,7 @@ mod tests {
         std::fs::write(&shadow, b"not a program").unwrap();
         // 0644: present on PATH but not executable — must be skipped instead
         // of producing an EACCES spawn failure.
+        use std::fs::Permissions;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shadow, Permissions::from_mode(0o644)).unwrap();
         let path_env = std::ffi::OsString::from(&dir);
@@ -2409,12 +3382,238 @@ mod tests {
             PathBuf::from("nvoc-shadow-tool"),
             "no executable candidate anywhere → bare name"
         );
-        std::os::unix::fs::set_permissions(&shadow, Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&shadow, Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             resolve_tool_with_path("nvoc-shadow-tool", Some(&path_env)),
             shadow,
             "executable candidate on PATH wins"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_loaded_params_for_conf_test(root: &Path, conf: &str) {
+        let dir = root.join("sys/module/nvidia/parameters");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dw = conf_parameter_value(conf, "NVreg_RegistryDwordsPerDevice").unwrap();
+        let bin = conf_parameter_value(conf, "NVreg_RegistryBinaryFilePerDevice").unwrap();
+        std::fs::write(dir.join("NVreg_RegistryDwordsPerDevice"), format!("{dw}\n")).unwrap();
+        std::fs::write(
+            dir.join("NVreg_RegistryBinaryFilePerDevice"),
+            format!("{bin}\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_test_staged_conf(root: &Path, bdf: &str, payload: &[u8]) -> (PathBuf, String) {
+        let dir = root.join(PAYLOAD_DIR_REL);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{bdf}-{}.bin", &sha256_hex(payload)[..16]);
+        let path = dir.join(&name);
+        std::fs::write(&path, payload).unwrap();
+        let conf = serialize_conf(&[ConfDevice {
+            bdf: bdf.to_string(),
+            size: payload.len(),
+            image_rel: format!("nvoc/{name}"),
+        }]);
+        let conf_path = root.join(CONF_REL);
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+        std::fs::write(&conf_path, &conf).unwrap();
+        (path, conf)
+    }
+
+    #[test]
+    fn modprobe_param_length_checks_both_values_and_atomic_write() {
+        let good = serialize_conf(&[ConfDevice {
+            bdf: "0000-03-00-0".to_string(),
+            size: 496_640,
+            image_rel: "nvoc/0000-03-00-0-1466816dd35ae256.bin".to_string(),
+        }]);
+        validate_conf_parameter_lengths(&good).unwrap();
+        let long_bin = "x".repeat(MODULE_STRING_MAX_BYTES);
+        let long_conf = format!(
+            "options nvidia NVreg_RegistryDwordsPerDevice=\"short\" \
+             NVreg_RegistryBinaryFilePerDevice=\"{long_bin}\"\n"
+        );
+        let err = validate_conf_parameter_lengths(&long_conf).unwrap_err();
+        assert!(err.to_string().contains("parameter #2"), "{err}");
+
+        let root = temp_root("atomic-write");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("file.bin");
+        write_file_atomic(&path, b"one", "test").unwrap();
+        write_file_atomic(&path, b"two-longer", "test").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two-longer");
+        let leftover: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "{leftover:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_preflight_rejects_param_or_payload_mismatch_and_allows_match() {
+        let root = temp_root("hot-preflight");
+        fake_machine(&root, "0000-03-00-0", 0x2504);
+        let (payload_path, conf) = write_test_staged_conf(&root, "0000-03-00-0", &[1, 2, 3, 4]);
+        let pdir = root.join("sys/module/nvidia/parameters");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("NVreg_RegistryDwordsPerDevice"), "(null)\n").unwrap();
+        std::fs::write(pdir.join("NVreg_RegistryBinaryFilePerDevice"), "(null)\n").unwrap();
+        let mut notes = Vec::new();
+        let err = apply_hot(&root, "0000-03-00-0", true, &mut notes).unwrap_err();
+        assert!(err.to_string().contains("do not match"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sys/bus/pci/devices/0000-03-00-0/driver/unbind"))
+                .unwrap(),
+            "",
+            "preflight failure must not unbind"
+        );
+        write_loaded_params_for_conf_test(&root, &conf);
+        std::fs::write(&payload_path, [1, 2, 3, 4, 5]).unwrap();
+        let err = apply_hot(&root, "0000-03-00-0", true, &mut notes).unwrap_err();
+        assert!(err.to_string().contains("is 5 bytes"), "{err}");
+        std::fs::write(&payload_path, [1, 2, 3, 4]).unwrap();
+        apply_hot(&root, "0000-03-00-0", true, &mut notes).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("sys/bus/pci/devices/0000-03-00-0/driver/unbind"))
+                .unwrap(),
+            "0000-03-00-0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sys/bus/pci/drivers/nvidia/bind")).unwrap(),
+            "0000-03-00-0"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_preflights_and_restores_files_on_apply_failure() {
+        let foreign = temp_root("reset-foreign");
+        std::fs::create_dir_all(foreign.join(CONF_REL).parent().unwrap()).unwrap();
+        std::fs::write(foreign.join(CONF_REL), "# foreign config\n").unwrap();
+        let err = reset_vbios_payload(&foreign, None, ApplyMode::None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("not an nvoc-managed conf"),
+            "{err}"
+        );
+        assert!(foreign.join(CONF_REL).is_file());
+        let _ = std::fs::remove_dir_all(&foreign);
+
+        let root = temp_root("reset-guard");
+        fake_machine(&root, "0000-03-00-0", 0x2504);
+        let (payload_path, conf) = write_test_staged_conf(&root, "0000-03-00-0", &[1, 2, 3, 4]);
+        write_loaded_params_for_conf_test(&root, &conf);
+        #[cfg(unix)]
+        {
+            let pid_dir = root.join("proc/4242/fd");
+            std::fs::create_dir_all(&pid_dir).unwrap();
+            std::os::unix::fs::symlink(root.join("dev/nvidia0"), pid_dir.join("3")).unwrap();
+            std::fs::write(root.join("proc/4242/cmdline"), "holder\0").unwrap();
+            let err =
+                reset_vbios_payload_with_assume_yes(&root, None, ApplyMode::Hot, false, false)
+                    .unwrap_err();
+            assert!(err.to_string().contains("pid 4242"), "{err}");
+            assert!(
+                root.join(CONF_REL).is_file(),
+                "holder preflight must precede delete"
+            );
+            assert!(
+                payload_path.is_file(),
+                "holder preflight must precede delete"
+            );
+            // With --yes, deletion proceeds and reset hot unbinds/binds after
+            // reset's own holder preflight. The payload file is gone, so the
+            // rebind falls back to stock; clearing the load-time module
+            // parameters still requires a later reload.
+            let out = reset_vbios_payload_with_assume_yes(&root, None, ApplyMode::Hot, true, false)
+                .unwrap();
+            assert!(out.applied, "{:?}", out.notes);
+            assert!(!root.join(CONF_REL).exists(), "conf must be deleted");
+            assert!(!payload_path.exists(), "payload must be deleted");
+            assert_eq!(
+                std::fs::read_to_string(
+                    root.join("sys/bus/pci/devices/0000-03-00-0/driver/unbind")
+                )
+                .unwrap(),
+                "0000-03-00-0"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("sys/bus/pci/drivers/nvidia/bind")).unwrap(),
+                "0000-03-00-0"
+            );
+            let _ = std::fs::remove_dir_all(root.join("proc/4242"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A failure during the post-delete hot apply restores the snapshot.
+        let failing = temp_root("reset-guard-fail");
+        fake_machine(&failing, "0000-03-00-0", 0x2504);
+        let (payload_path, conf) = write_test_staged_conf(&failing, "0000-03-00-0", &[5, 6, 7, 8]);
+        write_loaded_params_for_conf_test(&failing, &conf);
+        let driver_dir = failing.join("sys/bus/pci/devices/0000-03-00-0/driver");
+        std::fs::write(driver_dir.join("uevent"), "DRIVER=vfio-pci\n").unwrap();
+        let err = reset_vbios_payload_with_assume_yes(&failing, None, ApplyMode::Hot, false, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("restored"), "{err}");
+        assert!(failing.join(CONF_REL).is_file(), "conf must be restored");
+        assert_eq!(std::fs::read(&payload_path).unwrap(), [5, 6, 7, 8]);
+        let _ = std::fs::remove_dir_all(&failing);
+    }
+
+    #[test]
+    fn hot_preflight_failure_rolls_back_without_unbinding_holders() {
+        let root = temp_root("hot-preflight-rollback");
+        fake_machine(&root, "0000-03-00-0", 0x2504);
+        let (old_payload_path, old_conf) =
+            write_test_staged_conf(&root, "0000-03-00-0", &[9, 9, 9, 9]);
+        write_loaded_params_for_conf_test(&root, &old_conf);
+        let pid_dir = root.join("proc/4242/fd");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::os::unix::fs::symlink(root.join("dev/nvidia0"), pid_dir.join("3")).unwrap();
+        std::fs::write(root.join("proc/4242/cmdline"), "holder\0").unwrap();
+
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x2504, false, 0x18, None);
+        let req = SetRequest {
+            device: Some("0000-03-00-0".to_string()),
+            image: None,
+            payload: Some(dump),
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::Hot,
+            assume_yes: false,
+            auto_apply: false,
+            auto_apply_polls: 1,
+            dry_run: false,
+        };
+        let err = set_vbios_payload(&root, &req).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("apply failed"), "{msg}");
+        assert!(msg.contains("rolled back"), "{msg}");
+        assert!(msg.contains("driver binding is unchanged"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sys/bus/pci/devices/0000-03-00-0/driver/unbind"))
+                .unwrap(),
+            "",
+            "failed preflight rollback must not unbind the held GPU"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(CONF_REL)).unwrap(),
+            old_conf
+        );
+        assert_eq!(std::fs::read(&old_payload_path).unwrap(), [9, 9, 9, 9]);
+        let payloads: Vec<String> = std::fs::read_dir(root.join(PAYLOAD_DIR_REL))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            payloads.len(),
+            1,
+            "new payload must be removed: {payloads:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

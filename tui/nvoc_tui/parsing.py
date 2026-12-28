@@ -912,7 +912,9 @@ def build_vf_curves(
 # Each 488B private record carries optional EXT slots (+0x74+0x10*k pairs)
 # gated by the record's +0x2C/+0x40 extension markers. The slots pack the
 # curve domains that do NOT have their own main record block, ascending:
-#   Turing (only GPC as main records): 4 slots = XBAR/SYS/MSD/HOST.
+#   Turing (only GPC as main records): driver fabric relation is
+#   table_available=false, so GPC-only tables fail closed unattributed
+#   instead of fabricating XBAR/SYS/MSD/HOST labels.
 #   Ampere (XBAR promoted to its own #127..253 block): the gpc block is
 #   base-only and the XBAR block fills 3 slots = SYS/MSD/HOST.
 #   Ada (MSD promoted too): the XBAR block fills 2 slots = SYS/HOST —

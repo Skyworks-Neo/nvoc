@@ -1,0 +1,674 @@
+{
+  "captured": "2026-12-28 read-only nvoc-cli probes on Linux 620.70.10, RTX 2080 Ti TU102 (keys only; no values)",
+  "probes": {
+    "clock.get-private-legacy-pstates20-freq-domain-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "caps_editable",
+        "flags_raw",
+        "num_clocks",
+        "num_pstates",
+        "num_voltages",
+        "pstates",
+        "raw_len",
+        "source",
+        "stamp",
+        "stamp_fallback_used",
+        "stamp_note",
+        "stamp_requested",
+        "stamp_tier",
+        "stamp_tier_known"
+      ]
+    },
+    "clock.get-pstate-global-freq-offset": {
+      "conditional_fields": [],
+      "output_keys": [
+        "domain",
+        "offset_khz",
+        "offset_mhz",
+        "pstate"
+      ]
+    },
+    "clock.get-pstate-lock": {
+      "conditional_fields": [],
+      "output_keys": [
+        "lock_entries",
+        "locked_pstates",
+        "missing_domains",
+        "pstates",
+        "supported"
+      ]
+    },
+    "clock.get-subdomain-freq-ratio": {
+      "conditional_fields": [],
+      "output_keys": [
+        "control",
+        "relations"
+      ]
+    },
+    "info.get-gpu-list": {
+      "conditional_fields": [],
+      "output_keys": [
+        "backend_nvapi",
+        "backend_nvml",
+        "gpu_id",
+        "gpu_id_hex",
+        "index",
+        "name",
+        "pci_bus",
+        "uuid"
+      ]
+    },
+    "info.get-info": {
+      "conditional_fields": [
+        "pcie_lanes_source",
+        "compute_caps_reason",
+        "bar_info_error",
+        "nvapi_interface_version",
+        "nvapi_interface_version_source"
+      ],
+      "output_keys": [
+        "arch",
+        "bar_info",
+        "bar_info_native_error",
+        "bar_info_source",
+        "bar_info_supported",
+        "base_clocks",
+        "bios_version",
+        "boost_clocks",
+        "bus",
+        "codename",
+        "compute_capabilities",
+        "compute_capabilities_error",
+        "compute_capabilities_supported",
+        "compute_caps",
+        "compute_caps_counters",
+        "compute_caps_supported",
+        "connected_displays",
+        "connected_displays_error",
+        "connected_displays_supported",
+        "coolers",
+        "core_count",
+        "driver_model",
+        "ecc",
+        "ecc_status_supported",
+        "foundry",
+        "gpu_type",
+        "id",
+        "max_pcie_link_gen",
+        "memory",
+        "memory_error",
+        "memory_source",
+        "memory_supported",
+        "name",
+        "nvapi_interface_version_error",
+        "overvolt_limits",
+        "pcie_info",
+        "pcie_link_roles",
+        "pcie_link_width_sysfs",
+        "pcie_ltr",
+        "perf",
+        "physical_frame_buffer",
+        "power_limits",
+        "pstate_limits",
+        "ram_bank_count",
+        "ram_bus_width",
+        "ram_maker",
+        "ram_partition_count",
+        "ram_type",
+        "sensor_limits",
+        "sensors",
+        "shader_pipe_count",
+        "shader_sub_pipe_count",
+        "system_type",
+        "uuid",
+        "vfp_limits",
+        "virtual_frame_buffer"
+      ]
+    },
+    "info.get-rm-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "bus_width",
+        "device",
+        "l2_cache_size",
+        "num_tpc",
+        "ram_size_kb",
+        "ram_type",
+        "ram_vendor",
+        "rop",
+        "sm_count"
+      ]
+    },
+    "info.get-settings": {
+      "conditional_fields": [],
+      "output_keys": [
+        "coolers",
+        "overvolt",
+        "power_limits",
+        "pstate_deltas",
+        "pstates",
+        "sensor_limits",
+        "vfp",
+        "vfp_locks",
+        "voltage_boost"
+      ]
+    },
+    "info.get-status": {
+      "conditional_fields": [
+        "d_notifier"
+      ],
+      "output_keys": [
+        "all_clocks",
+        "all_clocks_detailed",
+        "clocks",
+        "coolers",
+        "current_fan_speed_level",
+        "current_thermal_level",
+        "d_notifier_note",
+        "d_notifier_supported",
+        "ecc",
+        "effective_clocks",
+        "fan_arbiter_control",
+        "fan_arbiter_status",
+        "memory",
+        "p0_voltage",
+        "pcie_lanes",
+        "pcie_link_gen",
+        "pcie_link_switch_error_info",
+        "pcie_link_width_sysfs",
+        "pcie_max_link_gen",
+        "pcie_replay_counter",
+        "pcie_rx_mibps",
+        "pcie_tx_mibps",
+        "perf",
+        "performance_decrease",
+        "performance_decrease_available",
+        "power",
+        "power_draw_w",
+        "power_limit_w",
+        "power_rails_sum_w",
+        "power_rails_w",
+        "pstate",
+        "sensors",
+        "tachometer",
+        "utilization",
+        "vfp_locks",
+        "voltage",
+        "voltage_domains",
+        "voltage_step",
+        "voltage_table"
+      ]
+    },
+    "info.get-throttle-reasons": {
+      "conditional_fields": [
+        "fallback_reason"
+      ],
+      "output_keys": [
+        "active_mask",
+        "active_mask_hex",
+        "reason_bit_limitation",
+        "reason_source",
+        "reasons",
+        "supported",
+        "unknown_active_bits",
+        "unknown_active_bits_hex",
+        "violation"
+      ]
+    },
+    "info.get-vbios-payload-status": {
+      "conditional_fields": [],
+      "output_keys": [
+        "conf_devices",
+        "conf_path",
+        "driver_version",
+        "gpus",
+        "installed_module_srcversion",
+        "kernel",
+        "loaded_module_srcversion",
+        "loaded_params_match_conf",
+        "loaded_patched_module",
+        "module_path",
+        "notes",
+        "override_log",
+        "patched_module",
+        "payloads",
+        "power_summary",
+        "power_summary_source",
+        "sha_mismatches",
+        "stale_payloads"
+      ]
+    },
+    "meta.doctor": {
+      "conditional_fields": [],
+      "output_keys": [
+        "all_expected_resolved",
+        "all_resolved",
+        "all_resolved_note",
+        "baseline_status",
+        "build_branch",
+        "compat_ok",
+        "driver_version",
+        "entries",
+        "exit_basis",
+        "expected_missing",
+        "interface_version",
+        "interface_version_source",
+        "interface_version_warning",
+        "load_error",
+        "matrix",
+        "matrix_baseline",
+        "matrix_drift",
+        "matrix_summary",
+        "missing",
+        "platform"
+      ]
+    },
+    "perf.get-autoboost-status": {
+      "conditional_fields": [
+        "enabled",
+        "default_enabled"
+      ],
+      "output_keys": [
+        "reason",
+        "supported"
+      ]
+    },
+    "perf.get-autoboost-support": {
+      "conditional_fields": [
+        "api",
+        "restricted"
+      ],
+      "output_keys": [
+        "reason",
+        "supported"
+      ]
+    },
+    "perf.get-boost-locks": {
+      "conditional_fields": [
+        "status_code",
+        "status_name",
+        "last_error"
+      ],
+      "output_keys": [
+        "entries",
+        "hint",
+        "supported"
+      ]
+    },
+    "perf.get-perf-policies": {
+      "conditional_fields": [],
+      "output_keys": [
+        "active",
+        "active_note",
+        "active_raw",
+        "decrease_reasons",
+        "decrease_reasons_available",
+        "limit_flags",
+        "limit_flags_raw",
+        "limits_note",
+        "policy_timers_ns",
+        "supported",
+        "supported_raw",
+        "timer_ns"
+      ]
+    },
+    "perf.get-pmgr-arbiter": {
+      "conditional_fields": [
+        "values"
+      ],
+      "output_keys": [
+        "last_error",
+        "status_code",
+        "status_name",
+        "supported"
+      ]
+    },
+    "perf.profile-list": {
+      "conditional_fields": [],
+      "output_keys": [
+        "active",
+        "backup_last_error",
+        "backup_last_loadable",
+        "backup_last_present",
+        "listable_profiles",
+        "slots",
+        "stock_error",
+        "stock_loadable",
+        "stock_present",
+        "store",
+        "uuid",
+        "warnings"
+      ]
+    },
+    "power.get-dnotifier": {
+      "conditional_fields": [],
+      "output_keys": [
+        "active",
+        "levels",
+        "reason",
+        "supported"
+      ]
+    },
+    "power.get-power-ceiling": {
+      "conditional_fields": [
+        "ceiling_note"
+      ],
+      "output_keys": [
+        "ceiling_watt",
+        "default_watt",
+        "dnotify_watt",
+        "policy_identity",
+        "policy_index",
+        "policy_index_known",
+        "policy_index_source",
+        "raw_row_offset",
+        "requested_watt",
+        "row_default_watt",
+        "row_is_current_like",
+        "row_is_unbounded_sentinel",
+        "row_max_is_sentinel",
+        "unbounded"
+      ]
+    },
+    "power.get-power-command": {
+      "conditional_fields": [],
+      "output_keys": [
+        "channel",
+        "command",
+        "command_raw",
+        "unset",
+        "value",
+        "value_W",
+        "value_mW"
+      ]
+    },
+    "power.get-power-control": {
+      "conditional_fields": [],
+      "output_keys": [
+        "class",
+        "class_note",
+        "filtered_phantom_channels",
+        "hint",
+        "lane_writable",
+        "mirror_only",
+        "rows",
+        "rows_emitted",
+        "rows_total"
+      ]
+    },
+    "power.get-power-mode": {
+      "conditional_fields": [],
+      "output_keys": [
+        "active",
+        "max_mode_idx",
+        "mode_mask",
+        "supported"
+      ]
+    },
+    "power.get-power-rails": {
+      "conditional_fields": [
+        "reason",
+        "power_rails_sum_mismatch",
+        "power_rails_sum_note",
+        "power_rails_sum_low_draw_note"
+      ],
+      "output_keys": [
+        "power_draw_w",
+        "power_limit_w",
+        "power_rails_confidence_legend",
+        "power_rails_detail",
+        "power_rails_sum_w",
+        "power_rails_w",
+        "supported"
+      ]
+    },
+    "power.get-public-power-limit": {
+      "conditional_fields": [
+        "public_tdp_percent_note",
+        "tgp_range_note",
+        "tgp_range_error"
+      ],
+      "output_keys": [
+        "default_tdp_percent",
+        "max_tdp_percent",
+        "min_tdp_percent",
+        "public_tdp_percent_supported",
+        "tgp_range"
+      ]
+    },
+    "power.get-pwr-cur-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "control",
+        "msvdd_ocp",
+        "nvvdd_ocp",
+        "policies",
+        "resolved_tgp_row",
+        "tgp_range"
+      ]
+    },
+    "power.get-rated-tdp": {
+      "conditional_fields": [],
+      "output_keys": [
+        "control_mode",
+        "info_capabilities",
+        "status_raw"
+      ]
+    },
+    "thermal-fan.fan-info-nvml": {
+      "conditional_fields": [],
+      "output_keys": [
+        "count",
+        "current_percent",
+        "max_percent",
+        "min_percent"
+      ]
+    },
+    "thermal-fan.get-fan-curve": {
+      "conditional_fields": [],
+      "output_keys": [
+        "curves",
+        "last_error",
+        "layout",
+        "legacy_policy_ids",
+        "reason",
+        "supported"
+      ]
+    },
+    "thermal-fan.get-fan-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "coolers",
+        "count",
+        "percent_semantics"
+      ]
+    },
+    "thermal-fan.get-legacy-fan-policy": {
+      "conditional_fields": [],
+      "output_keys": [
+        "entries",
+        "layout",
+        "raw",
+        "reason",
+        "supported"
+      ]
+    },
+    "thermal-fan.get-public-temp-limit": {
+      "conditional_fields": [],
+      "output_keys": [
+        "curve",
+        "default_temp_c",
+        "max_temp_c",
+        "min_temp_c",
+        "reason",
+        "source",
+        "supported"
+      ]
+    },
+    "thermal-fan.get-temp-sim": {
+      "conditional_fields": [],
+      "output_keys": [
+        "last_error",
+        "supported"
+      ]
+    },
+    "thermal-fan.get-thermal-channels": {
+      "conditional_fields": [],
+      "output_keys": [
+        "channel_mask",
+        "channels",
+        "inputs",
+        "primary",
+        "register_views",
+        "status_supported"
+      ]
+    },
+    "vfp.freq-domain-status-domain0": {
+      "conditional_fields": [
+        "reason"
+      ],
+      "output_keys": [
+        "domain",
+        "domain_bit",
+        "freq_khz",
+        "freq_mhz",
+        "mem_scale_divisor",
+        "source",
+        "supported"
+      ]
+    },
+    "vfp.get-private-freq-domain-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "controllable_mask",
+        "entries"
+      ]
+    },
+    "vfp.get-private-freq-domain-status": {
+      "conditional_fields": [
+        "freq_ranges_note"
+      ],
+      "output_keys": [
+        "freq_ranges",
+        "freqs",
+        "reason",
+        "skipped_unreadable",
+        "source",
+        "supported"
+      ]
+    },
+    "vfp.get-private-vftable": {
+      "conditional_fields": [],
+      "output_keys": [
+        "available_domains",
+        "bank",
+        "domain",
+        "domain_note",
+        "fabric_relations",
+        "infer_missing_field",
+        "masks",
+        "points",
+        "segments"
+      ]
+    },
+    "vfp.get-public-vftable": {
+      "conditional_fields": [],
+      "output_keys": [
+        "domain",
+        "indexed",
+        "infer_missing_field",
+        "missing_domains",
+        "points",
+        "segments"
+      ]
+    },
+    "vfp.private-vftable-sys": {
+      "conditional_fields": [],
+      "output_keys": [
+        "available_domains",
+        "bank",
+        "domain",
+        "domain_note",
+        "fabric_relations",
+        "infer_missing_field",
+        "masks",
+        "points",
+        "segments"
+      ]
+    },
+    "voltage.get-core-voltage-control": {
+      "conditional_fields": [],
+      "output_keys": [
+        "note",
+        "value_raw"
+      ]
+    },
+    "voltage.get-legacy-gpc-rail-overvolt-limit": {
+      "conditional_fields": [
+        "voltage_domain",
+        "editable",
+        "voltage_uv",
+        "delta_uv",
+        "min_delta_uv",
+        "max_delta_uv"
+      ],
+      "output_keys": [
+        "pstate",
+        "reason",
+        "supported"
+      ]
+    },
+    "voltage.get-legacy-gpc-rail-volt-range": {
+      "conditional_fields": [],
+      "output_keys": [
+        "ranges",
+        "reason",
+        "supported"
+      ]
+    },
+    "voltage.get-lock-status": {
+      "conditional_fields": [],
+      "output_keys": [
+        "active",
+        "entries"
+      ]
+    },
+    "voltage.get-public-gpc-rail-volt-boost": {
+      "conditional_fields": [],
+      "output_keys": [
+        "voltage_boost_percent"
+      ]
+    },
+    "voltage.get-vfe-tables": {
+      "conditional_fields": [],
+      "output_keys": [
+        "equ_control",
+        "equ_control_error",
+        "equ_info",
+        "equ_info_error",
+        "failed_tables",
+        "meta",
+        "note",
+        "partial",
+        "var_control",
+        "var_control_error",
+        "var_info",
+        "var_info_error"
+      ]
+    },
+    "voltage.get-volt-rail-info": {
+      "conditional_fields": [],
+      "output_keys": [
+        "control",
+        "descriptor_type_note",
+        "p0_rails",
+        "rail_descriptors",
+        "rail_mask",
+        "status",
+        "vrm_devices"
+      ]
+    }
+  },
+  "schema": "nvoc.audit-probe-shapes/v1"
+}

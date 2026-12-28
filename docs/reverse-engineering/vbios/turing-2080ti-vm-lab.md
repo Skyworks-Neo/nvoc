@@ -16,11 +16,17 @@ payload）· 关联：[`linux-vbios-runtime-override-eval.md`](linux-vbios-runti
    与 modprobe 参数超 1024 字节。
 3. **512 KiB 是 GSP 接收端的 warning 基线**（Turing `gsp_tu10x.bin` 静态分析
    + loader Ampere/Ada 容量审计），不是 host 限制：内核侧
-   `_kgspVbiosOverridePrepare` 接受 `0x200..=4 MiB`，只要求恰一张 checksum
-   合法的 legacy 镜像、PCI ID 匹配、`actualSize == RmLinuxVbiosOverrideSize`。
-4. **Turing 没有 EFI relocation 路径**：Turing bank 的形态是 legacy 后直接
-   接 E0，`try_relocate` 找不到 legacy 末尾的 EFI 会静默返回 false。超 512 KiB
-   的 Turing payload 只会得到 warning，没有进一步 shrink 手段。
+   `_kgspVbiosOverridePrepare` 接受 `0x200..=4 MiB`，并先做芯片白名单
+   （TU102/TU104/TU106/TU116/TU117、GA100/102/103/104/106/107、
+   AD102/103/104/106/107、GB202/203/205/206/207；其它芯片报
+   `NV_ERR_NOT_SUPPORTED`），只要求恰一张 checksum 合法的 legacy 镜像、
+   PCI ID 匹配、`actualSize == RmLinuxVbiosOverrideSize`。
+4. **relocation 仅在超 512 KiB 时按几何形态触发**：2080 Ti 候选链本身是
+   legacy(0x28600) → EFI(0x37200) → E0…，不是“链里没有 EFI”。由于
+   first-bank cut 后 `sent = 331,264 B ≤ 512 KiB`，`try_relocate` 不触发；
+   只有 `sent > 524,288` 且 legacy 末尾接 EFI、其后有连续 E0 run 时才会
+   丢弃 EFI 并拼接 E0（见 `vbios/src/payload.rs` `try_relocate`）。超限且
+   几何不匹配时只出 warning，没有进一步 shrink 手段。
 5. **Turing 单 bank 参考 250–355 KB**（eval §1/§9.6）。2080 Ti 完整 flash
    dump 约 1 MB；若为双 bank，first-bank 裁切后 `sent` 可能接近 500 KB——
    离 512 KiB 线很近，**必须用 P3 实测，不能外推**。
@@ -39,10 +45,11 @@ payload）· 关联：[`linux-vbios-runtime-override-eval.md`](linux-vbios-runti
    # nvoc vBIOS override - managed by nvoc-cli (set-vbios-payload / reset-vbios-payload)
    options nvidia NVreg_RegistryDwordsPerDevice="pci=<bdf>;RmLinuxVbiosOverride=2;RmLinuxVbiosOverrideSize=<size>" NVreg_RegistryBinaryFilePerDevice="pci=<bdf>;RmLinuxVbiosOverrideImage=nvoc/<bdf>-<sha16>.bin"
    ```
-9. **判据行**（内核补丁打印，`dmesg`/`journalctl -k`）：
+9. **判据行**（内核补丁用 `portDbgPrintf` 打印，release build 也可见；
+   `sudo dmesg` / `sudo journalctl -k`；`stage` 指出拒绝阶段）：
    ```
-   vbios_override: GPU %04x:%02x:%02x selected: %u bytes from offset 0x%x staged for GSP
-   vbios_override: GPU %04x:%02x:%02x rejected override (0x%x); using stock VBIOS
+   NVRM: vbios_override: GPU %04x:%02x:%02x selected: %u bytes from offset 0x%x staged for GSP
+   NVRM: vbios_override: GPU %04x:%02x:%02x rejected override at %s (0x%x); using stock VBIOS
    ```
    GSP 固件侧的拒收是**静默**的（回落 stock），只能靠行为验证（功耗/温度）。
 
@@ -52,7 +59,7 @@ payload）· 关联：[`linux-vbios-runtime-override-eval.md`](linux-vbios-runti
 
 | P3 结果（`sent = payload_size - legacy_offset`） | 这台 VM 的定位 |
 |---|---|
-| `≤ 524,288` | **完整成功路径实验台**：模块补丁 → payload → host Prepare → GSP 接受 → 功耗行为 → 热换 → reset。也是 B′ 车道的首个 Turing 实证 |
+| `≤ 524,288` | **完整成功路径实验台**：模块补丁 → payload → host Prepare → GSP 接受 → 功耗行为 → reset/reload 往返。也是 B′ 车道的首个 Turing 实证 |
 | `> 524,288` | **边界实验台**：host 会 stage，GSP 可能静默回落（或硬拒）——这正是 Turing 512 KiB 静态分析的实证。成功路径转 A6000/3090 |
 
 无论哪种，下面这些都能完整验证：锚点补丁器在该内核版本上的命中与编译、
@@ -125,7 +132,7 @@ conf/registry 管道、host Prepare 门、GSP 接受/回落、hot/reload/reset�
 - 判据：
   ```sh
   nvidia-smi
-  dmesg | grep -i gsp
+  sudo dmesg | grep -i gsp
   cat /proc/driver/nvidia/params | grep -i EnableGpuFirmware   # 期望 1
   ls /lib/firmware/nvidia/620.70.06/gsp_tu10x.bin              # Turing GSP 固件
   modinfo -F license nvidia                                    # Dual MIT/GPL = open
@@ -174,9 +181,9 @@ nvidia-smi -q -d POWER,TEMPERATURE,CLOCK,PERFORMANCE
 nvidia-smi --query-gpu=power.min_limit,power.max_limit,power.limit,power.default_limit \
   --format=csv,noheader
 
-# override 日志（每次写后必看）
-journalctl -k -b --no-pager | grep -E 'vbios_override|rejected override'
-dmesg | grep -E 'vbios_override|rejected override'
+# override 日志（每次写后必看；dmesg_restrict=1 时需 sudo）
+sudo journalctl -k -b --no-pager | grep -E 'vbios_override|rejected override'
+sudo dmesg | grep -E 'vbios_override|rejected override'
 
 # 状态对账
 nvoc-cli get-vbios-payload-status            # 需要驱动已加载
@@ -273,12 +280,13 @@ sudo nvoc-cli get-vbios-payload-status
 ```sh
 sudo nvoc-cli set-vbios-payload --image /root/tu102-stock.rom \
   --power-max-w $TARGET --mode reload --yes --auto-apply
-journalctl -k -b --no-pager | grep -E 'vbios_override|rejected override' | tail -20
+sudo journalctl -k -b --no-pager | grep -E 'vbios_override|rejected override' | tail -20
 ```
 判据：
-- `selected: ... staged for GSP` 出现；
-- 没有 `rejected override`（有 = host Prepare 门失败：校验和/PCI ID/多 legacy/
-  size 不匹配）；
+- `selected: ... staged for GSP` 出现（需要已重编安装的 H1/M4 补丁模块；
+  旧模块在 release build 下不会打印 selected）；
+- 没有 `rejected override`（有 = host Prepare 门失败：芯片白名单/校验和/
+  PCI ID/多 legacy/size 不匹配，`at %s` 给出阶段）；
 - driver 起来（auto-apply 轮询成功；失败会回滚本次 conf+payload）。
 处置：rejected → 看 P3 notes 与 conf size；driver 不回 → 走第 7 节恢复阶梯。
 
@@ -300,31 +308,42 @@ nvidia-smi --query-gpu=power.min_limit,power.max_limit,power.limit,power.default
   接受了 override。若日志说 selected 但行为仍是 stock → GSP 侧拒收/回落，
   记入台账（这正是 N0 的信号形态）。
 
-### E5 — 热换（同字节数）
+### E5 — 热换（受限于模块参数）
+
+`NVreg_RegistryDwordsPerDevice` / `NVreg_RegistryBinaryFilePerDevice` 只在
+模块加载时读取；payload 文件名是内容寻址的 `<bdf>-<sha16>.bin`。因此不同
+内容/尺寸的新 payload 不能靠 unbind/bind 热换：
 
 ```sh
-stat -c '%n %s' /lib/firmware/nvidia/nvoc/*.bin     # 记下 size
+# --mode hot 会先比较 loaded 模块参数与计划 conf、并检查 payload 文件尺寸；
+# 不匹配会直接拒绝并提示改用 --mode reload。
 sudo nvoc-cli set-vbios-payload --image /root/tu102-hot.rom \
   --power-max-w $((STOCK-20)) --mode hot --yes --auto-apply
 ```
-判据：`hot apply: unbind ... → bind ...`；新 payload 的 size 与旧一致（size
-变了必须 `--mode reload`，因为 `RmLinuxVbiosOverrideSize` 是模块参数）；
-新值在 `power.max_limit`/负载行为上可见。
-注意：热换会杀该卡上的会话；确保没有跑负载。
+
+只有 loaded 参数已经指向**同一文件名 + 同一 size** 且文件在位时 hot 才会
+通过 preflight；改变 payload 内容必须用 `--mode reload`（预检占用者、
+patched marker/version/vermagic 后重载）。不要再按“任意同字节数覆盖即可
+热换”操作。注意：hot 仍会杀该卡上的会话；确保没有跑负载。
 
 ### E6 — 回退
 
 ```sh
 sudo nvoc-cli reset-vbios-payload --mode reload
 nvidia-smi --query-gpu=power.max_limit --format=csv,noheader   # 回 stock
-journalctl -k -b --no-pager | grep vbios_override | tail -5
+sudo journalctl -k -b --no-pager | grep vbios_override | tail -5
 ```
 判据：conf 删除、payload 删除、stock 值回来、日志无新 selected 行。
+`reset-vbios-payload` 会先做 reload 占用者/模块预检；非本车道生成的
+foreign conf 会被拒绝。apply 失败时自动还原删除前的 conf/payload 快照。
+`--mode hot` 在 `--yes` 下允许带占用者执行，删除文件后 unbind/bind 使
+rebind 回落 stock；但 load-time 模块参数仍指向旧文件，彻底清除
+`RmLinuxVbiosOverride*` 仍需下一次 reload/reboot。
 
 ### E7 — 稳定性
 
 override 生效下 30–60 min 持续负载；每 5 min 记录 power/temp/clock；结束查
-`dmesg | grep -i xid`、`journalctl -k -b | grep -i 'NVRM\\|Xid'`。无 Xid、
+`sudo dmesg | grep -i xid`、`sudo journalctl -k -b | grep -i 'NVRM\\|Xid'`。无 Xid、
 温度在卡的安全范围、功耗封顶稳定 → 通过。
 
 ### N0 — 超 512 KiB 边界实验（P3 命中 `> 524288` 时必做）
@@ -350,9 +369,9 @@ b[0x120] ^= 0xFF          # 示例偏移；按实际 legacy_offset 调整
 open(p,'wb').write(b)
 PY
 sudo nvoc-cli set-vbios-payload --payload /root/bad.bin --mode reload --yes
-journalctl -k -b --no-pager | grep -E 'rejected override|vbios_override' | tail
+sudo journalctl -k -b --no-pager | grep -E 'rejected override|vbios_override' | tail
 ```
-判据：`rejected override (0x...)`，driver 正常，stock 生效。恢复：重跑 E2/E3
+判据：`rejected override at <stage> (0x...)`，driver 正常，stock 生效。恢复：重跑 E2/E3
 或 reset。
 
 ### N2 — kill switch（GRUB）
@@ -441,16 +460,17 @@ sudo nvoc-cli reset-vbios-payload --mode reload   # 或手动 rmmod/modprobe
 
 ## 10. 坑与已知问题
 
-1. **`build-vbios-module --dry-run` 会改源树**（补丁在 dry-run 分支之前执行，
-   只跳过 make/install/reload）。预演用副本。
+1. **`build-vbios-module --dry-run` 不碰源树**：只打印计划与
+   `already_patched`，不应用补丁、不写文件。
 2. **`--payload` + patch 参数**：预构建分支优先，patch 参数被静默忽略。
 3. **`--image` 单独使用**：没有 patch 参数、没有 `--payload` 时报
    `nothing to do`；至少给一个 patch 选项（本手册用 `--power-max-w`）。
 4. **`get-vbios-payload-status` 需要驱动已加载**；driver 起不来时先走 L1/L2。
-5. **auto-apply 只检查 `/proc/driver/nvidia/gpus/<bdf>` 存在性**，不检查
-   nvidia-smi 健康；成功后仍要 E4。
+5. **auto-apply 现在要求新日志行 + nvidia-smi 探活**：apply 出错或探活失败
+   会回滚本次 conf/payload；即使探活成功，GSP 静默回落仍需 E4 行为验证。
 6. **GSP 侧拒收是静默的**；`selected` 只证明 host 接受，不证明 GSP 接受。
-7. **热换同字节数**：size 变了必须 reload（模块参数）。
+7. **热换限制**：`--mode hot` 预检 loaded 模块参数、conf 与 payload 文件名/
+   尺寸；内容寻址下改变 payload 内容通常必须 `--mode reload`（见 E5）。
 8. **`--factory-clock`/`--factory-offset` 的单位**是 MHz（本轮已修复 Linux
    解析；修复前会把 MHz 当 kHz，差 1000×）。
 9. **二手卡**：先确认 flash 里不是矿卡/魔改 BIOS；以实测 dump 为基线。
@@ -492,21 +512,31 @@ programmer dump 可补齐：
 - **2026-12-27 非破坏性预置（未 reload）**：
   - 源码工作副本 `/home/dolphin/ogm-620.70.10-vbios`（从
     `/usr/src/nvidia-620.70.10` 复制）已应用 10 处补丁（4 个文件），
-    `make modules` 产出 5 个 `.ko`；`nvidia.ko` 41 MB，SHA256
-    `005ecb2beedfceb0a240199296d3dab560b9f3c9fb1adbccc0c276538a545300`，
+    `make modules` 产出 5 个 `.ko`；最新（H1 `portDbgPrintf` + M4 芯片白名单）
+    `nvidia.ko` 41 MB，SHA256
+    `a24eb8c9b24af72d368233b6a3c2859404a4bfc4af20c049410f7f2ba2e9e16f`，
     vermagic `6.12.122+deb13-cloud-amd64 SMP preempt mod_unload modversions`，
-    `modinfo -F vbios_override_per_gpu` = 1。
+    `modinfo -F vbios_override_per_gpu` = 1。（此前无芯片白名单版本 SHA256
+    `005ecb2beedfceb0a240199296d3dab560b9f3c9fb1adbccc0c276538a545300`。）
   - 5 个模块已装到 `/usr/lib/modules/6.12.122+deb13-cloud-amd64/updates/vbios-override/`
-    并 `depmod -a`；未执行 `--reload` / rmmod / modprobe。当前运行中的
-    nvidia 仍是 stock（`/sys/module/nvidia/srcversion` =
+    并 `depmod -a`；未执行 `--reload` / rmmod / modprobe / unbind / bind。
+    当前运行中的 nvidia 仍是 stock（`/sys/module/nvidia/srcversion` =
     `B34D2F0D7F516B8BB1728C1`；磁盘 patched = `ED2DBF0E96D1BC92B5399E9`），
-    且 1 个进程 `llama-server` PID 1577 占用 GPU（~1802 MiB）。
+    loaded 模块参数不存在（`RmLinuxVbiosOverride*` 仅在新模块加载后出现）。
+    reload/hot 前必须处理的已知占用者包括 `llama-server` PID 1577（~1802 MiB）、
+    `nvidia-persistenced` PID 1574 与 `btop` PID 97614（均持有 `/dev/nvidia*`）；
+    实际执行前用 `get-vbios-payload-status` / `/proc/*/fd` 重新扫描。
   - 已用 `set-vbios-payload --image <候选> --power-max-w 320 --mode none`
     预置 payload/conf（**stock 等价、无字节改动**）：payload
     `/lib/firmware/nvidia/nvoc/0000:01:00.0-1466816dd35ae256.bin`（496,640 B，
     SHA256 `1466816dd35ae256...` = 候选 `[0:0x79400]`），conf
     `/etc/modprobe.d/nvoc-vbios.conf`（在下次 nvidia 加载时生效）。
   - `get-vbios-payload-status` 现在会提示 installed srcversion 与 loaded
-    不同、需要 reload；kernel log 尚无 `vbios_override` 行。真正上卡仍待
-    用户批准后 reload / hot-apply（见
-    `linux-vbios-runtime-override-eval.md`）。
+    不同、需要 reload，并校验 loaded 参数是否匹配 conf；kernel log 尚无
+    `vbios_override` 行（loaded 仍是 stock 模块，且 H1/M4 补丁模块尚未加载）。
+    真正上卡仍待用户批准后 reload（`--mode hot` 会因 loaded 参数不匹配被
+    拒绝）；见 `linux-vbios-runtime-override-eval.md`。
+  - 2026-12-28：已把 M4 芯片白名单模块重编安装到
+    `updates/vbios-override/`（SHA256 见上）并 `depmod -a`，运行中驱动保持
+    stock、未重载/重启；备份在
+    `/home/dolphin/nvoc-vbios-backup-20261227/current/modules/candidate-m4/`。

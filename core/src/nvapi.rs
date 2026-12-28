@@ -1032,54 +1032,100 @@ fn is_turing_gpu_type(t: GpuType) -> bool {
     )
 }
 
-/// Fill `point.default_frequency` when the driver left it 0: from the
-/// private table when it supplies a source for this index, else the generic
-/// `current − delta` fallback. A private entry of 0 kHz is not a source.
+/// Fill `point.default_frequency` when the driver left it 0.
+///
+/// Pascal/Turing entries are explicit-error scopes: the private table must
+/// supply every missing default, because generic `current − delta` would
+/// fabricate stock == current. `None` keeps the generic fallback for modern
+/// drivers whose public VFP curve carries usable deltas.
 fn infer_missing_vfp_default(
     point: &mut ::nvapi::hi::VfPoint,
     index: usize,
     defaults: Option<&PrivateVfpDefaults>,
-) {
+) -> Result<(), Error> {
     if point.default_frequency.0 != 0 {
-        return;
+        return Ok(());
     }
     let idx = u16::try_from(index).ok();
-    let private_khz = match defaults {
+    match defaults {
         Some(PrivateVfpDefaults::PascalFixed(map)) => {
-            idx.and_then(|i| map.get(&i)).map(|&(def_mhz, mode, raw)| {
-                // Pascal 2× axis: mode-0 value is 2× the real kHz → real
-                // offset kHz = raw / 2. Mode-1 (raw f-offset control) has no
-                // Pascal calibration — keep the private default as-is rather
-                // than applying the Ada g(def) prior to the wrong axis.
-                let offset_khz = if mode == 0 { raw / 2 } else { 0 };
-                (def_mhz as i64 * 1000 - offset_khz as i64).max(0) as u32
-            })
+            let &(def_mhz, mode, raw) = idx
+                .and_then(|i| map.get(&i))
+                .filter(|&&(def_mhz, _, _)| def_mhz > 0)
+                .ok_or_else(|| {
+                    Error::Custom(format!(
+                        "private V/F stock default missing for Pascal point {index}"
+                    ))
+                })?;
+            // Pascal 2× axis: mode-0 value is 2× the real kHz → real
+            // offset kHz = raw / 2. Mode-1 (raw f-offset control) has no
+            // Pascal calibration — keep the private default as-is rather
+            // than applying the Ada g(def) prior to the wrong axis.
+            let offset_khz = if mode == 0 { raw / 2 } else { 0 };
+            point.default_frequency =
+                Kilohertz((def_mhz as i64 * 1000 - offset_khz as i64).max(0) as u32);
         }
-        Some(PrivateVfpDefaults::TuringStock(map)) => idx
-            .and_then(|i| map.get(&i))
-            .map(|&mhz| mhz.saturating_mul(1000)),
-        None => None,
-    };
-    point.default_frequency = match private_khz {
-        Some(khz) => Kilohertz(khz),
+        Some(PrivateVfpDefaults::TuringStock(map)) => {
+            let mhz = idx.and_then(|i| map.get(&i)).ok_or_else(|| {
+                Error::Custom(format!(
+                    "private V/F stock default missing for Turing point {index}"
+                ))
+            })?;
+            point.default_frequency = Kilohertz(mhz.saturating_mul(1000));
+        }
         None => {
             let base = point.frequency.0 as i64 - point.delta.0 as i64;
-            Kilohertz(base.max(0) as u32)
+            point.default_frequency = Kilohertz(base.max(0) as u32);
         }
-    };
+    }
+    Ok(())
 }
 
 /// Turing stock-default map (absolute point index → `freq_default_mhz`)
 /// from the private V/F table: keep every positively-reported default,
-/// deduplicated by index. An empty map means no usable defaults (the caller
-/// refuses rather than fabricating). Pure so the 2080 Ti fixture test drives
-/// the production collection path.
+/// deduplicated by index. Pure so the 2080 Ti fixture test drives the
+/// production collection path.
 fn turing_stock_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> HashMap<u16, u32> {
     pts.points
         .iter()
         .filter(|p| p.freq_default_mhz > 0)
         .map(|p| (p.index, p.freq_default_mhz))
         .collect()
+}
+
+/// Build the Turing private-default scope; an empty/zero-default private
+/// table is an explicit inference failure, not a reason to fabricate stock
+/// defaults from current−delta.
+fn turing_private_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> Result<PrivateVfpDefaults, Error> {
+    let map = turing_stock_defaults(pts);
+    if map.is_empty() {
+        return Err(Error::Custom(
+            "private V/F table for Turing has no positive stock defaults".into(),
+        ));
+    }
+    Ok(PrivateVfpDefaults::TuringStock(map))
+}
+
+/// Build the Pascal private-default scope; reject an empty or all-zero
+/// default table so Pascal cannot silently fabricate defaults either.
+fn pascal_private_defaults(
+    pts: &::nvapi::ClkVfPointsPrivate,
+    ctrl: &::nvapi::ClkVfControlPrivate,
+) -> Result<PrivateVfpDefaults, Error> {
+    let mut map: HashMap<u16, (u32, u32, u32)> = HashMap::new();
+    for p in &ctrl.points {
+        map.insert(p.index, (0, p.mode, p.value));
+    }
+    for p in &pts.points {
+        let e = map.entry(p.index).or_insert((p.freq_default_mhz, 0, 0));
+        e.0 = p.freq_default_mhz;
+    }
+    if !map.values().any(|(def_mhz, _, _)| *def_mhz > 0) {
+        return Err(Error::Custom(
+            "private V/F table for Pascal has no positive stock defaults".into(),
+        ));
+    }
+    Ok(PrivateVfpDefaults::PascalFixed(map))
 }
 
 pub fn query_domain_vf_points_indexed(
@@ -1127,17 +1173,7 @@ pub fn query_domain_vf_points_indexed(
                     gpu.inner().clk_vf_points_private(),
                     gpu.inner().clk_vf_control_private(),
                 ) {
-                    (Ok(pts), Ok(ctrl)) => {
-                        let mut map: HashMap<u16, (u32, u32, u32)> = HashMap::new();
-                        for p in &ctrl.points {
-                            map.insert(p.index, (0, p.mode, p.value));
-                        }
-                        for p in &pts.points {
-                            let e = map.entry(p.index).or_insert((p.freq_default_mhz, 0, 0));
-                            e.0 = p.freq_default_mhz;
-                        }
-                        Some(PrivateVfpDefaults::PascalFixed(map))
-                    }
+                    (Ok(pts), Ok(ctrl)) => Some(pascal_private_defaults(&pts, &ctrl)?),
                     _ => {
                         return Err(Error::Custom(
                             "private V/F table unavailable for Pascal default inference".into(),
@@ -1146,10 +1182,7 @@ pub fn query_domain_vf_points_indexed(
                 }
             }
             Some(t) if is_turing_gpu_type(t) => match gpu.inner().clk_vf_points_private() {
-                Ok(pts) => {
-                    let map = turing_stock_defaults(&pts);
-                    (!map.is_empty()).then_some(PrivateVfpDefaults::TuringStock(map))
-                }
+                Ok(pts) => Some(turing_private_defaults(&pts)?),
                 // Same fabrication hazard as Pascal: Turing's public table
                 // copies the running curve into point_overclocked, so the
                 // generic inference would fabricate default == current
@@ -1187,7 +1220,7 @@ pub fn query_domain_vf_points_indexed(
                     delta,
                 };
                 if infer_missing_default {
-                    infer_missing_vfp_default(&mut point, i, private_defaults.as_ref());
+                    infer_missing_vfp_default(&mut point, i, private_defaults.as_ref())?;
                 }
                 result.push((i, point));
             }
@@ -1595,7 +1628,10 @@ pub fn set_legacy_clocks_nvapi(gpu: &Gpu, core_mhz: u32, mem_mhz: u32) -> Result
 
 #[cfg(test)]
 mod vfp_default_inference_tests {
-    use super::{PrivateVfpDefaults, infer_missing_vfp_default, is_turing_gpu_type};
+    use super::{
+        PrivateVfpDefaults, infer_missing_vfp_default, is_turing_gpu_type, pascal_private_defaults,
+        turing_private_defaults, turing_stock_defaults,
+    };
     use ::nvapi::hi::{Kilohertz, KilohertzDelta, Microvolts, VfPoint, VfPointType};
     use std::collections::HashMap;
 
@@ -1672,7 +1708,7 @@ mod vfp_default_inference_tests {
                 delta: KilohertzDelta(delta_khz as i32),
                 default_frequency: Kilohertz(public_default),
             };
-            infer_missing_vfp_default(&mut point, index, Some(&defaults));
+            infer_missing_vfp_default(&mut point, index, Some(&defaults)).unwrap();
             // Inference must never move the configured/current frequency.
             assert_eq!(point.frequency.0, freq_khz);
             match domain {
@@ -1704,7 +1740,7 @@ mod vfp_default_inference_tests {
     }
 
     #[test]
-    fn missing_private_entry_falls_back_to_current_minus_delta() {
+    fn missing_private_entry_is_refused_and_present_default_kept() {
         let defaults = PrivateVfpDefaults::TuringStock(HashMap::new());
         let mut point = VfPoint {
             point_type: VfPointType::Prog,
@@ -1713,13 +1749,32 @@ mod vfp_default_inference_tests {
             delta: KilohertzDelta(-50_000),
             default_frequency: Kilohertz(0),
         };
-        infer_missing_vfp_default(&mut point, 3, Some(&defaults));
-        assert_eq!(point.default_frequency.0, 1_850_000);
-        // A present default is never overwritten.
-        let mut present = point;
+        // A partial/missing Turing private row must fail explicitly instead
+        // of fabricating current − delta (65 MHz bias on the live 2080 Ti).
+        let err = infer_missing_vfp_default(&mut point, 3, Some(&defaults)).unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+        assert_eq!(point.default_frequency.0, 0);
+        // A present default is never overwritten, even if the map is empty.
+        let mut present = point.clone();
         present.default_frequency = Kilohertz(1_900_000);
-        infer_missing_vfp_default(&mut present, 3, Some(&defaults));
+        infer_missing_vfp_default(&mut present, 3, Some(&defaults)).unwrap();
         assert_eq!(present.default_frequency.0, 1_900_000);
+        // Modern drivers (no Pascal/Turing scope) keep the generic fallback.
+        let mut modern = VfPoint {
+            default_frequency: Kilohertz(0),
+            ..point
+        };
+        infer_missing_vfp_default(&mut modern, 3, None).unwrap();
+        assert_eq!(modern.default_frequency.0, 1_850_000);
+    }
+
+    #[test]
+    fn empty_or_zero_private_tables_are_rejected() {
+        let pts = ::nvapi::ClkVfPointsPrivate::default();
+        let ctrl = ::nvapi::ClkVfControlPrivate::default();
+        assert!(turing_stock_defaults(&pts).is_empty());
+        assert!(turing_private_defaults(&pts).is_err());
+        assert!(pascal_private_defaults(&pts, &ctrl).is_err());
     }
 
     #[test]
@@ -1736,9 +1791,9 @@ mod vfp_default_inference_tests {
             default_frequency: Kilohertz(0),
         };
         let mut mode1 = mode0.clone();
-        infer_missing_vfp_default(&mut mode0, 5, Some(&defaults));
+        infer_missing_vfp_default(&mut mode0, 5, Some(&defaults)).unwrap();
         assert_eq!(mode0.default_frequency.0, 1_900_000 - 129_300 / 2);
-        infer_missing_vfp_default(&mut mode1, 6, Some(&defaults));
+        infer_missing_vfp_default(&mut mode1, 6, Some(&defaults)).unwrap();
         assert_eq!(mode1.default_frequency.0, 1_900_000);
     }
 

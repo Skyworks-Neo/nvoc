@@ -849,6 +849,25 @@ mod tests {
         name.strip_suffix(" (mVolt+)").unwrap_or(name)
     }
 
+    const LINUX_620_QI_EVIDENCE: &str = include_str!(
+        "../../docs/reverse-engineering/nvapi/evidence/query-interface-table-linux620.70.10-rtx2080ti.txt"
+    );
+
+    fn captured_linux620_qi_ids() -> std::collections::BTreeSet<u32> {
+        LINUX_620_QI_EVIDENCE
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let hex = line
+                    .strip_prefix("0x")
+                    .unwrap_or_else(|| panic!("malformed QI evidence line: {line}"));
+                u32::from_str_radix(hex, 16)
+                    .unwrap_or_else(|e| panic!("invalid QI evidence line {line}: {e}"))
+            })
+            .collect()
+    }
+
     #[test]
     fn probe_ids_are_unique() {
         let mut ids: Vec<u32> = PROBES.iter().map(|(_, id)| *id).collect();
@@ -1048,25 +1067,26 @@ mod tests {
         assert!(report.expected_missing().is_empty());
     }
 
-    // NOTE: this test derives expectations from the same MATRIX /
-    // LINUX_580_LEGACY_EXTRA tables the resolver uses, so it verifies the
-    // aggregation and legacy-extras wiring, not the live 620.70.10 QI table
-    // itself. The captured 596-ID manifest is not yet committed as evidence
-    // (docs/reverse-engineering/nvapi/evidence/ holds r610.74 / win621.40
-    // only) — once exported from the 2080 Ti test machine, assert the set
-    // against that capture here.
     #[test]
     fn report_linux620_70_baseline_matches_full_matrix_plus_legacy_extras() {
-        let resolver = |id: u32| {
-            LINUX_580_LEGACY_EXTRA
-                .iter()
-                .any(|&(_, legacy_id)| legacy_id == id)
-                || MATRIX
-                    .binary_search_by_key(&id, |row| row.1)
-                    .ok()
-                    .map(|i| MATRIX[i].3.expected_on_linux620())
-                    .unwrap_or(false)
-        };
+        // Validate MATRIX/legacy expectations against the committed live
+        // 620.70.10 capture, not against the same tables the resolver uses.
+        let captured = captured_linux620_qi_ids();
+        assert_eq!(captured.len(), 596);
+        for &(name, id, _, classification) in MATRIX {
+            assert_eq!(
+                captured.contains(&id),
+                classification.expected_on_linux620(),
+                "MATRIX row {name} ({id:#x}) disagrees with live 620.70.10 capture"
+            );
+        }
+        for &(name, id) in LINUX_580_LEGACY_EXTRA {
+            assert!(
+                captured.contains(&id),
+                "legacy extra {name} ({id:#x}) absent from live 620.70.10 capture"
+            );
+        }
+        let resolver = |id: u32| captured.contains(&id);
         let report = build_report_for_platform(
             resolution_with_driver(Some("620.70.10")),
             DoctorPlatform::Linux,
@@ -1110,7 +1130,7 @@ mod tests {
                 if id == 0x49D7_9D13 {
                     return false;
                 }
-                resolver(id)
+                captured.contains(&id)
             },
         );
         assert!(missing_legacy.matrix_drift());

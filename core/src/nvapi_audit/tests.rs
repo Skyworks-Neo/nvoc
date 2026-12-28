@@ -129,269 +129,75 @@ fn catalog_counts_and_disjointness() {
     );
 }
 
-// NOTE: this compares the catalog's declared field lists against reference
-// constants in THIS file — it pins the catalog against accidental edits, not
-// against recorded probe output. The Turing 2080 Ti fixture
-// (core/tests/fixtures/turing-2080ti-vfp.json) is the only captured live
-// shape so far; when more probe payloads are captured on a test machine,
-// assert `entry.fields` against those fixtures instead of in-file constants.
+const AUDIT_PROBE_SHAPES_FIXTURE: &str =
+    include_str!("../../tests/fixtures/linux-620-rtx2080ti-audit-shapes.json");
+
 #[test]
-fn catalog_fields_match_reference_shapes() {
-    let expected: &[(&str, &[&str])] = &[
-        ("power.get-dnotifier", &["active", "levels"]),
-        ("power.get-power-control", &["class", "rows"]),
-        (
-            "thermal-fan.get-thermal-channels",
-            &[
-                "channels",
-                "primary",
-                "inputs",
-                "channel_mask",
-                "register_views",
-            ],
-        ),
-        (
-            "voltage.get-volt-rail-info",
-            &[
-                "rail_mask",
-                "p0_rails",
-                "vrm_devices",
-                "rail_descriptors",
-                "control",
-                "status",
-            ],
-        ),
-        (
-            "info.get-rm-info",
-            &[
-                "ram_type",
-                "ram_vendor",
-                "ram_size_kb",
-                "bus_width",
-                "l2_cache_size",
-                "sm_count",
-                "num_tpc",
-                "rop",
-            ],
-        ),
-        (
-            "thermal-fan.get-fan-info",
-            &["count", "percent_semantics", "coolers"],
-        ),
-        (
-            "perf.get-autoboost-status",
-            &["supported", "enabled", "default_enabled", "reason"],
-        ),
-        (
-            "perf.get-autoboost-support",
-            &["supported", "api", "restricted", "reason"],
-        ),
-        (
-            "voltage.get-legacy-gpc-rail-overvolt-limit",
-            &[
-                "supported",
-                "pstate",
-                "reason",
-                "voltage_domain",
-                "editable",
-                "voltage_uv",
-                "delta_uv",
-                "min_delta_uv",
-                "max_delta_uv",
-            ],
-        ),
-        (
-            "perf.profile-list",
-            &[
-                "uuid",
-                "store",
-                "slots",
-                "active",
-                "stock_present",
-                "stock_loadable",
-                "stock_error",
-                "backup_last_present",
-                "backup_last_loadable",
-                "backup_last_error",
-                "listable_profiles",
-                "warnings",
-            ],
-        ),
-        (
-            "meta.doctor",
-            &[
-                "all_resolved",
-                "interface_version",
-                "interface_version_source",
-                "interface_version_warning",
-                "driver_version",
-                "build_branch",
-                "load_error",
-                "platform",
-                "compat_ok",
-                "all_expected_resolved",
-                "matrix_drift",
-                "expected_missing",
-                "matrix_baseline",
-                "baseline_status",
-                "matrix_summary",
-            ],
-        ),
-        (
-            "info.get-vbios",
-            &[
-                "version",
-                "checksums_ok",
-                "image_len",
-                "image_cap",
-                "requested_image_cap",
-                "driver_capped",
-                "warnings",
-                "image_readout_scope",
-                "image_chain",
-                "image_cap_note",
-                "security_flags",
-                "security_decoded",
-                "oem_info",
-                "mxm_version",
-                "status_string",
-                "status_string_raw",
-                "status_string_note",
-                "status_string_known_sentinel",
-            ],
-        ),
-        (
-            "info.get-edid",
-            &["display_id", "bytes", "edid_hex", "interpreted"],
-        ),
-        ("info.get-display-list", &[]),
-        (
-            "thermal-fan.get-fan-curve",
-            &[
-                "supported",
-                "layout",
-                "reason",
-                "curves",
-                "legacy_policy_ids",
-            ],
-        ),
-        (
-            "clock.get-pstate-lock",
-            &[
-                "supported",
-                "locked_pstates",
-                "lock_entries",
-                "pstates",
-                "missing_domains",
-            ],
-        ),
-        (
-            "perf.get-perf-policies",
-            &[
-                "supported",
-                "supported_raw",
-                "limit_flags",
-                "limit_flags_raw",
-                "limits_note",
-                "active",
-                "active_raw",
-                "active_note",
-                "timer_ns",
-                "policy_timers_ns",
-                "decrease_reasons",
-                "decrease_reasons_available",
-            ],
-        ),
-        (
-            "vfp.get-public-vftable",
-            &["domain", "segments", "points", "missing_domains", "indexed"],
-        ),
-        (
-            "vfp.get-private-vftable",
-            &[
-                "bank",
-                "domain",
-                "segments",
-                "points",
-                "available_domains",
-                "domain_note",
-            ],
-        ),
-        (
-            "vfp.private-vftable-sys",
-            &[
-                "domain",
-                "bank",
-                "segments",
-                "points",
-                "available_domains",
-                "domain_note",
-            ],
-        ),
-        (
-            "vfp.get-private-freq-domain-info",
-            &["controllable_mask", "entries"],
-        ),
-        (
-            "vfp.get-private-freq-domain-status",
-            &[
-                "freqs",
-                "freq_ranges",
-                "freq_ranges_note",
-                "skipped_unreadable",
-                "supported",
-                "reason",
-                "source",
-            ],
-        ),
-        (
-            "info.get-throttle-reasons",
-            &[
-                "supported",
-                "reasons",
-                "active_mask",
-                "active_mask_hex",
-                "unknown_active_bits",
-                "unknown_active_bits_hex",
-                "reason_source",
-                "fallback_reason",
-                "violation",
-                "reason_bit_limitation",
-            ],
-        ),
-        (
-            "power.get-power-rails",
-            &[
-                "supported",
-                "reason",
-                "power_draw_w",
-                "power_limit_w",
-                "power_rails_w",
-                "power_rails_sum_w",
-                "power_rails_detail",
-                "power_rails_confidence_legend",
-                "power_rails_sum_mismatch",
-                "power_rails_sum_note",
-                "power_rails_sum_low_draw_note",
-            ],
-        ),
-        (
-            "power.get-pwr-cur-info",
-            &[
-                "control.compact_geometry",
-                "control.values_order",
-                "policies",
-                "nvvdd_ocp",
-                "msvdd_ocp",
-                "resolved_tgp_row",
-                "tgp_range",
-            ],
-        ),
-    ];
-    for (id, fields) in expected {
-        let entry = probe(id);
-        assert_eq!(entry.fields, *fields, "probe {id}");
+fn catalog_fields_match_captured_probe_shapes() {
+    let fixture: Value =
+        serde_json::from_str(AUDIT_PROBE_SHAPES_FIXTURE).expect("captured shape fixture JSON");
+    assert_eq!(fixture["schema"], "nvoc.audit-probe-shapes/v1");
+    let captured = fixture["probes"]
+        .as_object()
+        .expect("fixture probes object");
+    assert_eq!(
+        captured.len(),
+        47,
+        "captured probe-shape fixture should cover every successful probe with fields"
+    );
+
+    let mut confirmed_fields = 0usize;
+    for (id, shape) in captured {
+        let entry = find_probe(id).unwrap_or_else(|| panic!("fixture has unknown probe {id}"));
+        let keys: std::collections::BTreeSet<&str> = shape["output_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{id}: output_keys array"))
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{id}: output_keys must be strings"))
+            })
+            .collect();
+        let conditional: std::collections::BTreeSet<&str> = shape["conditional_fields"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{id}: conditional_fields array"))
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{id}: conditional_fields must be strings"))
+            })
+            .collect();
+
+        for field in &entry.fields {
+            let root = field.split('.').next().unwrap_or(field);
+            if keys.contains(root) {
+                confirmed_fields += 1;
+            } else {
+                assert!(
+                    conditional.contains(field.as_str()),
+                    "probe {id}: catalog field {field} is neither in the captured output \
+                     shape nor marked conditional in {AUDIT_PROBE_SHAPES_FIXTURE:?}"
+                );
+            }
+        }
+        for field in &conditional {
+            assert!(
+                entry.fields.iter().any(|declared| declared == field),
+                "probe {id}: fixture conditional field {field} is no longer declared by the catalog"
+            );
+            let root = field.split('.').next().unwrap_or(field);
+            assert!(
+                !keys.contains(root),
+                "probe {id}: field {field} is both observed and marked conditional"
+            );
+        }
     }
+    assert!(
+        confirmed_fields >= 200,
+        "captured shapes should confirm the catalog fields (got {confirmed_fields})"
+    );
 }
 
 #[test]
@@ -1655,8 +1461,8 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
     );
 
     // VBIOS payload null power_summary: silent null (no provenance) stays
-    // flagged; a null with source/notes provenance is the normal
-    // unavailable/skipped path and must not be suspicious.
+    // flagged; a null with source or a dedicated power_summary note is the
+    // normal unavailable/skipped path and must not be suspicious.
     let checks = run_sanity_checks(
         probe("info.get-vbios-payload-status"),
         &json!({"power_summary": null}),
@@ -1671,6 +1477,30 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
             "notes": [
                 "power_summary unavailable in the requested root; host nvidia-smi fallback skipped because NVOC_LINUX_VBIOS_ROOT is not /"
             ],
+        }),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    // An unrelated note must NOT count as power_summary provenance.
+    let checks = run_sanity_checks(
+        probe("info.get-vbios-payload-status"),
+        &json!({
+            "power_summary": null,
+            "notes": ["no conf at /etc/modprobe.d/nvoc-vbios.conf"],
+        }),
+        None,
+    );
+    assert!(
+        checks.iter().any(|check| check.contains("power_summary")),
+        "{checks:?}"
+    );
+    // A dedicated power_summary note (without power_summary_source) still
+    // documents why the summary is null.
+    let checks = run_sanity_checks(
+        probe("info.get-vbios-payload-status"),
+        &json!({
+            "power_summary": null,
+            "notes": ["power_summary unavailable: nvidia-smi not installed"],
         }),
         None,
     );

@@ -426,10 +426,13 @@ fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<R
             if out.dry_run {
                 text.push("  DRY RUN — nothing written".to_string());
             } else if out.rolled_back {
-                text.push("  auto-apply ROLLED BACK this run's changes — the device did not come back; stock is in place".to_string());
+                text.push(
+                    "  ROLLED BACK this run's payload/conf changes — verify driver state and logs                      (see notes)"
+                        .to_string(),
+                );
             } else if out.applied {
                 text.push(
-                    "  applied — check dmesg `vbios_override` lines and nvidia-smi -q -d POWER"
+                    "  device returned — verify dmesg `vbios_override` lines, nvidia-smi                      -q -d POWER, and GSP behavior (device-up alone is not GSP acceptance)"
                         .to_string(),
                 );
             } else if apply_failed {
@@ -454,7 +457,7 @@ fn render_reset_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult
         .and_then(|v| v.first())
         .map(String::as_str)
         .unwrap_or("reload");
-    let out = nvoc_core::linux_vbios::reset_vbios_payload(
+    let out = nvoc_core::linux_vbios::reset_vbios_payload_with_assume_yes(
         root,
         invocation
             .options
@@ -462,6 +465,7 @@ fn render_reset_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult
             .and_then(|v| v.first())
             .map(String::as_str),
         nvoc_core::linux_vbios::ApplyMode::parse(mode)?,
+        invocation.options.contains_key("yes"),
         invocation.options.contains_key("dry-run"),
     )
     .map_err(|e| CliError::new(format!("reset-vbios-payload: {e}")))?;
@@ -558,6 +562,10 @@ fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliR
                 "kernel": st.kernel,
                 "module_path": st.module_path,
                 "patched_module": st.patched_module,
+                "installed_module_srcversion": st.installed_module_srcversion,
+                "loaded_module_srcversion": st.loaded_module_srcversion,
+                "loaded_patched_module": st.loaded_patched_module,
+                "loaded_params_match_conf": st.loaded_params_match_conf,
                 "gpus": st.gpus.iter().map(|g| json!({
                     "bdf": g.bdf, "vendor": g.vendor, "device": g.device, "model": g.model,
                 })).collect::<Vec<_>>(),
@@ -589,7 +597,7 @@ fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliR
                 st.kernel.as_deref().unwrap_or("?")
             ));
             text.push(format!(
-                "  module: {} — override patch marker: {}",
+                "  module (installed): {} — override patch marker: {}",
                 st.module_path.as_deref().unwrap_or("?"),
                 if st.patched_module {
                     "present"
@@ -597,6 +605,31 @@ fn render_get_vbios_payload_status(invocation: &Invocation, root: &Path) -> CliR
                     "MISSING (run build-vbios-module)"
                 }
             ));
+            match st.loaded_patched_module {
+                Some(true) => text.push(format!(
+                    "  loaded module: installed patched module active (srcversion {})",
+                    st.loaded_module_srcversion.as_deref().unwrap_or("?")
+                )),
+                Some(false) => text.push(format!(
+                    "  loaded module: NOT the installed patched module (loaded srcversion {}, \
+                     installed {}) — reload required",
+                    st.loaded_module_srcversion.as_deref().unwrap_or("?"),
+                    st.installed_module_srcversion.as_deref().unwrap_or("?")
+                )),
+                None => text.push(format!(
+                    "  loaded module: patch state unknown (loaded srcversion {})",
+                    st.loaded_module_srcversion.as_deref().unwrap_or("?")
+                )),
+            }
+            match st.loaded_params_match_conf {
+                Some(true) => text.push("  loaded params: match nvoc-vbios.conf".to_string()),
+                Some(false) => text.push(
+                    "  loaded params: DO NOT match nvoc-vbios.conf — reload required; \
+                     --mode hot cannot apply conf changes"
+                        .to_string(),
+                ),
+                None => {}
+            }
             for g in &st.gpus {
                 text.push(format!(
                     "  gpu {} {:04x}:{:04x} {}",

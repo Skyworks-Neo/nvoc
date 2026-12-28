@@ -3277,7 +3277,7 @@ fn push_pvfp_header(
     };
     let mem_bin = bin_ext_name == Some("PCIe gen");
     let units = if mem_bin {
-        "[V=mV gen=PCIe gen mode; mode: 0=freq, 1=raw; offset=effect MHz]"
+        "[V=mV f=MHz gen=PCIe gen mode; mode: 0=freq, 1=raw; offset=effect MHz]"
     } else {
         "[V=mV f=MHz; mode: 0=freq, 1=raw; offset=effect MHz]"
     };
@@ -3650,9 +3650,10 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
     // ── Extended-section per-domain current pairs ──
     // Slots @+0x074+0x10*k (freq MHz / volt µV) pack the curve domains
     // WITHOUT their own main record block, ascending — Turing (only gpc
-    // main): XBAR/SYS/MSD/HOST; Ampere (xbar main): SYS/MSD/HOST; Ada
-    // (msd main too): SYS/HOST (live A/B: the 35-distinct 225..1335
-    // slot is HOST, not MSD). Reported per owning segment so
+    // main, driver fabric relation table_available=false) fail-closes
+    // unattributed; Ampere (xbar main): SYS/MSD/HOST; Ada (msd main
+    // too): SYS/HOST (live A/B: the 35-distinct 225..1335 slot is HOST,
+    // not MSD). Reported per owning segment so
     // multi-block tables never mix.
     if !ext_stats.is_empty() {
         // Print the roster THIS table resolves to, not the pool the rule
@@ -7617,6 +7618,51 @@ mod tests {
             }),
             _ => json!({}),
         }
+    }
+
+    #[test]
+    fn mem_pstate_bin_ext0_renders_integer_gen_and_keeps_mhz_units() {
+        nvoc_cli_common::color::init(true);
+        let payload = json!({
+            "segments": [{
+                "bank": 0, "domain": "mem", "kind": "pstate_bins", "type": 3,
+                "start_index": 128, "end_index": 129,
+            }],
+            "points": [
+                {
+                    "bank": 0, "index": 128, "type": 3, "voltage_uV": 450000,
+                    "volt_current_mv": 450.0, "freq_current_mhz": 7000.0,
+                    "freq_default_mhz": 7000.0,
+                    "pstate_bin_ext": {"slot": 0, "value": 3, "volt_uV": 0},
+                    "mode": 0, "offset_effect_mhz": 0.0,
+                },
+                {
+                    "bank": 0, "index": 129, "type": 3, "voltage_uV": 450000,
+                    "volt_current_mv": 450.0, "freq_current_mhz": 7000.0,
+                    "freq_default_mhz": 7000.0,
+                    "pstate_bin_ext": {"slot": 0, "value": 1, "volt_uV": 0},
+                    "mode": 0, "offset_effect_mhz": 0.0,
+                },
+            ],
+        });
+        let text = format_private_vfp_output(&payload).join("\n");
+        assert!(text.contains("f=MHz"), "{text}");
+        assert!(text.contains("gen=PCIe gen mode"), "{text}");
+        assert!(text.contains("gen_ext0"), "{text}");
+        let row = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("128|"))
+            .unwrap_or_else(|| panic!("missing row 128:\n{text}"));
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        assert_eq!(
+            cells.get(6),
+            Some(&"3"),
+            "gen must render as integer: {row}"
+        );
+        assert!(
+            !cells.contains(&"3.0"),
+            "gen must not render as a MHz float: {row}"
+        );
     }
 
     #[test]

@@ -2,7 +2,8 @@
 
 日期：2026-11-16 · 结论：**可行，且有已发布、已实测的参考实现**
 （2026-11-29 二次考察勘误见 §6：stock 615+ 自带二进制 registry 车道；不重启换
-镜像有源码级路径）
+镜像有源码级路径，但 B′ 现行 CLI 受“模块参数装载期固定 + 内容寻址文件名”
+限制，改变 payload 内容需 reload，见 §7）
 
 ## 1. 生态地图（本轮考察定案）
 
@@ -46,7 +47,8 @@ GSP-RM 固件有**原生 vbios override 接收面**——patch 只是喂数：
   R615+/620.70.06 open modules；Ada 笔记本镜像基本超限不可用；
   驱动大版本可能移除 override 接收器（每次驱动更新后 `nvidia-smi -q -d
   POWER` 复核）。作者实测列表含 **RTX 5060 Ti**、5090/5080/5070Ti/5070、
-  RTX PRO 6000 Blackwell、RTX 2000 Ada；Turing 支持（无需 relocation）
+  RTX PRO 6000 Blackwell、RTX 2000 Ada；Turing 支持（候选 sent ≤ 512 KiB
+  时不触发 relocation；链里仍可能含 EFI 图，超限时按几何形态决定是否丢弃）
 
 ## 3. 可行性判决
 
@@ -85,7 +87,8 @@ GSP-RM 固件有**原生 vbios override 接收面**——patch 只是喂数：
   `rmmod`/`modprobe`。
 - **A（依赖第三方 loader）**：nvoc 的 `set-vbios-override`（power cap/OCP/电压墙
   双代 patch 生成器已实装）输出 .rom → vix `normalize --representation`
-  （Turing 不需要 / Ada `ada-relocated-v2` / Ampere `ampere-relocated-v1`）
+  （Turing 通常 sent ≤ 512 KiB 无需 / Ada `ada-relocated-v2` / Ampere
+  `ampere-relocated-v1`；Turing 候选链本身也可能含 EFI，不是天然无 EFI）
   → loader payload（`nvbios system prepare/install/enroll/reconcile`）。
   nvoc 侧新增文档 + 校验（payload SHA、bdf 对应）即可，不碰内核。
 - **B（自研车道）**：以该 repo `patches/*.patch` 为底，把 vbios_override
@@ -138,6 +141,9 @@ sysmem memdesc 并填 `pGspArgs->vbiosOverrideArgs`；整份 patch 199 行含注
   则 GSP 回落 stock；重启后回到 initramfs 里 enroll 的那份。loader 工具没
   暴露这条——它的 initramfs/独立启动项路线是为首装（模块参数只能装载期给）
   + 黑屏兜底。**硬件未验**：615/620 GSP 下 unbind→bind 重附着待一跑。
+  （B′ CLI 用内容寻址文件名，改变 payload 内容会换文件名/可能换 size，且
+  loaded 模块参数不会随 conf 更新；因此 `--mode hot` 预检不匹配会拒绝，
+  见 §7 热换语义修正。）
 - **运行参数**：仍走 RM control（§4.C），与镜像无关。
 - **Pascal 不在车内的任何一层**：无 GSP 即无 override 车道，只能真刷。
 
@@ -149,43 +155,56 @@ run_invocation 短路；Windows CLI 只保留 Linux-only 拒绝桩；Linux 上
 
 | 命令 | 作用 |
 |---|---|
-| `build-vbios-module --source <tree> [--jobs N] [--install] [--reload]` | 锚点补丁器（core/module_patch.rs，615/620 双锚点 fail-closed）→ `make modules` → `modinfo -F vbios_override_per_gpu nvidia.ko`==1 校验 → 装 `/usr/lib/modules/$(uname -r)/updates/vbios-override/` + `depmod -a` → 重载 |
-| `set-vbios-payload [--device BDF] [--image dump.rom] [--payload prebuilt.bin] [--mode hot\|reload\|none] [--yes] [--auto-apply] [--dry-run]` | dump（缺省 sysfs ROM）→ 同 set-vbios-override 的补丁集（--power-max-w/--volt-*-mv/--thermal-temps/--factory-clock/--factory-offset/--fan-max/--perf-cf-target/--perf-cf-policy/--pascal-ladder）→ payload 构建（**数值安全 clamp 一律不做**——全部预检降级为 warning：PCI ID 不符/族越界/超 512 KiB/多镜像都放行，GSP 拒收 = 回落 stock = 安全失败；`--payload` 字节原样直通只对账）→ `/lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin` + `/etc/modprobe.d/nvoc-vbios.conf` → 应用 |
-| `get-vbios-payload-status` | 只读对账：模块补丁判据（MODULE_INFO）/conf/payload SHA/kernel log `vbios_override` 行/nvidia-smi 功耗墙 |
-| `reset-vbios-payload [--device BDF] [--mode …]` | 删 conf + payload → reload/hot → stock 回落 |
+| `build-vbios-module --source <tree> [--jobs N] [--install] [--reload] [--dry-run]` | 锚点补丁器（core/module_patch.rs，615/620 双锚点 fail-closed）→ `make modules` → `modinfo -F vbios_override_per_gpu nvidia.ko`==1 校验 → 装 `/usr/lib/modules/$(uname -r)/updates/vbios-override/` + `depmod -a` → 重载；`--dry-run` 只打印计划与 `already_patched`，不碰源树 |
+| `set-vbios-payload [--device BDF] [--image dump.rom] [--payload prebuilt.bin] [--mode hot\|reload\|none] [--yes] [--auto-apply] [--dry-run]` | dump（缺省 sysfs ROM）→ 同 set-vbios-override 的补丁集（--power-max-w/--volt-*-mv/--thermal-temps/--factory-clock/--factory-offset/--fan-max/--perf-cf-target/--perf-cf-policy/--pascal-ladder）→ payload 构建（**数值安全 clamp 一律不做**——全部预检降级为 warning：PCI ID 不符/族越界/超 512 KiB/多镜像都放行，GSP 拒收 = 回落 stock = 安全失败；`--payload` 字节原样直通只对账）→ `/lib/firmware/nvidia/nvoc/<bdf>-<sha16>.bin` + `/etc/modprobe.d/nvoc-vbios.conf` → 应用；`--mode hot` 先校验 loaded 参数/conf/文件尺寸，不匹配则拒绝；`--mode reload` 预检占用者与 patched marker/version/vermagic |
+| `get-vbios-payload-status` | 只读对账：模块补丁判据（MODULE_INFO）/installed-vs-loaded srcversion/loaded 参数 vs conf/conf/payload SHA/kernel log `vbios_override` 行/nvidia-smi 功耗墙 |
+| `reset-vbios-payload [--device BDF] [--mode …] [--yes] [--dry-run]` | 先预检（foreign conf 拒绝、reload 占用者/模块、hot 占用者）→ 快照并删 conf + payload → reload/hot → stock 回落；apply 失败自动还原快照。hot reset 删除文件后 unbind/bind 即回落 stock，但 loaded 模块参数仍需下一次 reload 清除 |
 
 **实装判决**（对照 §2/§6 的假设，全部源码级落实）：
 - Linux **无 offset-fragment（romOverrideNN）车道**——GSP 解析器
   （`kgspVbiosOverrideFindLegacy` 移植进 core/vbios/payload.rs）要求恰一
   完整 legacy 镜像；"fragment"退化为离线补丁出全镜像，结果等价。
 - payload 构建器 `vbios/payload.rs`：first-bank 裁切（≥2 legacy 候选 → 裁到
-  第二张起点）+ 尾部 FF 修剪 + checksum 兜底修复 + 族门（Pascal/未知 PCI ID
-  拒绝）。**真 fixture 判决：TU106（1.rom，328 KB）直接可出 payload；
-  GB206 全 dump 裁切后仍 1.08 MB 超 512 KiB**——GB20x/Ampere/Ada 都要
-  vix normalize 的 EFI 丢弃/裁尾 representation（留后续车道），错误信息
-  已指明。
+  第二张起点）+ 尾部 FF 修剪 + checksum 兜底修复 + 族门**警告化**（Pascal/
+  未知 PCI ID 仅 warning 放行，不拒绝，GSP 拒收时回落 stock）。**真 fixture
+  判决：TU106（1.rom，328 KB）直接可出 payload；GB206 全 dump 裁切后仍
+  1.08 MB 超 512 KiB**——GB20x/Ampere/Ada 超限时按几何尝试 vix normalize
+  语义的 EFI 丢弃/裁尾（`try_relocate`；几何不符则 warning 原样放行，GSP
+  拒收即回落）。
 - 199 行 615 patch **不能对 620 直接 git apply**（锚点漂移 1200+ 行）——
   补丁器是锚点插入式（EOL 自适应 CRLF/LF、逐点幂等、首改备份
   `.nvoc-vbios-orig/`），锚点对本地 stock 620.70.06 克隆逐行核实，
   集成测试真锚全命中。
-- **热换语义**：payload 在 probe 期重读（`RegistryBinaryFilePerDevice`）+
-  boot args 每次 attach 重做 → **同字节数 payload 覆盖 + 单卡
-  unbind/bind 即热换**；字节数变了（Size 是模块参数）必须 reload。
-  热换前置 `/proc/*/fd` 扫 `/dev/nvidia*` 占用者（`--yes` 强行）。
+- **热换语义（H2 修正）**：payload 确实在 probe 期经
+  `RegistryBinaryFilePerDevice` 重读，但 `NVreg_RegistryDwordsPerDevice` /
+  `NVreg_RegistryBinaryFilePerDevice` 只在**模块加载时**读取；文件名为内容
+  寻址 `<bdf>-<sha16>.bin`，内容变则文件名变，size 也可能变。因此
+  `--mode hot` 现在先比对 loaded 模块参数与计划 conf、并检查目标 payload
+  文件存在且尺寸等于 conf 记录的 size；不匹配直接拒绝并提示改用
+  `--mode reload`。只有 loaded 参数已指向同一文件+同一尺寸时才可能 hot
+  生效；改变 payload 内容请用 reload。hot 仍前置 `/proc/*/fd` 扫
+  `/dev/nvidia*` 占用者（`--yes` 强行）。
 - **失败表现与自动回退（2026-11-29 第二十四轮补齐）**：Linux 无 code 43。
-  失败三级：① host 拒收（size/解析/PCI ID/checksum）→ patch 的 `done:` 块
-  `_kgspVbiosOverrideFree` + `"rejected override (0x%x); using stock VBIOS"`
-  日志，boot args 照常返回 NV_OK——驱动带 stock vBIOS 正常起来（开机期
-  自动回落，源码保证）；② GSP 固件拒收 → 预期静默回落 stock；③ 镜像收下
-  但 GSP init 崩 → 卡从 `/proc/driver/nvidia/gpus` 消失 + nvidia-smi
-  "No devices found"（显示黑屏、SSH 可用）。`--auto-apply`（Windows 同名
-  语义）= 应用后轮询 `/proc/driver/nvidia/gpus/<bdf>` 回归（10s），超时 =
-  自动还原**本次指令**的 payload/conf 更改（旧字节/旧 conf 回写 + 二次
+  失败三级：① host 拒收（芯片白名单/size/解析/PCI ID/checksum）→ patch 的
+  `done:` 块 `_kgspVbiosOverrideFree` +
+  `"rejected override at %s (0x%x); using stock VBIOS"`（另见 `selected`
+  判据行；两者均经 `portDbgPrintf`，release build 也可见）日志，boot args
+  照常返回 NV_OK——驱动带 stock vBIOS 正常起来（开机期自动回落，源码
+  保证）；② GSP 固件拒收 → 预期静默回落 stock；③ 镜像收下但 GSP init 崩
+  → 卡从 `/proc/driver/nvidia/gpus` 消失 + nvidia-smi "No devices found"
+  （显示黑屏、SSH 可用）。`--auto-apply` 现在以**新增日志行**
+  （selected/rejected）与 nvidia-smi 探活共同判定设备恢复；apply 出错或
+  探活失败会回滚本次 conf/payload（快照全部旧 payload + 旧 conf + 二次
   reinit）。人工阶梯：`reset-vbios-payload --mode reload`；GRUB `e` 加
   `nvidia.NVreg_RegistryDwords=RmLinuxVbiosOverrideDisable=1`（kill
   switch，patch 首检，驱动照常加载）或
   `module_blacklist=nvidia,…`；断电永远回 flash stock（无 flash 写入）。
-- modprobe 参数限 stock 1024 B/参数（约 4-6 卡；4094 扩容 patch 不在 B′）。
+  **注意**：只移除 patched modules 但留下 `/etc/modprobe.d/nvoc-vbios.conf`
+  不是 stock——stock 模块同样有 `RegistryBinaryFilePerDevice`，仍会加载
+  `RmLinuxVbiosOverrideImage` 并注册 `RmLinuxVbiosOverride*`（只是不消费）；
+  回 stock 必须同时删除 conf + payload（或使用 kill switch/blacklist）。
+- modprobe 参数限 stock 1024 B/参数（约 4-6 卡；4094 扩容 patch 不在 B′）；
+  写入前会同时检查 conf 中两个 quoted 参数长度并原子替换文件。
 - Windows 端到端预演已过：假机树 dry-run + 实写（payload 328192 B SHA
   `ef3e5da9…`、conf 语法、unbind/bind 文件、PCI ID 不符被拒）。
 
@@ -201,16 +220,17 @@ modinfo nvidia | grep vbios_override_per_gpu     # 判据：1
 # 2) 首次写（先 conf-only，重启或 reload 生效）
 sudo nvoc-cli set-vbios-payload --image dump.rom --power-max-w 175 --mode none
 sudo nvoc-cli get-vbios-payload-status
-# 3) 热换实验（同字节数 payload；占用卡先停负载）
-sudo nvoc-cli set-vbios-payload --power-max-w 180 --mode hot
-journalctl -k -b | grep vbios_override; nvidia-smi -q -d POWER
-# 4) 回退
+# 3) 应用（改变 payload 用 reload；占用卡先停负载/占用者）
+sudo nvoc-cli set-vbios-payload --image dump.rom --power-max-w 180 --mode reload --yes
+sudo journalctl -k -b | grep vbios_override; nvidia-smi -q -d POWER
+# 4) 回退（--mode hot 仅在 loaded 参数/文件名/size 已匹配时通过 preflight）
 sudo nvoc-cli reset-vbios-payload --mode reload
 ```
 
 坑：内核更新后重跑 build-vbios-module（loader 的钩子干的就是这件事，
 B′ 按需手跑）；nvidia 从 initramfs 早期装载时 rootfs 的 modprobe.d
-早期不可见 → 重建 initramfs 或走 reload；热换显示卡会杀会话。
+早期不可见 → 重建 initramfs 或走 reload；reload/hot 显示卡会杀会话；
+删除 patched modules 时别忘同时清 conf/payload 才能回 stock。
 
 ## 8. 驱动版本覆盖考古（2026-11-29 第二十四轮，`>=615` 判决 = 真实硬界）
 
