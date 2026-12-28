@@ -996,6 +996,15 @@ def extract_ext_curves(clk_data: dict[str, Any] | None) -> list[dict[str, Any]]:
             return []
         roster = [item.upper() for item in raw_roster if isinstance(item, str) and item]
     else:
+        # Old pynvoc without the relation block: the pool-minus-mains rule is
+        # live-verified for the Ampere/Ada packing (xbar/msd promoted to their
+        # own main blocks). A GPC-ONLY table with populated ext slots is the
+        # Turing shape — the driver relation is table_available=false there
+        # and those slots are NOT a fabric relation, so attribute nothing
+        # rather than fabricating XBAR/SYS/MSD/HOST labels.
+        gpc_only = bool(series) and all(d == "gpc" for _, _, _, d in ranges)
+        if gpc_only:
+            return []
         roster = [nm for nm in EXT_POOL if nm.lower() not in main_domains]
     for (owner, k), (volts, freqs) in series.items():
         label = roster[k] if k < len(roster) else None

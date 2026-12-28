@@ -281,6 +281,26 @@ mod tests {
             baseline_for(DoctorPlatform::Windows, None, None),
             DoctorBaseline::Windows
         );
+        // Non-Linux platforms always take the Windows baseline, even when the
+        // reported driver version collides with a pinned Linux manifest.
+        assert_eq!(
+            baseline_for(DoctorPlatform::Windows, Some("620.70.10"), Some("r621_02")),
+            DoctorBaseline::Windows
+        );
+        assert_eq!(
+            baseline_for(DoctorPlatform::Windows, Some("580.173.02"), None),
+            DoctorBaseline::Windows
+        );
+        // Same 620 major but a different patch level than the pinned 620.70.10
+        // manifest fails closed as unmatched (no prefix/major-only borrowing).
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("620.70.11"), Some("r621_02")),
+            DoctorBaseline::Unmatched
+        );
+        assert_eq!(
+            baseline_for(DoctorPlatform::Linux, Some("620.70"), Some("r621_02")),
+            DoctorBaseline::Unmatched
+        );
         assert_eq!(DoctorBaseline::Linux580.id(), "linux-580.173.02");
         assert_eq!(DoctorBaseline::Linux620.id(), "linux-620.73.04");
         assert_eq!(DoctorBaseline::Linux620_70.id(), "linux-620.70.10");

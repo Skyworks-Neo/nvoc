@@ -3263,7 +3263,24 @@ fn push_pvfp_header(
     roster: Option<&[String]>,
     volt_off: bool,
 ) {
-    let units = "[V=mV f=MHz; mode: 0=freq, 1=raw; offset=effect MHz]";
+    let seg_kind = seg.and_then(|s| s.get("kind")).and_then(Value::as_str);
+    let seg_domain = seg.and_then(|s| s.get("domain")).and_then(Value::as_str);
+    // pstate-bin segments carry LIVE-CERTIFIED slot-0 semantics that differ
+    // from a frequency: the mem bins' ext0 column is the PCIe gen mode per
+    // pstate (P8→1, P5→2, P3/P2/P0→3), the disp bins' ext0 column matches
+    // Hub's frequency table (still MHz). Label the column and units so the
+    // gen mode is not read as a MHz figure.
+    let bin_ext_name: Option<&str> = match (seg_kind, seg_domain) {
+        (Some("pstate_bins"), Some("mem")) => Some("PCIe gen"),
+        (Some("pstate_bins"), Some("disp")) => Some("Hub"),
+        _ => None,
+    };
+    let mem_bin = bin_ext_name == Some("PCIe gen");
+    let units = if mem_bin {
+        "[V=mV gen=PCIe gen mode; mode: 0=freq, 1=raw; offset=effect MHz]"
+    } else {
+        "[V=mV f=MHz; mode: 0=freq, 1=raw; offset=effect MHz]"
+    };
     let sep = match seg {
         Some(seg) => {
             let corrected = seg
@@ -3294,7 +3311,11 @@ fn push_pvfp_header(
     ];
     for k in ext_slots {
         cols.push((format!("V_ext{k}"), PVFP_W_VAL));
-        cols.push((format!("f_ext{k}"), PVFP_W_VAL));
+        if *k == 0 && mem_bin {
+            cols.push(("gen_ext0".to_string(), PVFP_W_VAL));
+        } else {
+            cols.push((format!("f_ext{k}"), PVFP_W_VAL));
+        }
     }
     if volt_off {
         cols.push(("V_off".to_string(), PVFP_W_VAL));
@@ -3318,13 +3339,6 @@ fn push_pvfp_header(
         // bins' ext0 column matches Hub's frequency table point-for-point
         // (display clock follows hub). vf_curve segments keep the
         // roster-minus-owner attribution (XBAR current — Ada A/B).
-        let seg_kind = seg.and_then(|s| s.get("kind")).and_then(Value::as_str);
-        let seg_domain = seg.and_then(|s| s.get("domain")).and_then(Value::as_str);
-        let bin_ext_name: Option<&str> = match (seg_kind, seg_domain) {
-            (Some("pstate_bins"), Some("mem")) => Some("PCIe gen"),
-            (Some("pstate_bins"), Some("disp")) => Some("Hub"),
-            _ => None,
-        };
         let legend: Vec<String> = ext_slots
             .iter()
             .map(|&k| {
@@ -3373,6 +3387,7 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
     // or a failed read): the relation is unknown and the slots stay
     // unnamed rather than guessed. Hoisted so the per-segment table legend
     // and the bottom summary share one attribution.
+    let fabric_relations_present = object.get("fabric_relations").is_some();
     let roster: Option<Vec<String>> = object
         .get("fabric_relations")
         .filter(|f| f.get("table_available").and_then(Value::as_bool) == Some(true))
@@ -3573,6 +3588,17 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
                 PVFP_W_VAL,
             ));
             let dc = point.get("domain_currents").and_then(Value::as_object);
+            // Mem pstate-bin rows render slot 0 as the PCIe gen mode (plain
+            // integer under the `gen_ext0` header), not a MHz figure.
+            let row_gen_ext0 = matching_segment
+                .and_then(|i| segments.map(|s| &s[i]))
+                .and_then(|seg| {
+                    Some(
+                        seg.get("kind")?.as_str()? == "pstate_bins"
+                            && seg.get("domain")?.as_str()? == "mem",
+                    )
+                })
+                .unwrap_or(false);
             for k in &ext_slots {
                 let (f, v) = if *k == 0
                     && let Some(pair) = bin_ext_pair(point)
@@ -3598,7 +3624,12 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
                 } else {
                     // slot volts arrive as µV
                     cells.push(pvfp_cell(Some(format!("{:.1}", v / 1000.0)), PVFP_W_VAL));
-                    cells.push(pvfp_cell(Some(format!("{f:.1}")), PVFP_W_VAL));
+                    let f_cell = if *k == 0 && row_gen_ext0 {
+                        format!("{f:.0}")
+                    } else {
+                        format!("{f:.1}")
+                    };
+                    cells.push(pvfp_cell(Some(f_cell), PVFP_W_VAL));
                 }
             }
             if has_volt_off {
@@ -3631,6 +3662,9 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
         // = the relation was never read; say so rather than fall back to
         // the pool guess.
         let roster_note = match roster.as_ref() {
+            None if fabric_relations_present => {
+                "unavailable: fabric_relations present but table_available=false".to_string()
+            }
             None => "unknown: no fabric relation in this payload".to_string(),
             Some(r) if r.is_empty() => {
                 "unattributed: every pool domain owns a main block here".to_string()
@@ -4150,12 +4184,41 @@ fn compact_policy_row(item: &Value) -> String {
 }
 
 pub(super) fn format_pstate_native_output(output: &Value) -> Vec<String> {
-    use nvoc_cli_common::color::stylize_title;
+    use nvoc_cli_common::color::{stylize, stylize_title};
     let mut lines = Vec::new();
     let object = match output.as_object() {
         Some(o) => o,
         None => return lines,
     };
+
+    // Structured refusal: show why nothing is reported instead of a bare
+    // empty table (an unsupported/refused read must not look like "no locks").
+    if object.get("supported").and_then(Value::as_bool) == Some(false) {
+        lines.push(format!(
+            "  {}",
+            stylize_title("P-State lock status unavailable")
+        ));
+        if let Some(reason) = object.get("reason").and_then(Value::as_str) {
+            lines.push(format!("      {}", stylize(reason, false)));
+        }
+        if let Some(missing) = object.get("missing_domains").and_then(Value::as_array) {
+            for entry in missing {
+                let domain = entry.get("domain_name").and_then(Value::as_str);
+                let why = entry
+                    .get("reason")
+                    .or_else(|| entry.get("error"))
+                    .and_then(Value::as_str);
+                match (domain, why) {
+                    (Some(domain), Some(why)) => {
+                        lines.push(format!("      {domain}: {}", stylize(why, false)))
+                    }
+                    (Some(domain), None) => lines.push(format!("      {domain}")),
+                    _ => {}
+                }
+            }
+        }
+        return lines;
+    }
 
     // Locked pstates summary line (e.g. "Locked: P0, P3").
     if let Some(locked) = object.get("locked_pstates").and_then(Value::as_array) {
@@ -4171,6 +4234,56 @@ pub(super) fn format_pstate_native_output(output: &Value) -> Vec<String> {
                 stylize_title("Locked"),
                 labels.join(", ")
             ));
+        }
+    }
+
+    // Raw lock-status entries (private limit-status 0x9962C97C): a Turing
+    // driver can carry non-lock rows (e.g. type 0x54, pstate P0,
+    // locked=false) that explain an empty locked set — surface them as
+    // diagnostics instead of dropping them.
+    if let Some(entries) = object.get("lock_entries").and_then(Value::as_array)
+        && !entries.is_empty()
+    {
+        lines.push(format!("  {}", stylize_title("Lock status entries")));
+        for entry in entries {
+            let type_hex = entry
+                .get("type_hex")
+                .and_then(Value::as_str)
+                .unwrap_or("0x??");
+            let pstate = entry
+                .get("pstate")
+                .and_then(Value::as_u64)
+                .map(|n| format!("P{n}"))
+                .unwrap_or_else(|| "P?".to_string());
+            let locked = entry
+                .get("locked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = if locked { "locked" } else { "not locked" };
+            lines.push(format!(
+                "      type {type_hex} {pstate}: {}",
+                stylize(state, false)
+            ));
+        }
+    }
+    // Missing domains on a successful read (single-domain refusal etc.).
+    if let Some(missing) = object.get("missing_domains").and_then(Value::as_array)
+        && !missing.is_empty()
+    {
+        lines.push(format!("  {}", stylize_title("Missing domains")));
+        for entry in missing {
+            let domain = entry.get("domain_name").and_then(Value::as_str);
+            let why = entry
+                .get("reason")
+                .or_else(|| entry.get("error"))
+                .and_then(Value::as_str);
+            match (domain, why) {
+                (Some(domain), Some(why)) => {
+                    lines.push(format!("      {domain}: {}", stylize(why, false)))
+                }
+                (Some(domain), None) => lines.push(format!("      {domain}")),
+                _ => {}
+            }
         }
     }
 
@@ -7559,6 +7672,80 @@ mod tests {
         assert!(!text.contains("(SYS)"), "{text}");
         assert!(!text.contains("(HOST)"), "{text}");
         assert!(!text.contains("MSD"), "{text}");
+
+        // relation block present but table_available=false (e.g. Turing's
+        // GPC-only ext slots): the relation was READ and refused — say that,
+        // not "no fabric relation in this payload".
+        let refused = payload(Some(json!({
+            "source": "vftable-ext", "table_available": false,
+            "roster": [], "edges": [],
+        })));
+        let text = format_private_vfp_output(&refused).join(
+            "
+",
+        );
+        assert!(
+            text.contains(
+                "roster [unavailable: fabric_relations present but table_available=false]"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("no fabric relation in this payload"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pstate_native_output_surfaces_refusal_and_lock_entries() {
+        nvoc_cli_common::color::init(true);
+        // Structured refusal must not look like "No locked P-States".
+        let refused = json!({
+            "supported": false,
+            "locked_pstates": [],
+            "lock_entries": null,
+            "pstates": [],
+            "missing_domains": [
+                {"domain": 1, "domain_name": "host", "reason": "driver returned no P-State level table for this domain"}
+            ],
+            "reason": "driver returned no P-State level table for any requested domain",
+        });
+        let text = super::format_pstate_native_output(&refused).join(
+            "
+",
+        );
+        assert!(text.contains("P-State lock status unavailable"), "{text}");
+        assert!(
+            text.contains("driver returned no P-State level table for any requested domain"),
+            "{text}"
+        );
+        assert!(text.contains("host:"), "{text}");
+        assert!(!text.contains("No locked P-States"), "{text}");
+
+        // Non-lock rows (Turing type 0x54) render as diagnostics instead of
+        // silently disappearing behind an empty locked set.
+        let turing = json!({
+            "supported": true,
+            "locked_pstates": [],
+            "lock_entries": [
+                {"type": 84, "type_hex": "0x54", "pstate": 0, "locked": false}
+            ],
+            "pstates": [
+                {"pstate": "P2", "max_graphics_mhz": 1500.0, "min_graphics_mhz": 1200.0}
+            ],
+            "missing_domains": [],
+        });
+        let text = super::format_pstate_native_output(&turing).join(
+            "
+",
+        );
+        assert!(text.contains("No locked P-States"), "{text}");
+        assert!(text.contains("Lock status entries"), "{text}");
+        assert!(text.contains("type 0x54 P0: not locked"), "{text}");
+        assert!(
+            text.contains("P2 (not locked)") || text.contains("P2"),
+            "{text}"
+        );
     }
 
     #[test]

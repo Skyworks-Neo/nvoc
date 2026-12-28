@@ -399,8 +399,16 @@ pub fn memory_info_from_nvml(
 
 /// NVML `memory_info` fallback for GPU platforms where NVAPI
 /// `GetMemoryInfo` is QI-absent (Linux libnvidia-api).
+///
+/// Refuses zero-size reports: unified-memory SoCs (GB10) return
+/// `Ok(total=0, free=0)` from NVML instead of an error, and a fabricated
+/// all-zero block would flip `memory_supported` to true with a 0/0 MiB
+/// display. Callers on those platforms must keep `memory: null`.
 pub fn query_nvml_memory_info(nvml: &Nvml, gpu_id: u32) -> Option<::nvapi::hi::MemoryInfo> {
     let (used_kib, total_kib, free_kib) = query_nvml_memory_kib(nvml, gpu_id)?;
+    if total_kib == 0 {
+        return None;
+    }
     Some(memory_info_from_nvml(used_kib, total_kib, free_kib))
 }
 

@@ -601,12 +601,14 @@ pub fn run_sanity_checks(
                         // `power_rails_w` lists every rail (components,
                         // inputs, outputs) while only the driver-declared
                         // total channel contributes to `power_rails_sum_w`.
-                        // Compare the declared sum when the CLI reports it and
-                        // fall back to summing the map for older payloads.
-                        let declared_sum = map
-                            .get("power_rails_sum_w")
-                            .and_then(value_number)
-                            .filter(|sum| *sum > 0.0);
+                        // Compare the declared sum whenever the CLI reports
+                        // one (0.0 included — the fixed-slot decoder emits
+                        // sum 0.0 when the total channel is unreadable, and
+                        // re-summing the component/input detail rails then
+                        // would reintroduce the duplicate-rail false alarm);
+                        // fall back to summing the map only for older
+                        // payloads without the key.
+                        let declared_sum = map.get("power_rails_sum_w").and_then(value_number);
                         let (sum, label) = match declared_sum {
                             Some(sum) => (sum, "power_rails_sum_w"),
                             None => (numeric.iter().sum(), "power_rails_w sum"),
@@ -647,12 +649,29 @@ pub fn run_sanity_checks(
         if let Value::Object(map) = output {
             let null_summary = matches!(map.get("power_summary"), None | Some(Value::Null));
             if null_summary {
-                add_reason(
-                    &mut checks,
-                    "power_summary is null (known invalid nvidia-smi fields \
-                     power.min/power.max)"
-                        .to_string(),
-                );
+                // A null summary is expected whenever the host nvidia-smi
+                // query is unavailable or skipped (fake
+                // NVOC_LINUX_VBIOS_ROOT, missing nvidia-smi, N/A power rows)
+                // — the CLI records provenance in `power_summary_source`
+                // plus an explanatory note. The historical invalid-field
+                // cause (power.min/power.max) is fixed at the query site, so
+                // only a silent null with no provenance at all is flagged.
+                let has_provenance = map
+                    .get("power_summary_source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|source| !source.is_empty())
+                    || map
+                        .get("notes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|notes| !notes.is_empty());
+                if !has_provenance {
+                    add_reason(
+                        &mut checks,
+                        "power_summary is null with no power_summary_source/notes \
+                         provenance"
+                            .to_string(),
+                    );
+                }
             }
         }
     }

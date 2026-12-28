@@ -1048,6 +1048,13 @@ mod tests {
         assert!(report.expected_missing().is_empty());
     }
 
+    // NOTE: this test derives expectations from the same MATRIX /
+    // LINUX_580_LEGACY_EXTRA tables the resolver uses, so it verifies the
+    // aggregation and legacy-extras wiring, not the live 620.70.10 QI table
+    // itself. The captured 596-ID manifest is not yet committed as evidence
+    // (docs/reverse-engineering/nvapi/evidence/ holds r610.74 / win621.40
+    // only) — once exported from the 2080 Ti test machine, assert the set
+    // against that capture here.
     #[test]
     fn report_linux620_70_baseline_matches_full_matrix_plus_legacy_extras() {
         let resolver = |id: u32| {

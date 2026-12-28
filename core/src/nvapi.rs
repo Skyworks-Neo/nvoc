@@ -1069,6 +1069,19 @@ fn infer_missing_vfp_default(
     };
 }
 
+/// Turing stock-default map (absolute point index → `freq_default_mhz`)
+/// from the private V/F table: keep every positively-reported default,
+/// deduplicated by index. An empty map means no usable defaults (the caller
+/// refuses rather than fabricating). Pure so the 2080 Ti fixture test drives
+/// the production collection path.
+fn turing_stock_defaults(pts: &::nvapi::ClkVfPointsPrivate) -> HashMap<u16, u32> {
+    pts.points
+        .iter()
+        .filter(|p| p.freq_default_mhz > 0)
+        .map(|p| (p.index, p.freq_default_mhz))
+        .collect()
+}
+
 pub fn query_domain_vf_points_indexed(
     gpu: &Gpu,
     domain: ClockDomain,
@@ -1106,9 +1119,10 @@ pub fn query_domain_vf_points_indexed(
         let gpu_type = fetch_gpu_type(&gpu.info()?).ok();
         match gpu_type {
             Some(GpuType::ServerPascal | GpuType::WorkstationPascal) => {
-                // Best-effort: a private-family read failure falls back to
-                // the generic current−delta inference below rather than
-                // failing the whole public query.
+                // A private-family read failure must NOT fall back to the
+                // generic current−delta inference: Pascal's delta stays 0
+                // with an offset active, so the fallback would echo the OC'd
+                // current as a "stock" default (main's behavior — restored).
                 match (
                     gpu.inner().clk_vf_points_private(),
                     gpu.inner().clk_vf_control_private(),
@@ -1124,20 +1138,28 @@ pub fn query_domain_vf_points_indexed(
                         }
                         Some(PrivateVfpDefaults::PascalFixed(map))
                     }
-                    _ => None,
+                    _ => {
+                        return Err(Error::Custom(
+                            "private V/F table unavailable for Pascal default inference".into(),
+                        ));
+                    }
                 }
             }
             Some(t) if is_turing_gpu_type(t) => match gpu.inner().clk_vf_points_private() {
                 Ok(pts) => {
-                    let map: HashMap<u16, u32> = pts
-                        .points
-                        .iter()
-                        .filter(|p| p.freq_default_mhz > 0)
-                        .map(|p| (p.index, p.freq_default_mhz))
-                        .collect();
+                    let map = turing_stock_defaults(&pts);
                     (!map.is_empty()).then_some(PrivateVfpDefaults::TuringStock(map))
                 }
-                Err(_) => None,
+                // Same fabrication hazard as Pascal: Turing's public table
+                // copies the running curve into point_overclocked, so the
+                // generic inference would fabricate default == current
+                // (+60 MHz bias, live 2080 Ti). Surface the read failure
+                // instead of silently reporting wrong stock defaults.
+                Err(err) => {
+                    return Err(Error::Custom(format!(
+                        "private V/F table unavailable for Turing default inference: {err}"
+                    )));
+                }
             },
             _ => None,
         }
@@ -1582,15 +1604,43 @@ mod vfp_default_inference_tests {
     // copy == current) + private VFP GetStatus 0x7FEE9032 (stock defaults).
     const TURING_2080TI: &str = include_str!("../tests/fixtures/turing-2080ti-vfp.json");
 
+    // Build the defaults through the PRODUCTION collection path
+    // (`turing_stock_defaults`) from the fixture's private rows
+    // [index, record_type, default_mhz, current_mhz, voltage_uV] instead of
+    // re-deriving the map by hand — a collection/filter regression now fails
+    // the test instead of silently passing.
     fn load_defaults() -> PrivateVfpDefaults {
         let doc: serde_json::Value = serde_json::from_str(TURING_2080TI).unwrap();
-        let mut map = HashMap::new();
-        for row in doc["private_vftable"].as_array().unwrap() {
-            let index = row[0].as_u64().unwrap() as u16;
-            let default_mhz = row[2].as_u64().unwrap() as u32;
-            map.insert(index, default_mhz);
-        }
+        let pts = load_private_points(&doc);
+        let map = super::turing_stock_defaults(&pts);
+        assert_eq!(
+            map.len(),
+            138,
+            "every fixture row carries a positive default"
+        );
         PrivateVfpDefaults::TuringStock(map)
+    }
+
+    fn load_private_points(doc: &serde_json::Value) -> ::nvapi::ClkVfPointsPrivate {
+        use ::nvapi::{ClkVfPointPrivate, ClkVfPointsPrivate};
+        let points = doc["private_vftable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| ClkVfPointPrivate {
+                bank: 0,
+                index: row[0].as_u64().unwrap() as u16,
+                record_type: row[1].as_u64().unwrap() as u8,
+                freq_default_mhz: row[2].as_u64().unwrap() as u32,
+                freq_current_mhz: row[3].as_u64().unwrap() as u32,
+                voltage_uV: row[4].as_u64().unwrap() as u32,
+                ..Default::default()
+            })
+            .collect();
+        ClkVfPointsPrivate {
+            points,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1609,8 +1659,14 @@ mod vfp_default_inference_tests {
             // The live V3 status leaves the default plane empty.
             assert_eq!(public_default, 0);
             assert_eq!(delta_khz, 0);
+            let point_type = match row[2].as_str().unwrap() {
+                "programmable" => VfPointType::Prog,
+                "fixed" => VfPointType::Fixed,
+                "dyn" => VfPointType::Dyn,
+                other => panic!("unexpected point type {other}"),
+            };
             let mut point = VfPoint {
-                point_type: VfPointType::Prog,
+                point_type,
                 voltage: Microvolts(voltage_uv),
                 frequency: Kilohertz(freq_khz),
                 delta: KilohertzDelta(delta_khz as i32),

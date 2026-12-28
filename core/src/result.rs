@@ -932,10 +932,13 @@ pub struct NvapiCoolerInfoEntry {
     /// Fan-speed level percent from private FanCoolerGetStatus dword 20
     /// (Q16.16 × 100 / 65536, clamped). Matches public
     /// ClientFanCoolersGetStatus level / NVML fan speed on live Turing.
-    pub current_level_percent: u32,
+    /// `None` when the driver only accepted the V1 GetStatus stamp (its
+    /// payload geometry is unproven — no V2 dword offsets decoded blind).
+    pub current_level_percent: Option<u32>,
     /// PWM duty percent from private FanCoolerGetStatus dword 24 (Q16.16
     /// × 100 / 65536, clamped); distinct from `current_level_percent`.
-    pub current_pwm_percent: u32,
+    /// `None` on the V1 GetStatus stamp.
+    pub current_pwm_percent: Option<u32>,
     /// Public ClientFanCoolersGetStatus current level percent for the same
     /// ordinal cooler (None when the public family is capability-gated).
     pub public_level_percent: Option<u32>,

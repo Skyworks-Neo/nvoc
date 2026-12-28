@@ -129,8 +129,14 @@ fn catalog_counts_and_disjointness() {
     );
 }
 
+// NOTE: this compares the catalog's declared field lists against reference
+// constants in THIS file — it pins the catalog against accidental edits, not
+// against recorded probe output. The Turing 2080 Ti fixture
+// (core/tests/fixtures/turing-2080ti-vfp.json) is the only captured live
+// shape so far; when more probe payloads are captured on a test machine,
+// assert `entry.fields` against those fixtures instead of in-file constants.
 #[test]
-fn catalog_fields_match_live_shapes() {
+fn catalog_fields_match_reference_shapes() {
     let expected: &[(&str, &[&str])] = &[
         ("power.get-dnotifier", &["active", "levels"]),
         ("power.get-power-control", &["class", "rows"]),
@@ -1620,14 +1626,55 @@ fn additional_sanity_rules_cover_sentinels_and_domains() {
             .any(|check| check.contains("power_rails_sum_w 60.00 W")),
         "{checks:?}"
     );
+    // A declared sum of 0.0 is legitimate (total channel unreadable): the
+    // detail-map re-sum must NOT kick in and fabricate a duplicate-rail hit.
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({
+            "power_rails_w": {"a": 20.0, "b": 20.0},
+            "power_rails_sum_w": 0.0,
+            "power_draw_w": 20.0,
+        }),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
+    // Older payloads without the declared key still get the map re-sum.
+    let checks = run_sanity_checks(
+        probe("info.get-status"),
+        &json!({
+            "power_rails_w": {"a": 20.0, "b": 20.0},
+            "power_draw_w": 20.0,
+        }),
+        None,
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check.contains("power_rails_w sum 40.00 W")),
+        "{checks:?}"
+    );
 
-    // VBIOS payload null power_summary.
+    // VBIOS payload null power_summary: silent null (no provenance) stays
+    // flagged; a null with source/notes provenance is the normal
+    // unavailable/skipped path and must not be suspicious.
     let checks = run_sanity_checks(
         probe("info.get-vbios-payload-status"),
         &json!({"power_summary": null}),
         None,
     );
     assert!(checks.iter().any(|check| check.contains("power_summary")));
+    let checks = run_sanity_checks(
+        probe("info.get-vbios-payload-status"),
+        &json!({
+            "power_summary": null,
+            "power_summary_source": "unavailable",
+            "notes": [
+                "power_summary unavailable in the requested root; host nvidia-smi fallback skipped because NVOC_LINUX_VBIOS_ROOT is not /"
+            ],
+        }),
+        None,
+    );
+    assert!(checks.is_empty(), "{checks:?}");
 
     // I2C scan count=0 is suspicious only for scan variants.
     let i2c_scan = probe("info.get-i2c-scan");

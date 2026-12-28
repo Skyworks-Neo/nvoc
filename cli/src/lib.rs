@@ -10526,11 +10526,6 @@ fn linux_sysfs_pci_path(target: &nvoc_core::GpuTarget<'_>) -> Option<String> {
     addr.map(|pci| format!("/sys/bus/pci/devices/{pci}"))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn linux_sysfs_pci_path(_target: &nvoc_core::GpuTarget<'_>) -> Option<String> {
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn linux_sysfs_pci_attrs(target: &nvoc_core::GpuTarget<'_>) -> (Option<u32>, Option<u32>) {
     let Some(base) = linux_sysfs_pci_path(target) else {
@@ -10565,6 +10560,9 @@ pub(crate) struct SysfsPciLink {
 }
 
 impl SysfsPciLink {
+    // Only the Linux topology reader consumes emptiness; the struct itself is
+    // shared with the cross-platform role annotation and its tests.
+    #[cfg(target_os = "linux")]
     fn is_empty(&self) -> bool {
         self.max_speed_mts.is_none()
             && self.max_width.is_none()
@@ -10601,7 +10599,8 @@ fn pcie_gen_to_speed_mts(generation: u32) -> Option<u32> {
 
 /// Parse a Linux sysfs `*_link_speed` value (`"2.5 GT/s PCIe"`,
 /// `"8.0 GT/s"`, `"16.0 GT/s PCIe"`) into MT/s. Returns None for
-/// `Unknown`/malformed values.
+/// `Unknown`/malformed values. Pure: also exercised by cross-platform tests.
+#[cfg(any(target_os = "linux", test))]
 fn parse_sysfs_link_speed(raw: &str) -> Option<u32> {
     let text = raw.trim();
     let mut parts = text.split_whitespace();
@@ -10619,6 +10618,7 @@ fn parse_sysfs_link_speed(raw: &str) -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_sysfs_u32(base: &str, file: &str) -> Option<u32> {
     std::fs::read_to_string(format!("{base}/{file}"))
         .ok()
@@ -10626,6 +10626,7 @@ fn read_sysfs_u32(base: &str, file: &str) -> Option<u32> {
         .filter(|&v| v > 0)
 }
 
+#[cfg(target_os = "linux")]
 fn read_sysfs_link(base: &str) -> SysfsPciLink {
     let max_speed_mts = std::fs::read_to_string(format!("{base}/max_link_speed"))
         .ok()
@@ -10821,6 +10822,9 @@ pub(crate) fn annotate_pcie_link_roles(
 
 /// One PCI BAR parsed from Linux's `/sys/bus/pci/devices/<bdf>/resource`
 /// (lines 0..5 = BAR0..BAR5; line 6 is the expansion ROM and is excluded).
+/// The type stays compiled everywhere (the non-Linux `linux_sysfs_bars`
+/// stub references it); dead-code is allowed where the parser is gated out.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SysfsBar {
     pub index: u32,
@@ -10831,6 +10835,7 @@ pub(crate) struct SysfsBar {
 
 /// Parse the first six lines of a sysfs `resource` file, skipping empty /
 /// unassigned BARs (flags == 0 or end < start). Pure for unit tests.
+#[cfg(any(target_os = "linux", test))]
 fn parse_sysfs_resource(text: &str) -> Vec<SysfsBar> {
     fn hex(raw: &str) -> Option<u64> {
         let s = raw.trim().trim_start_matches("0x");

@@ -1410,6 +1410,7 @@ pub(super) fn exec_get_p_state_lock(
         return Ok(json!({
             "supported": false,
             "locked_pstates": [],
+            "lock_entries": Value::Null,
             "pstates": [],
             "missing_domains": missing_domains,
             "reason": "driver returned no P-State level table for any requested domain",
@@ -1539,8 +1540,10 @@ pub(super) fn exec_get_fan_info(
             // current_level_percent = private status dword 20 Q16.16 level
             // (matches public ClientFanCoolersGetStatus / NVML fan speed);
             // current_pwm_percent = status dword 24 Q16.16 PWM duty (distinct
-            // value that can legitimately differ). public_level_percent is
-            // the public status integer percent for cross-checking.
+            // value that can legitimately differ). Both are null when the
+            // driver only accepted the V1 GetStatus stamp (payload geometry
+            // unproven). public_level_percent is the public status integer
+            // percent for cross-checking.
             let coolers = run(target, QueryNvapiCoolerInfo)?.output;
             let count = coolers.len();
             let mut value = json!({
@@ -5743,6 +5746,8 @@ struct VbiosReadoutMeta {
 /// additive checksum validation of every image in the PCIR/NPDS chain,
 /// structural-issue warnings, and an explicit truncation note when only the
 /// option-ROM images (legacy+EFI) are present with no NPDS/E0 data image.
+/// Also compiled for the cross-platform readout tests.
+#[cfg(any(target_os = "linux", test))]
 fn linux_vbios_readout_meta(image: &[u8]) -> VbiosReadoutMeta {
     use nvoc_core::vbios::image_chain::{ImageKind, checksum_images, scan_images};
     let (_pci, _ext, issues) = scan_images(image);

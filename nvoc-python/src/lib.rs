@@ -1123,6 +1123,9 @@ fn normalize_status(target: &GpuTarget<'_>) -> PyResultValue {
             if status.memory.is_none()
                 && let Some((used_kib, total_kib, free_kib)) =
                     nvoc_core::nvml::query_nvml_memory_kib(nvml, target.id.0)
+                // Unified-memory SoCs report 0/0 — do not fabricate a vram
+                // block that would read as 0 MiB dedicated VRAM.
+                && total_kib > 0
             {
                 map.insert(
                     "vram".into(),
@@ -1533,14 +1536,9 @@ fn normalize_cooler_info(target: &GpuTarget<'_>) -> PyResultValue {
                     ("min", u64_value(c.min as u64)),
                     ("max", u64_value(c.max as u64)),
                     ("current", u64_value(c.current as u64)),
-                    (
-                        "current_level_percent",
-                        u64_value(c.current_level_percent as u64),
-                    ),
-                    (
-                        "current_pwm_percent",
-                        u64_value(c.current_pwm_percent as u64),
-                    ),
+                    // None (V1-only driver) → null.
+                    ("current_level_percent", option_u32(c.current_level_percent)),
+                    ("current_pwm_percent", option_u32(c.current_pwm_percent)),
                     ("public_level_percent", option_u32(c.public_level_percent)),
                 ])
             })
@@ -3535,13 +3533,21 @@ fn query_private_vftable(py: Python<'_>, gpu: &str) -> PyResult<Py<PyAny>> {
                                         ),
                                     ),
                                     (
+                                        // pstate-bin record's slot-0 pair,
+                                        // same shape as the CLI JSON:
+                                        // {"slot":0,"value":…,"volt_uV":…}
+                                        // (mem = PCIe gen mode, disp = Hub
+                                        // MHz); null on curve records.
                                         "pstate_bin_ext",
-                                        Value::Array(
-                                            p.pstate_bin_ext
-                                                .iter()
-                                                .map(|&x| Value::from(x))
-                                                .collect(),
-                                        ),
+                                        if p.pstate_bin_ext[0] != 0 || p.pstate_bin_ext[1] != 0 {
+                                            value_object([
+                                                ("slot", Value::from(0u32)),
+                                                ("value", Value::from(p.pstate_bin_ext[0])),
+                                                ("volt_uV", Value::from(p.pstate_bin_ext[1])),
+                                            ])
+                                        } else {
+                                            Value::Null
+                                        },
                                     ),
                                     // default MHz at this voltage
                                     ("freq_default_mhz", Value::from(p.freq_default_mhz)),

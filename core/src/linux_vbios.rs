@@ -58,24 +58,46 @@ fn run_cmd(mut cmd: Command, what: &str) -> Result<String, Error> {
 /// `build-vbios-module` failed its modinfo marker check as user `dolphin`
 /// even though the binaries were present.
 fn resolve_tool(prog: &str) -> PathBuf {
+    resolve_tool_with_path(prog, std::env::var_os("PATH").as_deref())
+}
+
+/// Injectable-PATH variant (pure for tests): the sbin fallback must be
+/// reachable without mutating process state.
+fn resolve_tool_with_path(prog: &str, path_env: Option<&std::ffi::OsStr>) -> PathBuf {
     if prog.contains('/') {
         return PathBuf::from(prog);
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(prog);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
+    let mut candidates = Vec::new();
+    if let Some(path) = path_env {
+        candidates.extend(std::env::split_paths(path).map(|dir| dir.join(prog)));
     }
-    for dir in ["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        let candidate = Path::new(dir).join(prog);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from(prog)
+    candidates.extend(
+        ["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(prog)),
+    );
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+        .unwrap_or_else(|| PathBuf::from(prog))
+}
+
+/// A candidate is only usable when it is a file AND executable (a plain
+/// 0644 file earlier on PATH must not shadow the real tool — Command::new
+/// would fail with EACCES instead of continuing the search).
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && path
+            .metadata()
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn run_args(prog: &str, args: &[&str], what: &str) -> Result<String, Error> {
@@ -1398,11 +1420,31 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
     let driver_version = std::fs::read_to_string(root.join("proc/driver/nvidia/version"))
         .ok()
         .and_then(|s| s.lines().next().map(str::to_string));
-    let kernel = run_args("uname", &["-r"], "uname -r")
-        .ok()
-        .map(|s| s.trim().to_string());
+    // Host-scoped probes (kernel release, installed-module metadata, host
+    // nvidia-smi power rows) only make sense against the real machine root.
+    // A custom root (NVOC_LINUX_VBIOS_ROOT) simulates another machine: mixing
+    // host state into its report would fabricate power rows / reload notes
+    // that belong to the host, not the simulated tree.
+    let host_root = root == Path::new("/");
+    let kernel = if host_root {
+        run_args("uname", &["-r"], "uname -r")
+            .ok()
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
 
-    let modinfo = run_args("modinfo", &["nvidia"], "modinfo nvidia").ok();
+    let modinfo = if host_root {
+        run_args("modinfo", &["nvidia"], "modinfo nvidia").ok()
+    } else {
+        None
+    };
+    if !host_root {
+        notes.push(format!(
+            "host probes skipped (modinfo/uname/nvidia-smi): root {} is not /",
+            root.display()
+        ));
+    }
     let module_path = modinfo
         .as_ref()
         .and_then(|t| t.lines().find(|l| l.starts_with("filename:")))
@@ -1531,16 +1573,20 @@ pub fn status(root: &Path) -> Result<StatusReport, Error> {
         }
     }
 
-    let power_summary = run_args(
-        "nvidia-smi",
-        &[
-            "--query-gpu=index,pci.bus_id,name,power.min_limit,power.max_limit,power.limit,power.default_limit",
-            "--format=csv,noheader",
-        ],
-        "nvidia-smi power query",
-    )
-    .ok()
-    .map(|s| s.trim().to_string());
+    let power_summary = if host_root {
+        run_args(
+            "nvidia-smi",
+            &[
+                "--query-gpu=index,pci.bus_id,name,power.min_limit,power.max_limit,power.limit,power.default_limit",
+                "--format=csv,noheader",
+            ],
+            "nvidia-smi power query",
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
 
     Ok(StatusReport {
         driver_version,
@@ -2166,23 +2212,22 @@ mod tests {
         );
         assert_eq!(st.payloads[0].sha_matches_name, Some(true));
         assert!(st.payloads[0].referenced && !st.payloads[0].stale);
-        // 宿主可能没有 modinfo，也可能已装带补丁的模块（Linux CI/开发机）；
-        // 仅在查找失败或已装模块缺 marker 时要求出现对应 note。
-        if st.module_path.is_none() {
-            assert!(
-                st.notes.iter().any(|n| n.contains("modinfo nvidia failed")),
-                "{:?}",
-                st.notes
-            );
-        } else if !st.patched_module {
-            assert!(
-                st.notes
-                    .iter()
-                    .any(|n| n.contains("vbios_override_per_gpu")),
-                "{:?}",
-                st.notes
-            );
-        }
+        // Fake root: host-scoped probes (modinfo/uname/nvidia-smi) are
+        // skipped — the report must carry no host state at all, just an
+        // explicit skip note.
+        assert!(st.module_path.is_none());
+        assert!(!st.patched_module);
+        assert!(st.power_summary.is_none());
+        assert!(
+            st.notes.iter().any(|n| n.contains("host probes skipped")),
+            "{:?}",
+            st.notes
+        );
+        assert!(
+            !st.notes.iter().any(|n| n.contains("modinfo nvidia failed")),
+            "fake root must not run host modinfo: {:?}",
+            st.notes
+        );
         let out = reset_vbios_payload(&root, None, ApplyMode::Reload, true).unwrap();
         assert!(out.dry_run);
         assert!(root.join(CONF_REL).is_file(), "dry-run must not delete");
@@ -2317,13 +2362,59 @@ mod tests {
     fn resolve_tool_prefers_path_then_sbin_fallbacks() {
         // A path-qualified program is returned untouched.
         assert_eq!(resolve_tool("/bin/sh"), PathBuf::from("/bin/sh"));
-        // Standard binaries resolve to an existing file even when PATH is
-        // missing the sbin directories.
-        assert!(resolve_tool("sh").is_file());
         // Missing tools retain their name so the spawn error names the tool.
         assert_eq!(
             resolve_tool("nvoc-definitely-missing-tool"),
             PathBuf::from("nvoc-definitely-missing-tool")
         );
+        // With PATH removed entirely, the sbin/bin fallback must still find
+        // standard tools (Unix) — the branch the old test never reached.
+        #[cfg(unix)]
+        {
+            let resolved = resolve_tool_with_path("sh", None);
+            assert!(resolved.is_file(), "{resolved:?}");
+            assert!(
+                resolved.starts_with("/usr/local/sbin")
+                    || resolved.starts_with("/usr/sbin")
+                    || resolved.starts_with("/sbin")
+                    || resolved.starts_with("/usr/bin")
+                    || resolved.starts_with("/bin"),
+                "{resolved:?}"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // Non-Unix hosts have no /sbin-style fallback targets; an empty
+            // PATH therefore degrades to the bare program name.
+            assert_eq!(resolve_tool_with_path("sh", None), PathBuf::from("sh"));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_tool_skips_non_executable_path_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("nvoc-resolve-tool-shadow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shadow = dir.join("nvoc-shadow-tool");
+        std::fs::write(&shadow, b"not a program").unwrap();
+        // 0644: present on PATH but not executable — must be skipped instead
+        // of producing an EACCES spawn failure.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shadow, Permissions::from_mode(0o644)).unwrap();
+        let path_env = std::ffi::OsString::from(&dir);
+        assert_eq!(
+            resolve_tool_with_path("nvoc-shadow-tool", Some(&path_env)),
+            PathBuf::from("nvoc-shadow-tool"),
+            "no executable candidate anywhere → bare name"
+        );
+        std::os::unix::fs::set_permissions(&shadow, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_tool_with_path("nvoc-shadow-tool", Some(&path_env)),
+            shadow,
+            "executable candidate on PATH wins"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

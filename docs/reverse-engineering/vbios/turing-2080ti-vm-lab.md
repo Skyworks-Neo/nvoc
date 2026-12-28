@@ -223,7 +223,7 @@ sha256sum /root/tu102-stock.rom
 ### P3 — 几何门（核心判决，只读）
 
 ```sh
-STOCK=$(nvidia-smi --query-gpu=power.max --format=csv,noheader,nounits | head -1)
+STOCK=$(nvidia-smi --query-gpu=power.max_limit --format=csv,noheader,nounits | head -1)
 echo "stock max = $STOCK W"
 sudo nvoc-cli set-vbios-payload --image /root/tu102-stock.rom \
   --power-max-w $((STOCK-30)) --mode none --dry-run -O json | tee /root/p3.json
@@ -285,12 +285,12 @@ journalctl -k -b --no-pager | grep -E 'vbios_override|rejected override' | tail 
 ### E4 — 效果验证（行为是唯一硬判据）
 
 ```sh
-nvidia-smi --query-gpu=power.min,power.max,power.limit,power.default_limit \
+nvidia-smi --query-gpu=power.min_limit,power.max_limit,power.limit,power.default_limit \
   --format=csv
 ```
-- `power.max`（Max Power Limit 来源）应变为 `$TARGET`；default 可能被 clamp。
+- `power.max_limit`（Max Power Limit 来源）应变为 `$TARGET`；default 可能被 clamp。
 - 若 default 没动：`sudo nvidia-smi -pl $TARGET`（max 已降，写允许）把活动
-  限制压下去；VM 里若写被拒，以 `power.max` 报告为接受判据。
+  限制压下去；VM 里若写被拒，以 `power.max_limit` 报告为接受判据。
 - 负载验证：
   ```sh
   gpu-burn 120 &
@@ -309,14 +309,14 @@ sudo nvoc-cli set-vbios-payload --image /root/tu102-hot.rom \
 ```
 判据：`hot apply: unbind ... → bind ...`；新 payload 的 size 与旧一致（size
 变了必须 `--mode reload`，因为 `RmLinuxVbiosOverrideSize` 是模块参数）；
-新值在 `power.max`/负载行为上可见。
+新值在 `power.max_limit`/负载行为上可见。
 注意：热换会杀该卡上的会话；确保没有跑负载。
 
 ### E6 — 回退
 
 ```sh
 sudo nvoc-cli reset-vbios-payload --mode reload
-nvidia-smi --query-gpu=power.max --format=csv,noheader   # 回 stock
+nvidia-smi --query-gpu=power.max_limit --format=csv,noheader   # 回 stock
 journalctl -k -b --no-pager | grep vbios_override | tail -5
 ```
 判据：conf 删除、payload 删除、stock 值回来、日志无新 selected 行。

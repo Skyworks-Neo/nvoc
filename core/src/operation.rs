@@ -145,8 +145,14 @@ impl GpuOperation for QueryGpuInfo {
         // (live 620.70.10: memory=null). Fill the NVAPI shape from NVML's
         // memory_info when the native read failed, preserving the native
         // error and tagging the provenance (`memory_source`).
+        //
+        // Linux-only: the NVML device-level query is unsafe on Windows
+        // polling paths (a stale handle segfaults inside nvml.dll with no
+        // pre-call detection — see the pynvoc dashboard constraints), and on
+        // Windows NVAPI GetMemoryInfo works anyway.
         if info.memory.is_none() {
-            if let Ok(nvml) = target.nvml()
+            if cfg!(target_os = "linux")
+                && let Ok(nvml) = target.nvml()
                 && let Some(mem) = low_nvml::query_nvml_memory_info(nvml, target.id.0)
             {
                 info.memory = Some(mem);
@@ -258,7 +264,13 @@ impl GpuOperation for QueryGpuStatus {
         let mut status = target.nvapi()?.status().map_err(Error::from)?;
         // Linux libnvidia-api GetMemoryInfo is QI-null; fill the status
         // memory block from NVML so get-status/pynvoc do not serialize null.
+        //
+        // Linux-only by the same token as QueryGpuInfo: this is the 1 Hz
+        // pynvoc dashboard poll path, and an NVML device-level query on a
+        // stale handle segfaults inside nvml.dll on Windows (no pre-call
+        // detection). Windows keeps the NVAPI block or null.
         if status.memory.is_none()
+            && cfg!(target_os = "linux")
             && let Ok(nvml) = target.nvml()
             && let Some(mem) = low_nvml::query_nvml_memory_info(nvml, target.id.0)
         {
@@ -9315,8 +9327,8 @@ mod tests {
             min: 100,
             max: 3000,
             current: 1500,
-            current_level_percent: 50,
-            current_pwm_percent: 50,
+            current_level_percent: Some(50),
+            current_pwm_percent: Some(50),
         }
     }
 
@@ -9445,8 +9457,8 @@ mod tests {
             &BTreeMap::new(),
             &statuses,
         );
-        assert_eq!(entries[0].current_level_percent, 50);
-        assert_eq!(entries[0].current_pwm_percent, 50);
+        assert_eq!(entries[0].current_level_percent, Some(50));
+        assert_eq!(entries[0].current_pwm_percent, Some(50));
         assert_eq!(entries[0].public_level_percent, Some(41));
         assert_eq!(entries[1].public_level_percent, Some(42));
     }
