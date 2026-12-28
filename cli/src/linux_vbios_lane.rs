@@ -427,12 +427,12 @@ fn render_set_vbios_payload(invocation: &Invocation, root: &Path) -> CliResult<R
                 text.push("  DRY RUN — nothing written".to_string());
             } else if out.rolled_back {
                 text.push(
-                    "  ROLLED BACK this run's payload/conf changes — verify driver state and logs                      (see notes)"
+                    "  ROLLED BACK this run's payload/conf changes — verify driver state and logs (see notes)"
                         .to_string(),
                 );
             } else if out.applied {
                 text.push(
-                    "  device returned — verify dmesg `vbios_override` lines, nvidia-smi                      -q -d POWER, and GSP behavior (device-up alone is not GSP acceptance)"
+                    "  device returned — verify dmesg `vbios_override` lines, nvidia-smi -q -d POWER, and GSP behavior (device-up alone is not GSP acceptance)"
                         .to_string(),
                 );
             } else if apply_failed {

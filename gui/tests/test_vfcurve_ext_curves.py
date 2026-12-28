@@ -4,10 +4,7 @@ Each 488B private record carries optional EXT slots (+0x74+0x10*k pairs,
 gated by the record's +0x2C/+0x40 markers) packing the curve domains
 WITHOUT their own main record block, ascending:
 
-* Turing (only GPC as main records): the ext slots are NOT a fabric
-  relation (driver relation is table_available=false there) — the
-  extractor fail-closes on GPC-only tables instead of fabricating
-  XBAR/SYS/MSD/HOST labels.
+* Turing (only GPC as main records): 4 slots = XBAR/SYS/MSD/HOST.
 * Ampere (XBAR promoted to its own #127..253 block): the gpc block is
   base-only; the XBAR block fills 3 slots = SYS/MSD/HOST.
 * Ada (MSD promoted too): the XBAR block fills 2 slots = SYS/HOST
@@ -50,34 +47,20 @@ def _pt(i: int, slots: list[tuple[float, float]], bank: int = 0) -> dict:
     }
 
 
-def test_turing_gpc_only_table_fail_closed() -> None:
-    # Turing's populated GPC ext slots are not a fabric relation (the driver
-    # relation is table_available=false there). Without a relation block (old
-    # pynvoc) the GPC-only shape must stay unattributed, not fall back to the
-    # Ampere/Ada pool guess.
+def test_turing_gpc_block_four_slots_attributed() -> None:
     pts = [
         _pt(
             i,
             [
-                (100 + i, 450000),
-                (300 + i, 600000),
-                (500 + i, 800000),
-                (700 + i, 1000000),
+                (100 + i, 450000),  # ext0 XBAR
+                (300 + i, 600000),  # ext1 SYS
+                (500 + i, 800000),  # ext2 MSD
+                (700 + i, 1000000),  # ext3 HOST
             ],
         )
         for i in range(12)
     ]
-    assert _extract_ext_curves({"segments": [_seg("gpc", 0, 11)], "points": pts}) == []
-
-    # With the relation available the roster drives the labels verbatim.
-    out = _extract_ext_curves({
-        **{"segments": [_seg("gpc", 0, 11)], "points": pts},
-        "fabric_relations": {
-            "table_available": True,
-            "roster": ["xbar", "sys", "msd", "host"],
-            "edges": [],
-        },
-    })
+    out = _extract_ext_curves({"segments": [_seg("gpc", 0, 11)], "points": pts})
     assert [(e["owner"], e["slot"], e["label"]) for e in out] == [
         ("gpc", 0, "XBAR"),
         ("gpc", 1, "SYS"),
@@ -140,10 +123,7 @@ def test_gcoff_zeroed_pairs_skipped_not_fatal() -> None:
     for i in range(12):
         slots = [(0.0, 450000)] if i % 2 == 0 else [(100 + i, 450000 + i * 1000)]
         pts.append(_pt(i, slots))
-    out = _extract_ext_curves({
-        **{"segments": [_seg("gpc", 0, 11)], "points": pts},
-        "fabric_relations": {"table_available": True, "roster": ["xbar"], "edges": []},
-    })
+    out = _extract_ext_curves({"segments": [_seg("gpc", 0, 11)], "points": pts})
     assert len(out) == 1 and out[0]["label"] == "XBAR"
     assert len(out[0]["freqs"]) == 6
 
@@ -210,16 +190,7 @@ def test_build_curves_populates_and_guards_overlays() -> None:
     tab._active_curve = "gpc"
 
     pts = [_pt(i, [(100 + i, 450000), (300 + i, 600000)]) for i in range(12)]
-    # Ada-style relation available (a bare GPC-only table fail-closes).
-    clk_data = {
-        "segments": [_seg("gpc", 0, 11)],
-        "points": pts,
-        "fabric_relations": {
-            "table_available": True,
-            "roster": ["xbar", "sys"],
-            "edges": [],
-        },
-    }
+    clk_data = {"segments": [_seg("gpc", 0, 11)], "points": pts}
 
     assert tab._build_curves("GPU0", None, None, False, clk_data) is True
     assert [(e["slot"], e["label"]) for e in tab._domain_curves] == [

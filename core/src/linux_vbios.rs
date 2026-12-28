@@ -678,37 +678,87 @@ pub struct SetOutcome {
     pub notes: Vec<String>,
 }
 
+/// Result of polling for the device to come back after an apply/reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceUpProbe {
+    /// The device returned and (on a real host root) its acceptance probe
+    /// listed it.
+    Up,
+    /// The device procfs entry did not return, or the acceptance probe ran
+    /// but never listed the target GPU within the polling window.
+    Down,
+    /// The real-host acceptance probe (`nvidia-smi`) is missing/unusable, so
+    /// GSP acceptance could not be verified. `procfs_present` records whether
+    /// the target's procfs entry came back before the probe failed.
+    ProbeUnavailable {
+        procfs_present: bool,
+        reason: String,
+    },
+}
+
 /// auto-apply：轮询 `/proc/driver/nvidia/gpus/<bdf>` 回归（驱动重 probe 的
 /// 正信号）；500ms 间隔。真实 host root 下还要求 `nvidia-smi` 能查询到该
 /// GPU，避免仅凭 procfs 目录出现就误判驱动健康。假机树只检查 fake procfs。
-/// 卡没回来 = 第三级失败（GSP init 崩）。
-fn wait_device_up(root: &Path, bdf: &str, polls: u32) -> bool {
+/// `nvidia-smi` 不可用时返回 [`DeviceUpProbe::ProbeUnavailable`]，与"卡没
+/// 回来 (GSP init 崩)"区分开但同样不静默接受。
+fn wait_device_up(root: &Path, bdf: &str, polls: u32) -> DeviceUpProbe {
+    wait_device_up_with(
+        root,
+        bdf,
+        polls,
+        std::time::Duration::from_millis(500),
+        root == Path::new("/"),
+        nvidia_smi_reports_bdf,
+    )
+}
+
+fn wait_device_up_with<F>(
+    root: &Path,
+    bdf: &str,
+    polls: u32,
+    poll_interval: std::time::Duration,
+    host_root: bool,
+    nvidia_smi_probe: F,
+) -> DeviceUpProbe
+where
+    F: Fn(&str) -> Result<bool, String>,
+{
     let dev = root.join("proc/driver/nvidia/gpus").join(bdf);
-    let host_root = root == Path::new("/");
     // 先睡后查：GSP init 需要数秒，首轮立即查只会看到旧状态。
     for _ in 0..polls {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(poll_interval);
         if !dev.exists() {
             continue;
         }
-        if !host_root || nvidia_smi_reports_bdf(bdf) {
-            return true;
+        if !host_root {
+            return DeviceUpProbe::Up;
+        }
+        match nvidia_smi_probe(bdf) {
+            Ok(true) => return DeviceUpProbe::Up,
+            Ok(false) => continue,
+            Err(reason) => {
+                return DeviceUpProbe::ProbeUnavailable {
+                    procfs_present: true,
+                    reason,
+                };
+            }
         }
     }
-    false
+    DeviceUpProbe::Down
 }
 
 /// `nvidia-smi --query-gpu=pci.bus_id` must list this GPU (matches sysfs BDF
 /// `0000:01:00.0` against nvidia-smi's `00000000:01:00.0` domain width).
-fn nvidia_smi_reports_bdf(bdf: &str) -> bool {
-    let Ok(out) = run_args(
+/// `Err` means the probe tool itself is unavailable/unusable (missing binary,
+/// non-zero exit), distinct from `Ok(false)` (ran but did not list this GPU).
+fn nvidia_smi_reports_bdf(bdf: &str) -> Result<bool, String> {
+    let out = run_args(
         "nvidia-smi",
         &["--query-gpu=pci.bus_id", "--format=csv,noheader"],
         "nvidia-smi pci.bus_id",
-    ) else {
-        return false;
-    };
-    out.lines().any(|line| bdf_matches_smi(line, bdf))
+    )
+    .map_err(|e| format!("nvidia-smi pci.bus_id probe unavailable: {e}"))?;
+    Ok(out.lines().any(|line| bdf_matches_smi(line, bdf)))
 }
 
 fn bdf_matches_smi(smi_bdf: &str, bdf: &str) -> bool {
@@ -750,28 +800,94 @@ fn new_log_lines(before: &[String], after: &[String]) -> Vec<String> {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parse a PCI BDF string into `(domain, bus, device)` (function ignored).
+/// Accepts sysfs/kernel form `0000:01:00.0` / `0000:01:00` and the fake-root
+/// test substitute `0000-03-00-0`.
+fn parse_pci_bdf(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim();
+    let (domain, bus, device) = if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let device = parts[2].split('.').next()?;
+        (parts[0], parts[1], device)
+    } else {
+        let parts: Vec<&str> = s.split('-').collect();
+        if (parts.len() != 3 && parts.len() != 4) || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        (parts[0], parts[1], parts[2])
+    };
+    Some((
+        u32::from_str_radix(domain, 16).ok()?,
+        u32::from_str_radix(bus, 16).ok()?,
+        u32::from_str_radix(device, 16).ok()?,
+    ))
+}
+
+/// Extract the target GPU BDF from the kernel log format emitted by
+/// `module_patch.rs`: `NVRM: vbios_override: GPU %04x:%02x:%02x ...`
+/// (domain:bus:device; no function).
+fn kernel_log_gpu_bdf(line: &str) -> Option<(u32, u32, u32)> {
+    let start = line.find("GPU ")? + "GPU ".len();
+    let token = line[start..].split_whitespace().next()?;
+    parse_pci_bdf(token)
+}
+
+/// True when a kernel log line belongs to `bdf` (or carries no parseable GPU
+/// BDF token — kept fail-safe so unattributable rejection lines still count).
+/// Prevents another GPU's `rejected override` line on a multi-GPU host from
+/// forcing rollback of the healthy target.
+fn log_line_matches_bdf(line: &str, bdf: &str) -> bool {
+    match (kernel_log_gpu_bdf(line), parse_pci_bdf(bdf)) {
+        (Some(line_bdf), Some(target_bdf)) => line_bdf == target_bdf,
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AutoApplyVerdict {
     /// Device is back and no new host rejection line was logged. `selected`
     /// indicates whether a new host-staging `selected:` line was observed;
     /// even then GSP/behavior acceptance is not proven by logs alone.
     Accepted { selected: bool },
-    /// New kernel log line reports host rejection (`rejected override`).
+    /// New kernel log line for the target reports host rejection
+    /// (`rejected override`).
     Rejected,
     /// Device procfs entry did not return within the polling window.
     DeviceDown,
+    /// Device acceptance could not be verified because the host probe tool is
+    /// unavailable; not accepted (fail-safe).
+    ProbeUnavailable {
+        procfs_present: bool,
+        reason: String,
+    },
 }
 
-fn auto_apply_verdict(up: bool, new_lines: &[String]) -> AutoApplyVerdict {
-    let rejected = new_lines.iter().any(|l| l.contains("rejected override"));
-    if up && !rejected {
+fn auto_apply_verdict(bdf: &str, probe: &DeviceUpProbe, new_lines: &[String]) -> AutoApplyVerdict {
+    let target_lines: Vec<&String> = new_lines
+        .iter()
+        .filter(|line| log_line_matches_bdf(line, bdf))
+        .collect();
+    let rejected = target_lines.iter().any(|l| l.contains("rejected override"));
+    if matches!(probe, DeviceUpProbe::Up) && !rejected {
         AutoApplyVerdict::Accepted {
-            selected: new_lines.iter().any(|l| l.contains("selected:")),
+            selected: target_lines.iter().any(|l| l.contains("selected:")),
         }
     } else if rejected {
         AutoApplyVerdict::Rejected
     } else {
-        AutoApplyVerdict::DeviceDown
+        match probe {
+            DeviceUpProbe::ProbeUnavailable {
+                procfs_present,
+                reason,
+            } => AutoApplyVerdict::ProbeUnavailable {
+                procfs_present: *procfs_present,
+                reason: reason.clone(),
+            },
+            _ => AutoApplyVerdict::DeviceDown,
+        }
     }
 }
 
@@ -844,6 +960,11 @@ fn write_file_atomic(path: &Path, bytes: &[u8], context: &str) -> Result<(), Err
             "{context}: atomic rename to {} failed ({e})",
             path.display()
         )));
+    }
+    // Best-effort directory fsync so the rename itself is durable on Unix.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -1138,10 +1259,10 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
                 Ok(()) => {
                     applied = true;
                     if req.auto_apply {
-                        let up = wait_device_up(root, &device.bdf, req.auto_apply_polls.max(1));
+                        let probe = wait_device_up(root, &device.bdf, req.auto_apply_polls.max(1));
                         let after_log = override_log_lines(root, 500);
                         let new_lines = new_log_lines(&log_before, &after_log);
-                        match auto_apply_verdict(up, &new_lines) {
+                        match auto_apply_verdict(&device.bdf, &probe, &new_lines) {
                             AutoApplyVerdict::Accepted { selected } => {
                                 if selected {
                                     notes.push(
@@ -1159,21 +1280,49 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
                                     );
                                 }
                             }
-                            verdict @ (AutoApplyVerdict::Rejected
-                            | AutoApplyVerdict::DeviceDown) => {
-                                if verdict == AutoApplyVerdict::Rejected {
-                                    notes.push(
-                                        "auto-apply: kernel log reports rejected override — rolling \
-                                         back this command's changes"
-                                            .to_string(),
-                                    );
-                                } else {
-                                    notes.push(
-                                        "auto-apply: device did NOT come back (GSP init failed) — rolling \
-                                         back this command's changes"
-                                            .to_string(),
-                                    );
-                                }
+                            verdict => {
+                                let skip_recovery = match &verdict {
+                                    AutoApplyVerdict::Accepted { .. } => {
+                                        unreachable!("handled above")
+                                    }
+                                    AutoApplyVerdict::Rejected => {
+                                        notes.push(
+                                            "auto-apply: kernel log reports rejected override for the \
+                                             target GPU — rolling back this command's changes"
+                                                .to_string(),
+                                        );
+                                        false
+                                    }
+                                    AutoApplyVerdict::DeviceDown => {
+                                        notes.push(
+                                            "auto-apply: device did NOT come back (GSP init failed) — \
+                                             rolling back this command's changes"
+                                                .to_string(),
+                                        );
+                                        false
+                                    }
+                                    AutoApplyVerdict::ProbeUnavailable {
+                                        procfs_present,
+                                        reason,
+                                    } => {
+                                        if *procfs_present {
+                                            notes.push(format!(
+                                                "auto-apply: device procfs entry returned but the \
+                                                 acceptance probe tool is unavailable ({reason}) — \
+                                                 rolling back this command's changes (unverified GSP \
+                                                 state is not accepted)"
+                                            ));
+                                            true
+                                        } else {
+                                            notes.push(format!(
+                                                "auto-apply: acceptance probe tool is unavailable \
+                                                 ({reason}) and the device procfs entry did not \
+                                                 return — rolling back this command's changes"
+                                            ));
+                                            false
+                                        }
+                                    }
+                                };
                                 revert_payload_changes(
                                     root,
                                     &prev_payloads,
@@ -1181,15 +1330,46 @@ pub fn set_vbios_payload(root: &Path, req: &SetRequest) -> Result<SetOutcome, Er
                                     &prev_conf,
                                     &conf_path,
                                     &mut notes,
-                                )?;
-                                match mode {
-                                    ApplyMode::Hot => {
-                                        apply_hot_after_reset(root, &device.bdf, true, &mut notes)?;
+                                )
+                                .map_err(|revert_err| {
+                                    Error::from(format!(
+                                        "linux vbios: auto-apply rollback failed ({revert_err}); \
+                                         this run's payload/conf changes may not have been fully \
+                                         restored; notes: {}",
+                                        notes.join("; ")
+                                    ))
+                                })?;
+                                let recovery = if skip_recovery {
+                                    notes.push(
+                                        "auto-apply: device is up (procfs returned) and staged files \
+                                         were rolled back; skipping a second hot unbind/bind or full \
+                                         reload — the running driver keeps this attempt's loaded payload \
+                                         until the next reload/reboot"
+                                            .to_string(),
+                                    );
+                                    Ok(())
+                                } else {
+                                    match mode {
+                                        ApplyMode::Hot => apply_hot_after_reset(
+                                            root,
+                                            &device.bdf,
+                                            true,
+                                            &mut notes,
+                                        ),
+                                        ApplyMode::Reload => apply_reload_with_target(
+                                            root,
+                                            &loaded_before,
+                                            &mut notes,
+                                        ),
+                                        ApplyMode::None => unreachable!("matched above"),
                                     }
-                                    ApplyMode::Reload => {
-                                        apply_reload_with_target(root, &loaded_before, &mut notes)?;
-                                    }
-                                    ApplyMode::None => unreachable!("matched above"),
+                                };
+                                if let Err(recovery_err) = recovery {
+                                    return Err(Error::from(format!(
+                                        "linux vbios: auto-apply rolled back this run's payload/conf \
+                                         changes, but driver recovery failed ({recovery_err}); notes: {}",
+                                        notes.join("; ")
+                                    )));
                                 }
                                 rolled_back = true;
                                 applied = false;
@@ -1458,6 +1638,9 @@ fn apply_hot_inner(
     notes.push(format!("hot apply: unbind {bdf} → bind {bdf}"));
     std::fs::write(driver_dir.join("unbind"), bdf)
         .map_err(|e| Error::from(format!("linux vbios: unbind {bdf} failed ({e})")))?;
+    // Write through the driver dir, not `<device>/driver/bind`: the driver
+    // core removes the `<device>/driver` symlink on unbind, so that path is
+    // dangling right after the unbind above (ENOENT on a real host).
     let bind = root.join("sys/bus/pci/drivers/nvidia/bind");
     std::fs::write(&bind, bdf)
         .map_err(|e| Error::from(format!("linux vbios: bind {bdf} failed ({e})",)))?;
@@ -1726,6 +1909,19 @@ pub struct ResetOutcome {
     pub notes: Vec<String>,
 }
 
+/// Details carried from a multi-GPU `reset --mode hot` failure so the outer
+/// error path can restore runtime/binding state after files are restored.
+#[derive(Debug)]
+struct HotResetFailureContext {
+    /// Targets re-probed to stock before the failure (now need a hot re-apply
+    /// with the restored staged files to return to the previous override).
+    probed_to_stock: Vec<String>,
+    /// Targets whose `apply_hot_after_reset` failed (binding may be unbound).
+    failed_targets: Vec<String>,
+    /// Driver binding captured before the reset touched each target.
+    before_bindings: Vec<(String, Option<String>)>,
+}
+
 /// Restore the conf and payload snapshot taken before a reset mutation.
 fn restore_reset_snapshot(
     conf_path: &Path,
@@ -1948,22 +2144,47 @@ pub fn reset_vbios_payload_with_assume_yes(
             removed.push(name.to_string());
         }
     }
+    let mut hot_failure_ctx: Option<HotResetFailureContext> = None;
     let apply_result: Result<bool, Error> = match mode {
         ApplyMode::None => Ok(false),
         ApplyMode::Hot => {
+            let before_bindings: Vec<(String, Option<String>)> = targets
+                .iter()
+                .map(|t| (t.bdf.clone(), bound_driver_name(root, &t.bdf)))
+                .collect();
             let mut hot_notes = Vec::new();
             let mut first_err: Option<Error> = None;
+            let mut probed_to_stock: Vec<String> = Vec::new();
+            let mut failed_targets: Vec<String> = Vec::new();
             for t in &targets {
-                if let Err(e) = apply_hot_after_reset(root, &t.bdf, assume_yes, &mut hot_notes) {
-                    hot_notes.push(format!("hot reset {} failed: {e}", t.bdf));
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                match apply_hot_after_reset(root, &t.bdf, assume_yes, &mut hot_notes) {
+                    Ok(()) => probed_to_stock.push(t.bdf.clone()),
+                    Err(e) => {
+                        hot_notes.push(format!("hot reset {} failed: {e}", t.bdf));
+                        failed_targets.push(t.bdf.clone());
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
             notes.extend(hot_notes);
             match first_err {
-                Some(e) => Err(e),
+                Some(e) => {
+                    let probed_desc = if probed_to_stock.is_empty() {
+                        "none".to_string()
+                    } else {
+                        probed_to_stock.join(", ")
+                    };
+                    hot_failure_ctx = Some(HotResetFailureContext {
+                        probed_to_stock,
+                        failed_targets,
+                        before_bindings,
+                    });
+                    Err(Error::from(format!(
+                        "hot reset failed (re-probed to stock before failure: {probed_desc}): {e}"
+                    )))
+                }
                 None => Ok(true),
             }
         }
@@ -1981,9 +2202,63 @@ pub fn reset_vbios_payload_with_assume_yes(
                     notes.join("; ")
                 )));
             }
+            let mut recovery_errors: Vec<String> = Vec::new();
+            let mut reprobed_desc = "none".to_string();
+            if let Some(ctx) = hot_failure_ctx {
+                reprobed_desc = if ctx.probed_to_stock.is_empty() {
+                    "none".to_string()
+                } else {
+                    ctx.probed_to_stock.join(", ")
+                };
+                // Targets that were re-probed to stock: files are restored, so
+                // hot-apply again to return them to the staged override state.
+                // Respect the caller's --yes: holders that appeared after the
+                // first probe must not be unbound without consent.
+                for bdf in &ctx.probed_to_stock {
+                    match apply_hot_after_reset(root, bdf, assume_yes, &mut notes) {
+                        Ok(()) => notes.push(format!(
+                            "recovery: re-applied staged override on {bdf} after reset rollback"
+                        )),
+                        Err(e) => {
+                            notes.push(format!(
+                                "recovery: re-apply staged override on {bdf} failed: {e}"
+                            ));
+                            recovery_errors.push(format!("{bdf}: {e}"));
+                        }
+                    }
+                }
+                // Failed targets: restore the driver binding (consistent with
+                // the set path's restore_hot_binding) if it changed/failed.
+                for (bdf, before) in &ctx.before_bindings {
+                    if !ctx.failed_targets.iter().any(|f| f == bdf) {
+                        continue;
+                    }
+                    match restore_hot_binding(root, bdf, before.clone(), &mut notes) {
+                        Ok(()) => notes.push(format!(
+                            "recovery: binding state checked/restored for failed target {bdf}"
+                        )),
+                        Err(e) => {
+                            notes.push(format!(
+                                "recovery: binding restore for failed target {bdf} failed: {e}"
+                            ));
+                            recovery_errors.push(format!("{bdf}: {e}"));
+                        }
+                    }
+                }
+            }
+            if recovery_errors.is_empty() {
+                return Err(Error::from(format!(
+                    "linux vbios: reset apply failed ({apply_err}); removed conf/payload files were \
+                     restored and runtime bindings were restored (re-probed to stock before \
+                     failure: {reprobed_desc}); notes: {}",
+                    notes.join("; ")
+                )));
+            }
             return Err(Error::from(format!(
                 "linux vbios: reset apply failed ({apply_err}); removed conf/payload files were \
-                 restored; notes: {}",
+                 restored, but runtime recovery failed for {} (re-probed to stock before failure: \
+                 {reprobed_desc}); notes: {}",
+                recovery_errors.join(", "),
                 notes.join("; ")
             )));
         }
@@ -2917,6 +3192,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// auto-apply rollback recovery failure must carry both contexts: files
+    /// were rolled back, but driver recovery failed.
+    #[test]
+    fn auto_apply_recovery_failure_reports_rollback_context() {
+        let root = temp_root("auto-recovery-fail");
+        let bdf = "0000:03:00.0";
+        fake_machine(&root, bdf, 0x1F08);
+        std::thread::spawn({
+            let dir = root.join("proc/driver/nvidia/gpus").join(bdf);
+            let uevent = root
+                .join("sys/bus/pci/devices")
+                .join(bdf)
+                .join("driver/uevent");
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let _ = std::fs::write(uevent, "DRIVER=vfio-pci\n");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+        std::fs::create_dir_all(root.join(PAYLOAD_DIR_REL)).unwrap();
+        std::fs::create_dir_all(root.join(CONF_REL).parent().unwrap()).unwrap();
+        let old_conf = "# pre-existing conf\n";
+        std::fs::write(root.join(CONF_REL), old_conf).unwrap();
+        let mut dump = Vec::new();
+        push_image(&mut dump, [0x55, 0xAA], 0, 0x1F08, false, 0x18, None);
+        let req = SetRequest {
+            device: Some(bdf.to_string()),
+            image: None,
+            payload: Some(dump),
+            patch: VbiosPatchSet::default(),
+            mode: ApplyMode::Hot,
+            assume_yes: true,
+            auto_apply: true,
+            auto_apply_polls: 1,
+            dry_run: false,
+        };
+        let err = set_vbios_payload(&root, &req).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("auto-apply rolled back this run's payload/conf changes"),
+            "{msg}"
+        );
+        assert!(msg.contains("driver recovery failed"), "{msg}");
+        assert!(msg.contains("vfio-pci"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(CONF_REL)).unwrap(),
+            old_conf
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(root.join(PAYLOAD_DIR_REL))
+            .unwrap()
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// minor → BDF 映射（fake machine 的 Device Minor 行）。
     #[test]
     fn bdf_for_minor_maps() {
@@ -3113,34 +3445,109 @@ mod tests {
     }
 
     #[test]
-    fn auto_apply_verdict_uses_only_new_log_lines() {
+    fn auto_apply_verdict_uses_only_new_log_lines_and_target_bdf() {
+        let bdf = "0000:03:00.0";
+        let up = DeviceUpProbe::Up;
         let before = vec!["old rejected override line".to_string()];
         let after = before.clone();
         assert!(new_log_lines(&before, &after).is_empty());
         assert_eq!(
-            auto_apply_verdict(true, &new_log_lines(&before, &after)),
+            auto_apply_verdict(bdf, &up, &new_log_lines(&before, &after)),
             AutoApplyVerdict::Accepted { selected: false }
         );
-        let after_selected = vec![
-            before[0].clone(),
-            "vbios_override: selected: 123 bytes".to_string(),
-        ];
+        let target_selected = "NVRM: vbios_override: GPU 0000:03:00 selected: 123 bytes from offset 0x0 staged for GSP".to_string();
+        let after_selected = vec![before[0].clone(), target_selected.clone()];
         assert_eq!(
-            auto_apply_verdict(true, &new_log_lines(&before, &after_selected)),
+            auto_apply_verdict(bdf, &up, &new_log_lines(&before, &after_selected)),
             AutoApplyVerdict::Accepted { selected: true }
         );
-        let after_rejected = vec![
-            before[0].clone(),
-            "vbios_override: rejected override at image-validation (0x12)".to_string(),
-        ];
+        let target_rejected = "NVRM: vbios_override: GPU 0000:03:00 rejected override at image-validation (0x12); using stock VBIOS".to_string();
+        let after_rejected = vec![before[0].clone(), target_rejected.clone()];
         assert_eq!(
-            auto_apply_verdict(true, &new_log_lines(&before, &after_rejected)),
+            auto_apply_verdict(bdf, &up, &new_log_lines(&before, &after_rejected)),
             AutoApplyVerdict::Rejected
         );
-        assert_eq!(auto_apply_verdict(false, &[]), AutoApplyVerdict::DeviceDown);
+        // Interleaved rejection line from another GPU in the same window
+        // must not trigger rollback of the healthy target.
+        let other_rejected = "NVRM: vbios_override: GPU 0000:04:00 rejected override at image-validation (0x12); using stock VBIOS".to_string();
+        let other_selected = "NVRM: vbios_override: GPU 0000:04:00 selected: 99 bytes from offset 0x0 staged for GSP".to_string();
+        let interleaved = vec![before[0].clone(), other_rejected.clone(), other_selected];
+        assert_eq!(
+            auto_apply_verdict(bdf, &up, &new_log_lines(&before, &interleaved)),
+            AutoApplyVerdict::Accepted { selected: false }
+        );
+        assert_eq!(
+            auto_apply_verdict(bdf, &DeviceUpProbe::Down, &[other_rejected.clone()]),
+            AutoApplyVerdict::DeviceDown
+        );
+        // Target rejection still wins over an unavailable probe (fail-safe).
+        let unavailable = DeviceUpProbe::ProbeUnavailable {
+            procfs_present: true,
+            reason: "nvidia-smi pci.bus_id probe unavailable: spawn failed".to_string(),
+        };
+        assert_eq!(
+            auto_apply_verdict(bdf, &unavailable, &[target_rejected.clone()]),
+            AutoApplyVerdict::Rejected
+        );
+        assert_eq!(
+            auto_apply_verdict(bdf, &unavailable, &[]),
+            AutoApplyVerdict::ProbeUnavailable {
+                procfs_present: true,
+                reason: "nvidia-smi pci.bus_id probe unavailable: spawn failed".to_string(),
+            }
+        );
+        assert_eq!(
+            auto_apply_verdict(bdf, &DeviceUpProbe::Down, &[]),
+            AutoApplyVerdict::DeviceDown
+        );
+        // Kernel GPU token uses `%04x:%02x:%02x`; match canonical and fake BDFs.
+        assert!(log_line_matches_bdf(&target_rejected, "0000:03:00.0"));
+        assert!(log_line_matches_bdf(&target_rejected, "0000-03-00-0"));
+        assert!(!log_line_matches_bdf(&other_rejected, "0000:03:00.0"));
+        assert!(!log_line_matches_bdf(&other_rejected, "0000-03-00-0"));
         assert!(bdf_matches_smi("00000000:01:00.0", "0000:01:00.0"));
         assert!(bdf_matches_smi("0000:01:00.0", "0000:01:00.0"));
         assert!(!bdf_matches_smi("00000000:02:00.0", "0000:01:00.0"));
+    }
+
+    #[test]
+    fn wait_device_up_distinguishes_probe_unavailable_from_down() {
+        let root = temp_root("probe-state");
+        let bdf = "0000:03:00.0";
+        fake_machine(&root, bdf, 0x1F08);
+        let fast = std::time::Duration::from_millis(1);
+        assert_eq!(
+            wait_device_up_with(&root, bdf, 2, fast, false, |_| panic!(
+                "fake root must not run the host acceptance probe"
+            )),
+            DeviceUpProbe::Up
+        );
+        assert_eq!(
+            wait_device_up_with(&root, bdf, 2, fast, true, |_| Err(
+                "nvidia-smi missing".to_string()
+            )),
+            DeviceUpProbe::ProbeUnavailable {
+                procfs_present: true,
+                reason: "nvidia-smi missing".to_string(),
+            }
+        );
+        assert_eq!(
+            wait_device_up_with(&root, bdf, 2, fast, true, |_| Ok(true)),
+            DeviceUpProbe::Up
+        );
+        assert_eq!(
+            wait_device_up_with(&root, bdf, 2, fast, true, |_| Ok(false)),
+            DeviceUpProbe::Down
+        );
+        std::fs::remove_dir_all(root.join("proc/driver/nvidia/gpus").join(bdf)).unwrap();
+        assert_eq!(
+            wait_device_up_with(&root, bdf, 1, fast, true, |_| Err(
+                "nvidia-smi missing".to_string()
+            )),
+            DeviceUpProbe::Down,
+            "missing procfs entry is DeviceDown even if the probe tool is missing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3561,6 +3968,70 @@ mod tests {
         assert!(failing.join(CONF_REL).is_file(), "conf must be restored");
         assert_eq!(std::fs::read(&payload_path).unwrap(), [5, 6, 7, 8]);
         let _ = std::fs::remove_dir_all(&failing);
+    }
+
+    /// reset --mode hot across two targets: if the second target's bind
+    /// fails after the first was already re-probed to stock, the earlier
+    /// target must be hot-reapplied with the restored staged files and the
+    /// error must report which target was re-probed.
+    #[test]
+    fn reset_hot_multi_gpu_failure_restores_reprobed_target_and_files() {
+        let root = temp_root("reset-multi-hot");
+        let bdf1 = "0000:03:00.0";
+        let bdf2 = "0000:04:00.0";
+        fake_machine(&root, bdf1, 0x2504);
+        fake_machine(&root, bdf2, 0x2504);
+        let payload_dir = root.join(PAYLOAD_DIR_REL);
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        let payload = vec![7u8; 16];
+        let sha = sha256_hex(&payload);
+        let name1 = format!("{bdf1}-{}.bin", &sha[..16]);
+        let name2 = format!("{bdf2}-{}.bin", &sha[..16]);
+        std::fs::write(payload_dir.join(&name1), &payload).unwrap();
+        std::fs::write(payload_dir.join(&name2), &payload).unwrap();
+        let conf = serialize_conf(&[
+            ConfDevice {
+                bdf: bdf1.to_string(),
+                size: payload.len(),
+                image_rel: format!("nvoc/{name1}"),
+            },
+            ConfDevice {
+                bdf: bdf2.to_string(),
+                size: payload.len(),
+                image_rel: format!("nvoc/{name2}"),
+            },
+        ]);
+        let conf_path = root.join(CONF_REL);
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+        std::fs::write(&conf_path, &conf).unwrap();
+        // Make only the second target's hot re-probe fail: its unbind write
+        // hits a directory (EISDIR) after the first target was re-probed.
+        let drv2 = root.join("sys/bus/pci/devices").join(bdf2).join("driver");
+        std::fs::remove_file(drv2.join("unbind")).unwrap();
+        std::fs::create_dir(drv2.join("unbind")).unwrap();
+
+        let err = reset_vbios_payload_with_assume_yes(&root, None, ApplyMode::Hot, false, false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("restored"), "{msg}");
+        assert!(msg.contains(bdf2), "{msg}");
+        assert!(msg.contains("re-probed to stock before failure"), "{msg}");
+        assert!(msg.contains(bdf1), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "recovery: re-applied staged override on {bdf1} after reset rollback"
+            )),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&conf_path).unwrap(), conf);
+        assert_eq!(std::fs::read(payload_dir.join(&name1)).unwrap(), payload);
+        assert_eq!(std::fs::read(payload_dir.join(&name2)).unwrap(), payload);
+        assert_eq!(
+            std::fs::read_to_string(root.join("sys/bus/pci/drivers/nvidia/bind")).unwrap(),
+            bdf1,
+            "the earlier re-probed target must be bound back with the restored override"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

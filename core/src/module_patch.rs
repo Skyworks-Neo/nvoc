@@ -129,9 +129,11 @@ _kgspVbiosOverridePrepare(OBJGPU *pGpu, KernelGsp *pKernelGsp, NvU64 memdescFlag
         status = NV_ERR_INVALID_ARGUMENT;
         goto done;
     }
-    /* Upstream reference chip scope (M4): only Turing/Ampere/Ada/Blackwell
-     * chips whose GSP boot-args/registry staging was validated may consume
-     * the override; anything else fails closed with a visible rejected log. */
+    /* Upstream reference chip scope (M4): Turing/Ampere/Ada/Blackwell chips
+     * follow the GSP boot-args/registry staging model; only Turing 2080 Ti has
+     * live evidence, so siblings are accepted by the model and fail closed
+     * (NV_ERR_NOT_SUPPORTED -> stock) when the staged override is rejected.
+     * Anything outside this list fails closed with a visible rejected log. */
     stage = "chip-scope";
     if (!(IsTU102(pGpu) || IsTU104(pGpu) || IsTU106(pGpu) || IsTU116(pGpu) ||
           IsTU117(pGpu) ||

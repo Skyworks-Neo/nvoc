@@ -1067,11 +1067,7 @@ def _ext_pt(i: int, slots: list[tuple[float, float]], bank: int = 0) -> dict:
     }
 
 
-def test_extract_ext_curves_turing_gpc_only_fail_closed() -> None:
-    # Turing's populated GPC ext slots are not a fabric relation (the driver
-    # relation is table_available=false there). Without a relation block (old
-    # pynvoc) the GPC-only shape must stay unattributed, not fall back to the
-    # Ampere/Ada pool guess.
+def test_extract_ext_curves_turing_four_slots() -> None:
     pts = [
         _ext_pt(
             i,
@@ -1084,16 +1080,7 @@ def test_extract_ext_curves_turing_gpc_only_fail_closed() -> None:
         )
         for i in range(12)
     ]
-    assert extract_ext_curves({"segments": [_ext_seg("gpc", 0, 11)], "points": pts}) == []
-
-    out = extract_ext_curves({
-        **{"segments": [_ext_seg("gpc", 0, 11)], "points": pts},
-        "fabric_relations": {
-            "table_available": True,
-            "roster": ["xbar", "sys", "msd", "host"],
-            "edges": [],
-        },
-    })
+    out = extract_ext_curves({"segments": [_ext_seg("gpc", 0, 11)], "points": pts})
     assert [(e["owner"], e["slot"], e["label"]) for e in out] == [
         ("gpc", 0, "XBAR"),
         ("gpc", 1, "SYS"),

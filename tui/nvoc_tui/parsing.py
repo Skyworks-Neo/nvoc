@@ -912,9 +912,7 @@ def build_vf_curves(
 # Each 488B private record carries optional EXT slots (+0x74+0x10*k pairs)
 # gated by the record's +0x2C/+0x40 extension markers. The slots pack the
 # curve domains that do NOT have their own main record block, ascending:
-#   Turing (only GPC as main records): driver fabric relation is
-#   table_available=false, so GPC-only tables fail closed unattributed
-#   instead of fabricating XBAR/SYS/MSD/HOST labels.
+#   Turing (only GPC as main records): 4 slots = XBAR/SYS/MSD/HOST.
 #   Ampere (XBAR promoted to its own #127..253 block): the gpc block is
 #   base-only and the XBAR block fills 3 slots = SYS/MSD/HOST.
 #   Ada (MSD promoted too): the XBAR block fills 2 slots = SYS/HOST —
@@ -984,8 +982,8 @@ def extract_ext_curves(clk_data: dict[str, Any] | None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     main_domains = {d for _, _, _, d in ranges}
     # The driver's own ext relation wins when present: fail closed if the
-    # table could not derive it (Turing's populated GPC slots are not a
-    # fabricated SYS curve), else follow its roster order verbatim.
+    # table could not derive it (e.g. undecoded ext slots), else follow its
+    # roster order verbatim.
     if "fabric_relations" in clk_data:
         relations = clk_data.get("fabric_relations")
         if (
@@ -998,15 +996,8 @@ def extract_ext_curves(clk_data: dict[str, Any] | None) -> list[dict[str, Any]]:
             return []
         roster = [item.upper() for item in raw_roster if isinstance(item, str) and item]
     else:
-        # Old pynvoc without the relation block: the pool-minus-mains rule is
-        # live-verified for the Ampere/Ada packing (xbar/msd promoted to their
-        # own main blocks). A GPC-ONLY table with populated ext slots is the
-        # Turing shape — the driver relation is table_available=false there
-        # and those slots are NOT a fabric relation, so attribute nothing
-        # rather than fabricating XBAR/SYS/MSD/HOST labels.
-        gpc_only = bool(series) and all(d == "gpc" for _, _, _, d in ranges)
-        if gpc_only:
-            return []
+        # Old pynvoc without the relation block: the pool-minus-mains rule
+        # (live-verified packing per generation).
         roster = [nm for nm in EXT_POOL if nm.lower() not in main_domains]
     for (owner, k), (volts, freqs) in series.items():
         label = roster[k] if k < len(roster) else None

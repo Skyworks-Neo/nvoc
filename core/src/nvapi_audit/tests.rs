@@ -200,6 +200,124 @@ fn catalog_fields_match_captured_probe_shapes() {
     );
 }
 
+/// Exact field-list pins for catalog probes with declared `fields` that are
+/// not present in the captured 2080 Ti fixture. Bidirectional `assert_eq!`
+/// keeps accidental catalog field renames/additions visible; the coverage
+/// test below ensures no probe with fields can fall through both mechanisms.
+const UNCAPTURED_PROBE_FIELD_PINS: &[(&str, &[&str])] = &[
+    (
+        "meta.diff-vbios",
+        &[
+            "left_len",
+            "right_len",
+            "common_prefix_len",
+            "common_suffix_len",
+            "runs_total",
+        ],
+    ),
+    (
+        "info.get-vbios",
+        &[
+            "version",
+            "checksums_ok",
+            "image_len",
+            "image_cap",
+            "requested_image_cap",
+            "driver_capped",
+            "warnings",
+            "image_readout_scope",
+            "image_chain",
+            "image_cap_note",
+            "security_flags",
+            "security_decoded",
+            "oem_info",
+            "mxm_version",
+            "status_string",
+            "status_string_raw",
+            "status_string_note",
+            "status_string_known_sentinel",
+        ],
+    ),
+    ("info.get-vbios-override", &["error", "adapters"]),
+    (
+        "info.get-edid",
+        &["display_id", "bytes", "edid_hex", "interpreted"],
+    ),
+    (
+        "info.get-i2c",
+        &["bytes", "data", "count", "responding", "addresses"],
+    ),
+    ("info.get-i2c-scan", &["count", "responding", "addresses"]),
+    (
+        "perf.get-framerate-limit",
+        &[
+            "supported",
+            "status_code",
+            "status_name",
+            "fps",
+            "drs_setting_id",
+            "unset",
+            "note",
+        ],
+    ),
+    (
+        "perf.profile-show",
+        &[
+            "schema_version",
+            "kind",
+            "name",
+            "created_utc",
+            "updated_utc",
+            "note",
+            "gpu",
+            "domains",
+            "baseline",
+            "validation",
+        ],
+    ),
+    ("perf.profile-diff", &["profile", "domains"]),
+];
+
+#[test]
+fn catalog_fields_pin_uncaptured_probes_and_cover_every_probe() {
+    let fixture: Value =
+        serde_json::from_str(AUDIT_PROBE_SHAPES_FIXTURE).expect("captured shape fixture JSON");
+    let captured = fixture["probes"]
+        .as_object()
+        .expect("fixture probes object");
+    let pinned: std::collections::BTreeSet<&str> = UNCAPTURED_PROBE_FIELD_PINS
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(
+        pinned.len(),
+        UNCAPTURED_PROBE_FIELD_PINS.len(),
+        "uncaptured probe pins must have unique ids"
+    );
+    for (id, fields) in UNCAPTURED_PROBE_FIELD_PINS {
+        let entry = find_probe(id).unwrap_or_else(|| panic!("pin has unknown probe {id}"));
+        assert!(
+            !fields.is_empty(),
+            "pin for {id} must not be empty — captured probes belong in the fixture test"
+        );
+        assert!(
+            !captured.contains_key(*id),
+            "probe {id} is in the captured fixture; remove its reference pin"
+        );
+        assert_eq!(entry.fields, *fields, "probe {id}");
+    }
+    for entry in catalog() {
+        if entry.fields.is_empty() {
+            continue;
+        }
+        assert!(
+            captured.contains_key(entry.id.as_str()) || pinned.contains(entry.id.as_str()),
+            "probe {} declares fields but is covered by neither {AUDIT_PROBE_SHAPES_FIXTURE:?} nor UNCAPTURED_PROBE_FIELD_PINS",
+            entry.id
+        );
+    }
+}
+
 #[test]
 fn env_stripping_removes_all_nvoc_controls() {
     let stripped_names = [

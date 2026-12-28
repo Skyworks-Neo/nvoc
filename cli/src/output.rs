@@ -3650,10 +3650,9 @@ pub(super) fn format_private_vfp_output(output: &Value) -> Vec<String> {
     // ── Extended-section per-domain current pairs ──
     // Slots @+0x074+0x10*k (freq MHz / volt µV) pack the curve domains
     // WITHOUT their own main record block, ascending — Turing (only gpc
-    // main, driver fabric relation table_available=false) fail-closes
-    // unattributed; Ampere (xbar main): SYS/MSD/HOST; Ada (msd main
-    // too): SYS/HOST (live A/B: the 35-distinct 225..1335 slot is HOST,
-    // not MSD). Reported per owning segment so
+    // main): XBAR/SYS/MSD/HOST; Ampere (xbar main): SYS/MSD/HOST; Ada
+    // (msd main too): SYS/HOST (live A/B: the 35-distinct 225..1335
+    // slot is HOST, not MSD). Reported per owning segment so
     // multi-block tables never mix.
     if !ext_stats.is_empty() {
         // Print the roster THIS table resolves to, not the pool the rule
@@ -7719,9 +7718,10 @@ mod tests {
         assert!(!text.contains("(HOST)"), "{text}");
         assert!(!text.contains("MSD"), "{text}");
 
-        // relation block present but table_available=false (e.g. Turing's
-        // GPC-only ext slots): the relation was READ and refused — say that,
-        // not "no fabric relation in this payload".
+        // relation block present but table_available=false (e.g. a table
+        // whose ext slots could not be decoded, Blackwell): the relation was
+        // READ and refused — say that, not "no fabric relation in this
+        // payload".
         let refused = payload(Some(json!({
             "source": "vftable-ext", "table_available": false,
             "roster": [], "edges": [],
