@@ -21,6 +21,7 @@ CRATES = [
     "cli-common",
     "cli",
     "auto-optimizer",
+    "bench",
     "srv",
     "cli-stressor-rs",
     "nvoc-python",

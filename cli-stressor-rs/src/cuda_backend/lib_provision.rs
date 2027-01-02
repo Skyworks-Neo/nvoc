@@ -766,7 +766,7 @@ fn cache_root(requested: &str) -> Result<PathBuf, BackendError> {
 
 /// Build major must match the compile-time CUDA feature (cudarc's candidate
 /// names and bindings come from exactly one generation).
-fn build_cuda_major() -> u32 {
+pub(crate) fn build_cuda_major() -> u32 {
     if cfg!(feature = "cuda13") {
         13
     } else if cfg!(feature = "cuda11") {

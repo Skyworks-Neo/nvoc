@@ -84,7 +84,10 @@ impl CudaBackend {
     /// the operand element type, `CT` the C output element type (they differ
     /// for the cublasLt FP8/FP4 paths: u8 operands, f16 outputs).
     #[allow(clippy::too_many_arguments)]
-    fn run_gemm_verify<AB: DeviceRepr + ValidAsZeroBits, CT: DeviceRepr + ValidAsZeroBits>(
+    pub(crate) fn run_gemm_verify<
+        AB: DeviceRepr + ValidAsZeroBits,
+        CT: DeviceRepr + ValidAsZeroBits,
+    >(
         &mut self,
         spec: &PrecisionSpec,
         a_devs: &[cudarc::driver::CudaSlice<AB>],

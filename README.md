@@ -32,6 +32,7 @@ This section is the canonical component inventory for the monorepo. `CONTRIBUTIN
 |----------------------------------------|---|---|
 | NVOC-AUTO-OPTIMIZER                    | [auto-optimizer/](./auto-optimizer/) | Rust CLI for V-F curve export/import, autoscan, result fixing, and retained VFP reset workflows. Use NVOC-CLI for GPU discovery, status, general resets, and NVAPI / NVML setting writes. |
 | NVOC-CLI                               | [cli/](./cli/) | Focused Rust wrapper over `nvoc-core` with flat function-style commands and NVAPI/NVML backend selection. |
+| NVBENCH                                | [bench/](./bench/) | Run the fixed 4096² GPU benchmark, inspect read-only hardware and unlock evidence, and save or opt in to submitting a score. |
 | NVOC-STRESSOR CUDA (Rust, recommended) | [cli-stressor-rs/](./cli-stressor-rs/) | Rust CUDA stress tool for CUDA-capable systems and native Rust pipeline usage. |
 | NVOC-STRESSOR OpenCL                   | [cli-stressor-opencl/](./cli-stressor-opencl/) | Lightweight OpenCL stress tool for broader backend coverage without CUDA-specific dependencies. |
 | NVOC-GUI                               | [gui/](./gui/) | Python GUI frontend for dashboard, autoscan, overclock, V-F curve, fan control, and live CLI output workflows. |
@@ -195,6 +196,29 @@ cargo build --release
 
 The binary is emitted at `auto-optimizer/target/release/nvoc-auto-optimizer` (Linux) or
 `auto-optimizer\target\release\nvoc-auto-optimizer.exe` (Windows).
+
+### NVBench
+
+Run these commands from the workspace root. Build `nvbench` separately so the
+CLI's privileged core features stay out of the benchmark.
+
+```bash
+cargo build --locked --release -p nvoc-bench --features cuda12
+./target/release/nvbench --no-upload --save score.json
+cargo run --locked -p nvoc-bench -- --from-receipt score.json --json
+```
+
+The live benchmark reads GPU settings without changing them. It checks for
+`unlock.json` in the working directory and then beside the executable. Use
+`--unlock-json` or `--compat-json` to select a report explicitly. To keep a run
+fully offline, supply the CUDA libraries with `--cuda-lib-dir`. Missing runtime
+libraries can otherwise trigger the stressor's existing package download.
+
+Review `score.json` before sharing. A saved run needs no CUDA installation.
+Pass `--from-receipt score.json --upload` to submit it to `https://bench.skyw.top`.
+HTTPS uploads invoke system `curl` (`curl.exe` on Windows 10 1803+ or `curl` on Linux/macOS).
+Interactive submission defaults to **No**. JSON and noninteractive runs require
+explicit `--upload`.
 
 ### CUDA stressor and single-binary optimizer
 
@@ -397,6 +421,7 @@ Do not use the OpenCL stressor as the final stability gate for overclocking. It 
 ```text
 nvoc/
 ├── auto-optimizer/       # Rust CLI core and autoscan implementation
+├── bench/                # NVBench read-only GPU benchmark and submission client
 ├── cli-stressor-opencl/  # OpenCL stress workload
 ├── gui/                  # Python GUI frontend
 ├── srv/                  # Closed-loop control service (fan PID) + HTTP control plane
@@ -440,6 +465,7 @@ NVOC 是一个 NVIDIA GPU 超频与稳定性工具的 monorepo。核心是 Rust 
 |-----------------------------|---|---|
 | NVOC-AUTO-OPTIMIZER         | [auto-optimizer/](./auto-optimizer/) | Rust CLI，负责 V-F 曲线导入导出、autoscan、结果后处理和保留的 VFP 重置流程。GPU 发现、状态读取、通用重置和 NVAPI / NVML 写入由 NVOC-CLI 负责。 |
 | NVOC-CLI                    | [cli/](./cli/) | `nvoc-core` 的精简 Rust 包装器，提供扁平函数式命令和 NVAPI/NVML 后端选择。 |
+| NVBENCH                     | [bench/](./bench/) | 运行固定 4096² 矩阵乘法测试，只读采集硬件及解锁证据，保存成绩或选择提交。 |
 | NVOC-STRESSOR CUDA（Rust，推荐） | [cli-stressor-rs/](./cli-stressor-rs/) | 面向 CUDA 环境与 Rust 原生流水线的 Rust CUDA 压力测试工具。 |
 | NVOC-STRESSOR OpenCL        | [cli-stressor-opencl/](./cli-stressor-opencl/) | 轻量 OpenCL 压力测试工具，用于不依赖 CUDA 专有依赖的后端覆盖。 |
 | NVOC-GUI                    | [gui/](./gui/) | Python 图形界面，提供 Dashboard、Autoscan、Overclock、V-F Curve、Fan Control 和实时 CLI 输出。 |
@@ -596,6 +622,25 @@ cargo build --release
 
 构建产物位于 `auto-optimizer/target/release/nvoc-auto-optimizer`（Linux）或
 `auto-optimizer\target\release\nvoc-auto-optimizer.exe`（Windows）。
+
+### NVBench
+
+在仓库根目录单独构建 `nvbench`，避免引入 CLI 启用的高权限核心功能。
+
+```bash
+cargo build --locked --release -p nvoc-bench --features cuda12
+./target/release/nvbench --no-upload --save score.json
+cargo run --locked -p nvoc-bench -- --from-receipt score.json --json
+```
+
+测试只读取 GPU 设置。程序依次在当前目录和可执行文件所在目录查找 `unlock.json`，
+也可用 `--unlock-json` 或 `--compat-json` 指定报告。完全离线运行时，请通过
+`--cuda-lib-dir` 指定本地 CUDA 库，否则缺少运行库时可能触发压力测试工具已有的下载流程。
+
+请在分享前检查 `score.json`。读取已保存的成绩无需安装 CUDA。使用
+`--from-receipt score.json --upload` 可将成绩提交到 `https://bench.skyw.top`。
+HTTPS 上传调用系统 `curl`（Windows 10 1803+ 使用 `curl.exe`，Linux/macOS 使用 `curl`）。
+交互提示默认不提交。JSON 模式和非交互模式仅在显式传入 `--upload` 时提交。
 
 ###（可选）构建 CUDA 压力测试工具
 

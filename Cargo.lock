@@ -1163,6 +1163,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvoc-bench"
+version = "0.3.1-alpha.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cli-stressor-rs",
+ "nvml-wrapper",
+ "nvoc-cli-common",
+ "nvoc-core",
+ "nvoc-vbios",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "nvoc-cli"
 version = "0.3.1-alpha.1"
 dependencies = [
