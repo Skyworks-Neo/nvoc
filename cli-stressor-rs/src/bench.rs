@@ -253,16 +253,25 @@ mod cuda {
         (error / norm).sqrt()
     }
 
+    struct PrecisionPlan<T> {
+        dtype: LtDtype,
+        type_code: u32,
+        convert: fn(f32) -> T,
+    }
+
     fn measure<T: DeviceRepr + ValidAsZeroBits + Copy + Into<f32>>(
         backend: &mut CudaBackend,
         cfg: &BenchSuiteConfig,
         spec: &PrecisionSpec,
-        dtype: LtDtype,
-        type_code: u32,
-        convert: fn(f32) -> T,
+        plan: PrecisionPlan<T>,
         nvml_target: Option<(u32, [u8; 16])>,
         samples: &mut Vec<TelemetrySample>,
     ) -> Result<(f64, f64, u64), BackendError> {
+        let PrecisionPlan {
+            dtype,
+            type_code,
+            convert,
+        } = plan;
         let key = LtShapeKey {
             dtype,
             size: N as u32,
@@ -322,7 +331,7 @@ mod cuda {
                 Ok(start.elapsed().as_secs_f64())
             };
             let index = fastest(count, |i| time(i, 1, 3))?;
-            let elapsed = if let Some((idx, uuid)) = nvml_target {
+            if let Some((idx, uuid)) = nvml_target {
                 use std::sync::{
                     Arc,
                     atomic::{AtomicBool, Ordering},
@@ -348,8 +357,7 @@ mod cuda {
                 result?
             } else {
                 time(index, cfg.warmup_iters, cfg.iters)?
-            };
-            elapsed
+            }
         };
         if seconds <= 0.0 {
             return Err(driver_error("GEMM timer did not advance"));
@@ -473,6 +481,8 @@ mod cuda {
             .as_deref()
             .map(|dir| preload(dir, major))
             .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = provisioned_dir;
         if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
             return Err("NVRTC unavailable, required for ride-on-load SDC verification".into());
         }
@@ -550,9 +560,11 @@ mod cuda {
                         &mut backend,
                         cfg,
                         &spec,
-                        LtDtype::F32,
-                        0,
-                        std::convert::identity::<f32>,
+                        PrecisionPlan {
+                            dtype: LtDtype::F32,
+                            type_code: 0,
+                            convert: std::convert::identity::<f32>,
+                        },
                         nvml_target,
                         &mut samples,
                     ),
@@ -563,9 +575,11 @@ mod cuda {
                         &mut backend,
                         cfg,
                         &spec,
-                        LtDtype::Tf32,
-                        0,
-                        std::convert::identity::<f32>,
+                        PrecisionPlan {
+                            dtype: LtDtype::Tf32,
+                            type_code: 0,
+                            convert: std::convert::identity::<f32>,
+                        },
                         nvml_target,
                         &mut samples,
                     ),
@@ -576,9 +590,11 @@ mod cuda {
                         &mut backend,
                         cfg,
                         &spec,
-                        LtDtype::F16,
-                        2,
-                        f16::from_f32,
+                        PrecisionPlan {
+                            dtype: LtDtype::F16,
+                            type_code: 2,
+                            convert: f16::from_f32,
+                        },
                         nvml_target,
                         &mut samples,
                     ),
@@ -589,9 +605,11 @@ mod cuda {
                         &mut backend,
                         cfg,
                         &spec,
-                        LtDtype::Bf16,
-                        3,
-                        bf16::from_f32,
+                        PrecisionPlan {
+                            dtype: LtDtype::Bf16,
+                            type_code: 3,
+                            convert: bf16::from_f32,
+                        },
                         nvml_target,
                         &mut samples,
                     ),
