@@ -216,6 +216,7 @@ libraries can otherwise trigger the stressor's existing package download.
 
 Review `score.json` before sharing. A saved run needs no CUDA installation.
 Pass `--from-receipt score.json --upload` to submit it to `https://bench.skyw.top`.
+HTTPS uploads invoke system `curl` (`curl.exe` on Windows 10 1803+ or `curl` on Linux/macOS).
 Interactive submission defaults to **No**. JSON and noninteractive runs require
 explicit `--upload`.
 
@@ -638,6 +639,7 @@ cargo run --locked -p nvoc-bench -- --from-receipt score.json --json
 
 请在分享前检查 `score.json`。读取已保存的成绩无需安装 CUDA。使用
 `--from-receipt score.json --upload` 可将成绩提交到 `https://bench.skyw.top`。
+HTTPS 上传调用系统 `curl`（Windows 10 1803+ 使用 `curl.exe`，Linux/macOS 使用 `curl`）。
 交互提示默认不提交。JSON 模式和非交互模式仅在显式传入 `--upload` 时提交。
 
 ###（可选）构建 CUDA 压力测试工具

@@ -148,6 +148,75 @@ fn decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn valid_mem_size(s: &str) -> bool {
+    let digits = s
+        .strip_suffix("GB")
+        .or_else(|| s.strip_suffix('G'))
+        .unwrap_or("");
+    (1..=3).contains(&digits.len()) && decimal(digits)
+}
+
+fn valid_dc_sku(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let Some(base) = parts.next() else {
+        return false;
+    };
+    if !matches!(
+        base,
+        "A2" | "A10"
+            | "A10G"
+            | "A10M"
+            | "A16"
+            | "A30"
+            | "A40"
+            | "A100"
+            | "A800"
+            | "H20"
+            | "H100"
+            | "H200"
+            | "H800"
+            | "GH200"
+            | "B100"
+            | "B200"
+            | "B300"
+            | "GB200"
+            | "GB300"
+            | "P4"
+            | "P40"
+            | "P100"
+            | "V100"
+            | "V100S"
+            | "T4"
+            | "L4"
+            | "L20"
+            | "L40"
+            | "L40S"
+    ) {
+        return false;
+    }
+    parts.all(|seg| {
+        matches!(
+            seg,
+            "PCIE"
+                | "SXM"
+                | "SXM2"
+                | "SXM3"
+                | "SXM4"
+                | "SXM5"
+                | "SXM6"
+                | "NVL"
+                | "NVL16"
+                | "HBM2"
+                | "HBM2E"
+                | "HBM3"
+                | "HBM3E"
+                | "3E"
+                | "FHHL"
+                | "MEZZ"
+        ) || valid_mem_size(seg)
+    })
+}
+
 /// Accept a contiguous product name only. In particular, never pass through
 /// arbitrary alphanumerics or isolated numbers from a diagnostic suffix.
 pub fn public_model(raw: &str) -> String {
@@ -165,8 +234,17 @@ pub fn public_model(raw: &str) -> String {
         let family = word(i);
         let sku = word(i + 1);
         match family {
+            "RTX" if sku == "PRO" => {
+                let raw_num = word(i + 2);
+                let number = raw_num.strip_suffix('D').unwrap_or(raw_num);
+                if !(2..=4).contains(&number.len()) || !decimal(number) {
+                    continue;
+                }
+                i += 3;
+            }
             "RTX" | "GTX" | "GT" | "QUADRO" | "CMP" => {
                 let number = sku.strip_suffix("HX").unwrap_or(sku);
+                let number = number.strip_suffix('D').unwrap_or(number);
                 let number = number
                     .strip_prefix(['A', 'K', 'M', 'P', 'T'])
                     .unwrap_or(number);
@@ -176,24 +254,45 @@ pub fn public_model(raw: &str) -> String {
                 i += 2;
             }
             "TITAN" if matches!(sku, "X" | "XP" | "RTX" | "V") => i += 2,
-            "A10" | "A16" | "A30" | "A40" | "A100" | "H100" | "H200" | "B100" | "B200" | "P100"
-            | "V100" | "L4" | "L40" | "L40S" | "T4"
-                if i > start =>
-            {
-                i += 1
+            tok if i > start && valid_dc_sku(tok) => {
+                i += 1;
             }
             _ => continue,
         }
-        for suffix in ["TI", "SUPER", "PASCAL", "ADA", "GENERATION"] {
-            if word(i) == suffix {
+        loop {
+            let w = word(i);
+            if matches!(
+                w,
+                "TI" | "SUPER"
+                    | "D"
+                    | "V2"
+                    | "PASCAL"
+                    | "ADA"
+                    | "BLACKWELL"
+                    | "GENERATION"
+                    | "PCIE"
+                    | "NVL"
+                    | "NVL16"
+                    | "HBM2"
+                    | "HBM2E"
+                    | "HBM3"
+                    | "HBM3E"
+                    | "SXM2"
+                    | "SXM4"
+                    | "SXM5"
+                    | "SXM6"
+                    | "AC"
+                    | "MAX-Q"
+                    | "WORKSTATION"
+                    | "SERVER"
+                    | "EDITION"
+                    | "EMBEDDED"
+            ) || valid_mem_size(w)
+            {
                 i += 1;
+            } else {
+                break;
             }
-        }
-        if let Some(size) = word(i).strip_suffix("GB")
-            && size.len() <= 2
-            && decimal(size)
-        {
-            i += 1;
         }
         if word(i) == "LAPTOP" && word(i + 1) == "GPU" {
             i += 2;
@@ -298,10 +397,11 @@ pub fn compute_canary(seed_hex: &str, pci_id: &str) -> Result<String> {
     Ok(hex(&result.finalize()[..8]))
 }
 
+const MAX_POW_DIFFICULTY: u32 = 24;
+
 pub fn solve_pow(challenge: &Challenge, fingerprint_hex: &str) -> Result<u64> {
-    // The hub requests 18, 20 or 22 bits. Bound work even for custom hubs.
     ensure!(
-        (1..=24).contains(&challenge.difficulty),
+        (1..=MAX_POW_DIFFICULTY).contains(&challenge.difficulty),
         "unsupported proof difficulty"
     );
     let prefix = Sha256::new().chain_update(format!("{}:{fingerprint_hex}:", challenge.challenge));
@@ -334,8 +434,59 @@ pub fn valid_driver(value: &str) -> bool {
         && value.split('.').all(|x| x.len() <= 5 && decimal(x))
 }
 
+pub fn normalize_payload(p: &mut Payload) {
+    p.client.tool = p.client.tool.trim().to_owned();
+    p.client.ver = p.client.ver.trim().to_owned();
+    p.client.unlocker_ver = p.client.unlocker_ver.trim().to_owned();
+    p.client.os = p.client.os.trim().to_owned();
+    p.client.nick = p.client.nick.trim().to_owned();
+    p.gpu.pci_id = canonical(&p.gpu.pci_id);
+    p.gpu.subsys_id = canonical(&p.gpu.subsys_id);
+    p.gpu.arch = canonical(&p.gpu.arch);
+    p.gpu.name = public_model(&p.gpu.name);
+    p.gpu.vbios = canonical(&p.gpu.vbios);
+    p.gpu.driver = p.gpu.driver.trim().to_owned();
+    p.unlock.status = canonical(&p.unlock.status);
+    p.unlock.evidence = p
+        .unlock
+        .evidence
+        .take()
+        .map(|s| canonical(&s))
+        .filter(|s| !s.is_empty());
+    p.unlock.pmc_boot_0 = canonical(&p.unlock.pmc_boot_0);
+    p.unlock.feat_plm = canonical(&p.unlock.feat_plm);
+    p.unlock.ss0 = canonical(&p.unlock.ss0);
+    p.unlock.ss1 = canonical(&p.unlock.ss1);
+    p.unlock.readout1 = canonical(&p.unlock.readout1);
+    if let Some(oc) = &mut p.oc {
+        oc.tuned_by = oc.tuned_by.trim().to_owned();
+    }
+}
+
+pub fn validate_challenge(c: &Challenge, now_unix: i64) -> Result<()> {
+    ensure!(
+        !c.challenge.is_empty()
+            && c.challenge.len() <= 256
+            && c.challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+        "invalid challenge token"
+    );
+    ensure!(
+        hex_digits(&c.seed_hex, 32),
+        "expected a 16-byte hex challenge seed"
+    );
+    ensure!(
+        (1..=MAX_POW_DIFFICULTY).contains(&c.difficulty),
+        "unsupported proof difficulty"
+    );
+    ensure!(c.expires_at > now_unix, "challenge expired");
+    Ok(())
+}
+
 /// Check the public contract before requesting a challenge and again before
-/// encoding. Physics scoring and quarantine decisions belong to the server.
+/// encoding. The gpu-bench hub is authoritative for cross-field physics,
+/// register consistency, and quarantine decisions for `status = "unlocked"`.
 pub fn validate_payload(p: &Payload) -> Result<()> {
     let c = &p.client;
     let g = &p.gpu;
@@ -556,11 +707,57 @@ mod tests {
             public_model("GeForce RTX 3070 Laptop GPU"),
             "GeForce RTX 3070 Laptop GPU"
         );
+        for (input, want) in [
+            ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB"),
+            ("NVIDIA Tesla V100-SXM2-16GB", "NVIDIA Tesla V100-SXM2-16GB"),
+            ("NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"),
+            ("NVIDIA H200 NVL", "NVIDIA H200 NVL"),
+            ("NVIDIA GH200 144G HBM3e", "NVIDIA GH200 144G HBM3e"),
+            ("NVIDIA RTX 6000D", "NVIDIA RTX 6000D"),
+            (
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            ),
+            ("NVIDIA A100-host01", ""),
+        ] {
+            assert_eq!(public_model(input), want, "for {input}");
+        }
         assert_eq!(public_model("NVIDIA host01"), "");
         assert_eq!(public_model("NVIDIA GeForce RTX 4070-host01"), "");
         let gpu: GPU =
             serde_json::from_str(r#"{"name":"host01 NVIDIA RTX A6000 S/N ABC123"}"#).unwrap();
         assert_eq!(gpu.name, "NVIDIA RTX A6000");
+    }
+
+    #[test]
+    fn normalize_and_validate_challenge_canonicalize_boundaries() {
+        let mut p = sample();
+        p.gpu.pci_id = " 10DE:2216 ".into();
+        p.gpu.subsys_id = " 196E:138B ".into();
+        p.gpu.arch = " GA102 ".into();
+        p.gpu.vbios = " 94.02.71.40.8A ".into();
+        p.unlock.feat_plm = " 0xFFFFFFFF ".into();
+        normalize_payload(&mut p);
+        assert_eq!(p.gpu.pci_id, "10de:2216");
+        assert_eq!(p.gpu.subsys_id, "196e:138b");
+        assert_eq!(p.gpu.arch, "ga102");
+        assert_eq!(p.gpu.vbios, "94.02.71.40.8a");
+        assert_eq!(p.unlock.feat_plm, "0xffffffff");
+
+        let ok = Challenge {
+            challenge: "v1.2100000000.18.000102030405060708090a0b0c0d0e0f.deadbeef.abcd".into(),
+            seed_hex: "000102030405060708090a0b0c0d0e0f".into(),
+            difficulty: 18,
+            expires_at: 200,
+        };
+        assert!(validate_challenge(&ok, 100).is_ok());
+        assert!(validate_challenge(&ok, 200).is_err());
+        let mut bad = ok.clone();
+        bad.challenge = "bad token!".into();
+        assert!(validate_challenge(&bad, 100).is_err());
+        let mut long = ok;
+        long.challenge = "a".repeat(257);
+        assert!(validate_challenge(&long, 100).is_err());
     }
 
     #[test]

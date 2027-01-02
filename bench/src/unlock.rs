@@ -54,6 +54,16 @@ const DIES: &[DieEntry] = &[
         pci_base: 0x1d00,
     },
     DieEntry {
+        name: "gv100",
+        chip_id: 0x140,
+        pci_base: 0x1d80,
+    },
+    DieEntry {
+        name: "gv11b",
+        chip_id: 0x14b,
+        pci_base: 0xffff,
+    },
+    DieEntry {
         name: "tu102",
         chip_id: 0x162,
         pci_base: 0x1e00,
@@ -109,6 +119,11 @@ const DIES: &[DieEntry] = &[
         pci_base: 0x2580,
     },
     DieEntry {
+        name: "gh100",
+        chip_id: 0x180,
+        pci_base: 0x2300,
+    },
+    DieEntry {
         name: "ad102",
         chip_id: 0x192,
         pci_base: 0x2680,
@@ -132,6 +147,16 @@ const DIES: &[DieEntry] = &[
         name: "ad107",
         chip_id: 0x197,
         pci_base: 0x2880,
+    },
+    DieEntry {
+        name: "gb100",
+        chip_id: 0x1a0,
+        pci_base: 0x2900,
+    },
+    DieEntry {
+        name: "gb102",
+        chip_id: 0x1a2,
+        pci_base: 0xffff,
     },
     DieEntry {
         name: "gb202",
@@ -171,18 +196,63 @@ fn device_id(pci_id: &str) -> Option<u16> {
     u16::from_str_radix(device, 16).ok()
 }
 
+pub fn parse_pci_bdf(raw: &str) -> Result<nvoc_core::PciAddress> {
+    let trimmed = raw.trim();
+    let full = if trimmed.matches(':').count() == 1 {
+        format!("0000:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    Ok(full.parse()?)
+}
+
+pub(crate) fn product_arch(name: &str) -> &'static str {
+    use nvoc_core::GpuType;
+    match nvoc_core::detect_gpu_type(name, "") {
+        GpuType::ServerBlackwell
+        | GpuType::WorkstationBlackwell
+        | GpuType::Desktop50Series
+        | GpuType::Mobile50Series
+        | GpuType::Gb10Soc => return "blackwell",
+        GpuType::ServerHopper => return "hopper",
+        GpuType::ServerVolta => return "volta",
+        _ => {}
+    }
+    for tok in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match tok.to_ascii_uppercase().as_str() {
+            "B100" | "B200" | "B300" | "GB200" | "GB300" | "BLACKWELL" => return "blackwell",
+            "H100" | "H200" | "H800" | "H20" | "GH200" => return "hopper",
+            "V100" | "V100S" => return "volta",
+            _ => {}
+        }
+    }
+    ""
+}
+
 pub fn pci_arch(pci_id: &str) -> &'static str {
     let Some(id) = device_id(pci_id) else {
         return "";
     };
-    // The VBIOS catalog starts with Turing. Keep the Pascal fallback
-    // and the hub's GB205 ID (also absent in older catalogs).
-    if id >= 0x1e00 && id != 0x2f02 && nvoc_vbios::families::device_info(id).is_none() {
+    let catalog_entry = nvoc_vbios::families::device_info(id).or_else(|| {
+        nvoc_vbios::families::EDITOR_ONLY
+            .iter()
+            .find(|e| e.id == id)
+    });
+    // The VBIOS catalog starts with Turing. Keep the Pascal/Volta fallback,
+    // GA100 list, and the hub's GB205 ID (absent in older catalogs).
+    if id >= 0x1e00
+        && id != 0x2f02
+        && catalog_entry.is_none()
+        && !nvoc_vbios::families::GA100_DEVICE_IDS.contains(&id)
+    {
         return "";
     }
-    DIES.iter()
-        .find(|die| die.pci_base == id & 0xff80)
-        .map_or("", |die| die.name)
+    if let Some(die) = DIES.iter().find(|die| die.pci_base == id & 0xff80) {
+        return die.name;
+    }
+    catalog_entry
+        .map(|entry| product_arch(entry.product))
+        .unwrap_or("")
 }
 
 fn architecture(boot: Option<u32>, pci_id: &str, label: &str) -> &'static str {
@@ -207,24 +277,115 @@ fn architecture(boot: Option<u32>, pci_id: &str, label: &str) -> &'static str {
     if name.starts_with("blackwell") || name == "gb2" {
         return "blackwell";
     }
+    if name.starts_with("gb1") {
+        return "gb100";
+    }
+    if name.starts_with("hopper") || name.starts_with("gh1") {
+        return "gh100";
+    }
+    if name.starts_with("volta") || name.starts_with("gv1") {
+        return "gv100";
+    }
     DIES.iter()
         .find(|die| die.name == name)
         .map_or("", |die| die.name)
 }
 
+fn arch_family(arch: &str) -> &'static str {
+    let a = arch.trim().to_ascii_lowercase();
+    if a.starts_with("gp10") || a == "pascal" {
+        "pascal"
+    } else if a.starts_with("gv1") || a == "volta" {
+        "volta"
+    } else if a.starts_with("tu1") || a == "turing" {
+        "turing"
+    } else if a.starts_with("ga10") || a == "ampere" {
+        "ampere"
+    } else if a.starts_with("gh1") || a == "hopper" {
+        "hopper"
+    } else if a.starts_with("ad10") || a == "ada" {
+        "ada"
+    } else if a.starts_with("gb1")
+        || a.starts_with("gb2")
+        || a == "blackwell"
+        || a == "blackwell-gb20x"
+    {
+        "blackwell"
+    } else {
+        ""
+    }
+}
+
+fn is_generic_arch(arch: &str) -> bool {
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "" | "pascal"
+            | "volta"
+            | "turing"
+            | "ampere"
+            | "hopper"
+            | "ada"
+            | "blackwell"
+            | "blackwell-gb20x"
+    )
+}
+
+pub fn arch_compatible(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    let fa = arch_family(&a);
+    let fb = arch_family(&b);
+    !fa.is_empty() && fa == fb && (is_generic_arch(&a) || is_generic_arch(&b))
+}
+
+pub fn prefer_specific_arch(existing: &str, incoming: &str) -> String {
+    let a = existing.trim().to_ascii_lowercase();
+    let b = incoming.trim().to_ascii_lowercase();
+    if !b.is_empty() && (a.is_empty() || (is_generic_arch(&a) && !is_generic_arch(&b))) {
+        b
+    } else {
+        a
+    }
+}
+
 pub(crate) fn is_blackwell(gpu: &GPU) -> bool {
     let arch = gpu.arch.trim().to_ascii_lowercase();
-    arch.starts_with("gb2")
+    arch.starts_with("gb1")
+        || arch.starts_with("gb2")
         || arch.starts_with("blackwell")
-        || pci_arch(&gpu.pci_id).starts_with("gb2")
+        || pci_arch(&gpu.pci_id).starts_with("gb")
 }
 
 fn ampere_or_ada(arch: &str) -> bool {
     arch.starts_with("ga10") || arch.starts_with("ad10") || matches!(arch, "ampere" | "ada")
 }
 
-/// No register access is required for this tier. An absent baseline cannot
-/// establish a gain, and lack of a positive measurement cannot prove a lock.
+fn consumer_ampere_or_ada(arch: &str) -> bool {
+    ampere_or_ada(arch) && arch != "ga100"
+}
+
+fn consumer_pascal_or_turing(arch: &str) -> bool {
+    (arch.starts_with("gp10") && arch != "gp100")
+        || arch.starts_with("tu1")
+        || matches!(arch, "pascal" | "turing")
+}
+
+fn unsupported_unlock_arch(gpu: &GPU, arch: &str) -> bool {
+    is_blackwell(gpu)
+        || arch.starts_with("gh1")
+        || arch == "hopper"
+        || arch.starts_with("gv1")
+        || arch == "volta"
+        || matches!(arch, "ga100" | "gp100")
+}
+
+/// No register access is required for this tier. Consumer Ampere/Ada verifies
+/// tensor unlock from FP16/FP32 >= 2.8; consumer Pascal/Turing requires an
+/// observed TPC gain or BAR1 >= 4096 MiB. Datacenter and Blackwell dies fail
+/// closed because throughput alone cannot prove an unlock there.
 pub fn derive_compute_verified(
     gpu: &GPU,
     bar1_mib: i32,
@@ -239,10 +400,19 @@ pub fn derive_compute_verified(
     } else {
         gpu.arch.trim().to_ascii_lowercase()
     };
-    let full_rate = bench.is_some_and(|b| {
-        b.fp32_tflops > 0.0 && (!ampere_or_ada(&arch) || b.fp16_tflops / b.fp32_tflops >= 2.8)
-    });
-    let verified = !is_blackwell(gpu) && full_rate;
+    let verified = !unsupported_unlock_arch(gpu, &arch)
+        && bench.is_some_and(|b| {
+            if b.fp32_tflops <= 0.0 {
+                return false;
+            }
+            if consumer_ampere_or_ada(&arch) {
+                b.fp16_tflops / b.fp32_tflops >= 2.8
+            } else if consumer_pascal_or_turing(&arch) {
+                (stock_tpc > 0 && active_tpc > stock_tpc) || bar1_mib >= 4096
+            } else {
+                false
+            }
+        });
     Unlock {
         status: if verified { "unlocked" } else { "unknown" }.into(),
         evidence: verified.then(|| "compute_verified".into()),
@@ -384,11 +554,16 @@ struct Readout {
     tpc_exact: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportSource {
+    SsdiagV1,
+    /// `collect_compat.py` v2 profiles can omit `PLM` from the sampled bank table.
+    CompatProfileV2,
+}
+
 impl Readout {
-    fn status(&self, gpu: &GPU) -> &'static str {
-        if is_blackwell(gpu) {
-            return "unknown";
-        }
+    fn status(&self, gpu: &GPU, source: ReportSource) -> &'static str {
+        let arch = gpu.arch.trim().to_ascii_lowercase();
         // An incomplete ssdiag verdict cannot be upgraded solely because
         // the pair happens to match (e.g., a failed PLM or readout probe).
         match self.status.as_deref() {
@@ -397,7 +572,10 @@ impl Readout {
             Some("unlocked") | None => (),
             _ => return "unknown",
         }
-        if ampere_or_ada(&gpu.arch) || gpu.arch.starts_with("tu10") {
+        if unsupported_unlock_arch(gpu, &arch) {
+            return "unknown";
+        }
+        if consumer_ampere_or_ada(&arch) || arch.starts_with("tu10") {
             // A partial, unreadable or stale register pair cannot verify an unlock.
             let valid = |v: Word| v.0 >> 16 != 0xbadf && v.0 != u32::MAX;
             if let (Some(a), Some(b)) = (self.ss0, self.ss1)
@@ -405,7 +583,12 @@ impl Readout {
                 && valid(b)
             {
                 if a.0 == 0x8888_8888 && b.0 == 8 {
-                    let open = self.feat_plm.is_none_or(|v| v.0 == u32::MAX);
+                    let open = match source {
+                        ReportSource::SsdiagV1 => self.feat_plm.is_some_and(|v| v.0 == u32::MAX),
+                        ReportSource::CompatProfileV2 => {
+                            self.feat_plm.is_none_or(|v| v.0 == u32::MAX)
+                        }
+                    };
                     return if open && self.readout1.is_none_or(|v| v.0 & 0x07ff_ffff == 0) {
                         "unlocked"
                     } else {
@@ -429,7 +612,12 @@ impl Readout {
         }
     }
 
-    fn evidence(self, gpu: GPU, bdf: Option<String>) -> Result<UnlockEvidence> {
+    fn evidence(
+        self,
+        gpu: GPU,
+        bdf: Option<String>,
+        source: ReportSource,
+    ) -> Result<UnlockEvidence> {
         let hex = |v: Option<Word>| v.map(|v| format!("0x{:08x}", v.0)).unwrap_or_default();
         let has_unlock_reg = [self.feat_plm, self.ss0, self.ss1, self.readout1]
             .into_iter()
@@ -442,7 +630,7 @@ impl Readout {
         let measured = has_unlock_reg || has_verdict;
         let unlock = Unlock {
             status: if measured {
-                self.status(&gpu)
+                self.status(&gpu, source)
             } else {
                 "unknown"
             }
@@ -500,15 +688,38 @@ struct Card {
     readout: Readout,
 }
 
+pub fn preflight_nvuu_unlock_v1(json: &str, gpu_index: Option<usize>) -> Result<()> {
+    let report: Diagnostic = serde_json::from_str(json)?;
+    ensure!(report.schema == "nvuu-unlock/v1", "expected nvuu-unlock/v1");
+    ensure!(!report.gpus.is_empty(), "ssdiag report contains no GPUs");
+    if gpu_index.is_some() || report.gpus.len() == 1 {
+        let _ = load_nvuu_unlock_v1(json, gpu_index)?;
+        return Ok(());
+    }
+    for card in report.gpus {
+        if let Some(bdf) = card.inventory.pci_bdf.as_deref()
+            && !bdf.trim().is_empty()
+        {
+            let _ = parse_pci_bdf(bdf)?;
+        }
+        let r = card.unlock.unwrap_or(card.readout);
+        if card.inventory.pci_id.is_some() {
+            let gpu = card.inventory.identify(r.pmc_boot_0.map(|w| w.0))?;
+            let _ = r.evidence(gpu, card.inventory.pci_bdf, ReportSource::SsdiagV1)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn load_nvuu_unlock_v1_for_bdf(json: &str, pci_bdf: &str) -> Result<UnlockEvidence> {
-    let want = pci_bdf.trim().parse::<nvoc_core::PciAddress>()?;
+    let want = parse_pci_bdf(pci_bdf)?;
     let report: Diagnostic = serde_json::from_str(json)?;
     ensure!(report.schema == "nvuu-unlock/v1", "expected nvuu-unlock/v1");
     let mut selected = report.gpus.into_iter().filter(|card| {
         card.inventory
             .pci_bdf
             .as_deref()
-            .and_then(|s| s.trim().parse::<nvoc_core::PciAddress>().ok())
+            .and_then(|s| parse_pci_bdf(s).ok())
             == Some(want)
     });
     let card = selected
@@ -520,7 +731,7 @@ pub fn load_nvuu_unlock_v1_for_bdf(json: &str, pci_bdf: &str) -> Result<UnlockEv
     );
     let r = card.unlock.unwrap_or(card.readout);
     let gpu = card.inventory.identify(r.pmc_boot_0.map(|w| w.0))?;
-    r.evidence(gpu, card.inventory.pci_bdf)
+    r.evidence(gpu, card.inventory.pci_bdf, ReportSource::SsdiagV1)
 }
 
 pub fn load_nvuu_unlock_v1(json: &str, gpu_index: Option<usize>) -> Result<UnlockEvidence> {
@@ -545,7 +756,7 @@ pub fn load_nvuu_unlock_v1(json: &str, gpu_index: Option<usize>) -> Result<Unloc
     );
     let r = card.unlock.unwrap_or(card.readout);
     let gpu = card.inventory.identify(r.pmc_boot_0.map(|w| w.0))?;
-    r.evidence(gpu, card.inventory.pci_bdf)
+    r.evidence(gpu, card.inventory.pci_bdf, ReportSource::SsdiagV1)
 }
 
 pub fn load_compat_profile_v2(json: &str) -> Result<UnlockEvidence> {
@@ -602,7 +813,7 @@ pub fn load_compat_profile_v2(json: &str) -> Result<UnlockEvidence> {
             .or_else(|| get("readout1"))
             .or_else(|| get("feat_readout_1"));
     }
-    r.evidence(gpu, card.inventory.pci_bdf)
+    r.evidence(gpu, card.inventory.pci_bdf, ReportSource::CompatProfileV2)
 }
 
 #[cfg(test)]
@@ -780,6 +991,7 @@ mod tests {
         };
         for u in [
             test("gp104", 4096, None, None, 10.0, 10.0),
+            test("tu116", 256, Some(12), Some(11), 10.0, 10.0),
             test("ga104", 256, None, None, 28.0, 10.0),
             test("ad107", 256, None, None, 30.0, 10.0),
         ] {
@@ -789,6 +1001,12 @@ mod tests {
         for u in [
             derive_compute_verified(&gpu("gp104"), 4096, None, None, None),
             derive_compute_verified(&gpu("tu116"), 256, Some(12), Some(11), None),
+            test("gp104", 256, Some(10), Some(10), 10.0, 10.0),
+            test("tu116", 256, Some(11), Some(11), 10.0, 10.0),
+            test("gv100", 16384, Some(80), Some(80), 30.0, 15.0),
+            test("ga100", 16384, Some(54), Some(54), 78.0, 19.5),
+            test("gh100", 65536, Some(66), Some(66), 134.0, 67.0),
+            test("gb100", 65536, None, None, 100.0, 50.0),
             test("gb203", 8192, Some(12), Some(11), 30.0, 10.0),
             test("ga104", 16384, Some(34), Some(34), 56.0, 29.0),
             test("ga104", 4095, Some(12), None, 27.9, 10.0),
@@ -797,5 +1015,75 @@ mod tests {
             assert_eq!(u.status, "unknown");
             assert!(u.evidence.is_none());
         }
+    }
+
+    #[test]
+    fn short_bdf_matches_full_live_bdf() {
+        let short = r#"{"schema":"nvuu-unlock/v1","gpus":[{
+            "pci_id":"10de:2216","bdf":"01:00.0","feat_plm":"0xffffffff",
+            "ss0":"0x88888888","ss1":"0x00000008","readout1":"0x00000000"
+        }]}"#;
+        let full = short.replace("01:00.0", "0000:01:00.0");
+        assert_eq!(
+            load_nvuu_unlock_v1_for_bdf(short, "0000:01:00.0")
+                .unwrap()
+                .unlock
+                .status,
+            "unlocked"
+        );
+        assert_eq!(
+            load_nvuu_unlock_v1_for_bdf(&full, "01:00.0")
+                .unwrap()
+                .unlock
+                .status,
+            "unlocked"
+        );
+        assert!(load_nvuu_unlock_v1_for_bdf(short, "0000:02:00.0").is_err());
+    }
+
+    #[test]
+    fn ssdiag_missing_feat_plm_fails_closed_while_compat_profile_documents_omission() {
+        let no_plm = r#"{"schema":"nvuu-unlock/v1","gpus":[{
+            "pci_id":"10de:2216","ss0":"0x88888888","ss1":"0x00000008","readout1":"0x00000000"
+        }]}"#;
+        let u = load_nvuu_unlock_v1(no_plm, None).unwrap().unlock;
+        assert_eq!(u.status, "partial");
+        assert_eq!(u.evidence.as_deref(), Some("register_verified"));
+
+        let compat_bad_plm = r#"{"schema":"nvuu-compat-profile/2","gpus":[{
+            "device_id":"10de:2488","fields":{
+                "0x823xxx amp/ada/gb SS0":{"value":2290649224},
+                "0x823xxx amp/ada/gb SS1":{"value":8},
+                "0x823xxx amp/ada/gb PLM":{"value":4294967183}
+            }}]}"#;
+        assert_eq!(
+            load_compat_profile_v2(compat_bad_plm)
+                .unwrap()
+                .unlock
+                .status,
+            "partial"
+        );
+    }
+
+    #[test]
+    fn identifies_volta_hopper_ga100_and_datacenter_blackwell_dies() {
+        for (pci, want) in [
+            ("10de:1db1", "gv100"),
+            ("10de:20b0", "ga100"),
+            ("10de:2330", "gh100"),
+            ("10de:2335", "gh100"),
+            ("10de:2901", "gb100"),
+            ("10de:3182", "blackwell"),
+        ] {
+            assert_eq!(pci_arch(pci), want, "for {pci}");
+        }
+        assert!(arch_compatible("ampere", "ga102"));
+        assert!(!arch_compatible("ga102", "ad102"));
+        assert_eq!(prefer_specific_arch("ampere", "ga102"), "ga102");
+        assert_eq!(prefer_specific_arch("ga102", "ampere"), "ga102");
+        assert!(is_blackwell(&GPU {
+            pci_id: "10de:2901".into(),
+            ..GPU::default()
+        }));
     }
 }

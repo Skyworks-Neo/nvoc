@@ -2,7 +2,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
@@ -48,8 +48,11 @@ fn post<T: DeserializeOwned>(hub: &str, endpoint: &str, body: &[u8]) -> Result<T
 }
 
 fn https_post(url: &str, body: &[u8]) -> Result<Vec<u8>> {
+    const MAX_STDERR: usize = 4096;
+    const STATUS_RESERVE: usize = 32;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    // Disable curlrc, redirects and URL globbing. Keep the payload off argv.
+    // Avoid --fail-with-body and --max-filesize so older Windows 10 curl
+    // builds work and chunked responses stay bounded.
     let mut child = Command::new(curl)
         .args([
             "-q",
@@ -59,15 +62,14 @@ fn https_post(url: &str, body: &[u8]) -> Result<Vec<u8>> {
             "--tlsv1.2",
             "--silent",
             "--show-error",
-            "--fail-with-body",
             "--max-time",
             "20",
-            "--max-filesize",
-            &MAX_RESPONSE.to_string(),
             "--header",
             "Content-Type: application/json",
             "--data-binary",
             "@-",
+            "--write-out",
+            "\n%{http_code}",
             "--url",
             url,
         ])
@@ -76,24 +78,55 @@ fn https_post(url: &str, body: &[u8]) -> Result<Vec<u8>> {
         .stderr(Stdio::piped())
         .spawn()
         .context("HTTPS submissions require system curl")?;
-    let sent = child
-        .stdin
-        .take()
-        .context("opening curl stdin")?
-        .write_all(body);
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "hub request failed: {} {}",
-        String::from_utf8_lossy(&output.stderr).trim(),
-        String::from_utf8_lossy(&output.stdout).trim()
-    );
+    let sent = {
+        let mut stdin = child.stdin.take().context("opening curl stdin")?;
+        stdin.write_all(body)
+    };
+    let mut stderr_pipe = child.stderr.take().context("opening curl stderr")?;
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe
+            .by_ref()
+            .take(MAX_STDERR as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let mut stdout = Vec::new();
+    let stdout_pipe = child.stdout.take().context("opening curl stdout")?;
+    let read_res = stdout_pipe
+        .take((MAX_RESPONSE + STATUS_RESERVE + 1) as u64)
+        .read_to_end(&mut stdout);
+    let status = child.wait()?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "hub request failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
     sent?;
+    read_res?;
     ensure!(
-        output.stdout.len() <= MAX_RESPONSE,
+        stdout.len() <= MAX_RESPONSE + STATUS_RESERVE,
         "oversized hub response"
     );
-    Ok(output.stdout)
+    let split = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .context("missing HTTP status from curl")?;
+    let http_status: u16 = std::str::from_utf8(&stdout[split + 1..])
+        .context("invalid HTTP status from curl")?
+        .trim()
+        .parse()
+        .context("invalid HTTP status code from curl")?;
+    let payload = &stdout[..split];
+    ensure!(payload.len() <= MAX_RESPONSE, "oversized hub response");
+    ensure!(
+        (200..300).contains(&http_status),
+        "HTTP {http_status}: {}",
+        String::from_utf8_lossy(&payload[..payload.len().min(512)]).trim()
+    );
+    Ok(payload.to_vec())
 }
 
 fn loopback(authority: &str) -> Result<(&str, u16)> {
@@ -198,13 +231,20 @@ fn read_response(stream: impl Read) -> Result<Vec<u8>> {
 
 /// Validate locally before contacting the hub. Never reuse a saved proof.
 pub fn upload(hub: &str, payload: &crate::proto::Payload) -> Result<Receipt> {
-    use crate::proto::{compute_canary, fingerprint_hex, solve_pow, validate_payload};
+    use crate::proto::{
+        compute_canary, fingerprint_hex, solve_pow, validate_challenge, validate_payload,
+    };
     validate_payload(payload)?;
     ensure!(
         payload.bench.as_ref().is_none_or(|b| b.sdc_errors == 0),
         "GEMM integrity failure"
     );
     let challenge = fetch_challenge(hub)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    validate_challenge(&challenge, now_unix)?;
     let canary_digest = compute_canary(&challenge.seed_hex, &payload.gpu.pci_id)?;
     let pow_nonce = solve_pow(&challenge, &fingerprint_hex(payload))?;
     submit(

@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use nvoc_bench::http::{DEFAULT_HUB, upload};
-use nvoc_bench::proto::{Client, Payload, SCHEMA, validate_payload};
+use nvoc_bench::proto::{Client, Payload, SCHEMA, normalize_payload, validate_payload};
 use nvoc_bench::unlock::{
-    UnlockEvidence, derive_compute_verified, load_compat_profile_v2, load_nvuu_unlock_v1,
+    UnlockEvidence, arch_compatible, derive_compute_verified, load_compat_profile_v2,
+    load_nvuu_unlock_v1, parse_pci_bdf, pci_arch, prefer_specific_arch, preflight_nvuu_unlock_v1,
 };
 use nvoc_cli_common::color;
 
@@ -156,8 +157,33 @@ fn import(json: &str) -> Result<Payload> {
             p.oc = None;
         }
     }
+    normalize_payload(&mut p);
     validate_payload(&p)?;
     Ok(p)
+}
+
+fn validate_metadata_args(args: &Args) -> Result<()> {
+    if let Some(nick) = &args.nick {
+        let nick = nick.trim();
+        ensure!(
+            nick.len() <= 24
+                && nick
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+            "nickname must be at most 24 ASCII letters, digits, underscores, dots or hyphens"
+        );
+    }
+    if let Some(ver) = &args.unlocker_ver {
+        let ver = ver.trim();
+        ensure!(
+            ver.len() <= 32
+                && ver
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)),
+            "invalid unlocker version"
+        );
+    }
+    Ok(())
 }
 
 fn merge(p: &mut Payload, card: UnlockEvidence, bdf: Option<&str>) -> Result<()> {
@@ -176,47 +202,89 @@ fn merge(p: &mut Payload, card: UnlockEvidence, bdf: Option<&str>) -> Result<()>
         }
     }
     if let (Some(live), Some(report)) = (bdf, card.pci_bdf) {
-        let address = |s: &str| -> Result<nvoc_core::PciAddress> {
-            let full = if s.matches(':').count() == 1 {
-                format!("0000:{s}")
-            } else {
-                s.to_string()
-            };
-            Ok(full.parse()?)
-        };
         ensure!(
-            address(live)? == address(&report)?,
+            parse_pci_bdf(live)? == parse_pci_bdf(&report)?,
             "PCI address mismatch in unlock report"
         );
     }
-    if !other.arch.is_empty() {
-        g.arch = other.arch;
+    let expected_arch = pci_arch(&g.pci_id);
+    ensure!(
+        arch_compatible(&g.arch, &other.arch),
+        "GPU architecture mismatch in unlock report"
+    );
+    ensure!(
+        other.arch.is_empty()
+            || expected_arch.is_empty()
+            || arch_compatible(expected_arch, &other.arch),
+        "GPU architecture mismatch against PCI ID in unlock report"
+    );
+    g.arch = prefer_specific_arch(&g.arch, &other.arch);
+    for (label, field, value) in [
+        ("vbios", &mut g.vbios, other.vbios),
+        ("driver", &mut g.driver, other.driver),
+    ] {
+        ensure!(
+            field.is_empty() || value.is_empty() || field.trim().eq_ignore_ascii_case(&value),
+            "GPU {label} mismatch in unlock report"
+        );
+        if field.is_empty() {
+            *field = value;
+        }
     }
     if g.name.is_empty() {
         g.name = other.name;
     }
-    if g.vbios.is_empty() {
-        g.vbios = other.vbios;
-    }
-    if g.driver.is_empty() {
-        g.driver = other.driver;
-    }
-    let mut u = card.unlock;
-    for (field, incoming, existing) in [
-        ("active_tpc", &mut u.active_tpc, p.unlock.active_tpc),
-        ("stock_tpc", &mut u.stock_tpc, p.unlock.stock_tpc),
-        ("die_tpc", &mut u.die_tpc, p.unlock.die_tpc),
-        ("bar1_mib", &mut u.bar1_mib, p.unlock.bar1_mib),
+    let existing = &mut p.unlock;
+    let incoming = card.unlock;
+    for (field, cur, next) in [
+        ("active_tpc", &mut existing.active_tpc, incoming.active_tpc),
+        ("stock_tpc", &mut existing.stock_tpc, incoming.stock_tpc),
+        ("die_tpc", &mut existing.die_tpc, incoming.die_tpc),
+        ("bar1_mib", &mut existing.bar1_mib, incoming.bar1_mib),
     ] {
-        if *incoming == 0 {
-            *incoming = existing;
-        } else if existing != 0 && *incoming != existing {
+        if *cur == 0 {
+            *cur = next;
+        } else if next != 0 && *cur != next {
             anyhow::bail!(
-                "conflicting {field} between unlock report ({incoming}) and measurement ({existing})"
+                "conflicting {field} between unlock report ({next}) and measurement ({cur})"
             );
         }
     }
-    p.unlock = u;
+    for (field, cur, next) in [
+        ("pmc_boot_0", &mut existing.pmc_boot_0, incoming.pmc_boot_0),
+        ("feat_plm", &mut existing.feat_plm, incoming.feat_plm),
+        ("ss0", &mut existing.ss0, incoming.ss0),
+        ("ss1", &mut existing.ss1, incoming.ss1),
+        ("readout1", &mut existing.readout1, incoming.readout1),
+    ] {
+        let next = next.trim().to_ascii_lowercase();
+        if cur.trim().is_empty() {
+            *cur = next;
+        } else if !next.is_empty() && !cur.trim().eq_ignore_ascii_case(&next) {
+            anyhow::bail!(
+                "conflicting {field} between unlock report ({next}) and measurement ({cur})"
+            );
+        }
+    }
+    if incoming.evidence.as_deref() == Some("register_verified") {
+        let cur_status = existing.status.trim().to_ascii_lowercase();
+        let next_status = incoming.status.trim().to_ascii_lowercase();
+        if existing.evidence.as_deref() == Some("register_verified")
+            && !cur_status.is_empty()
+            && cur_status != "unknown"
+            && !next_status.is_empty()
+            && next_status != "unknown"
+            && cur_status != next_status
+        {
+            anyhow::bail!(
+                "conflicting unlock status between unlock report ({next_status}) and measurement ({cur_status})"
+            );
+        }
+        existing.evidence = incoming.evidence;
+        if !next_status.is_empty() && (next_status != "unknown" || cur_status.is_empty()) {
+            existing.status = next_status;
+        }
+    }
     Ok(())
 }
 
@@ -275,7 +343,11 @@ mod live {
         Ok(result)
     }
 
-    pub(super) fn measure(args: &Args, p: &mut Payload) -> Result<Option<String>> {
+    pub(super) fn measure(
+        args: &Args,
+        p: &mut Payload,
+        has_report: bool,
+    ) -> Result<Option<String>> {
         let cfg = BenchSuiteConfig {
             gpu_index: args.gpu_index.unwrap_or_default(),
             iters: args.iters,
@@ -285,13 +357,23 @@ mod live {
             ..BenchSuiteConfig::default()
         };
         let r = diagnostics(|| run_gemm4k_v1(&cfg))?.map_err(anyhow::Error::msg)?;
-        let hw = nvoc_bench::collect::collect(cfg.gpu_index, r.pci_bdf.as_deref());
-        p.gpu = hw.gpu;
-        if p.gpu.name.is_empty() {
-            p.gpu.name = public_model(r.device_name.as_deref().unwrap_or_default());
+        match nvoc_bench::collect::collect(cfg.gpu_index, r.pci_bdf.as_deref()) {
+            Ok(hw) => {
+                p.gpu = hw.gpu;
+                if p.gpu.name.is_empty() {
+                    p.gpu.name = public_model(r.device_name.as_deref().unwrap_or_default());
+                }
+                p.oc = hw.oc;
+                p.unlock.bar1_mib = hw.bar1_mib.unwrap_or_default();
+            }
+            Err(err) if has_report => {
+                eprintln!("nvbench: NVML unavailable ({err:#}); using unlock report identity");
+                if p.gpu.name.is_empty() {
+                    p.gpu.name = public_model(r.device_name.as_deref().unwrap_or_default());
+                }
+            }
+            Err(err) => return Err(err),
         }
-        p.oc = hw.oc;
-        p.unlock.bar1_mib = hw.bar1_mib.unwrap_or_default();
         p.unlock.active_tpc = r.active_tpc_count.unwrap_or_default() as i32;
         p.bench = Some(Bench {
             suite: r.suite,
@@ -314,6 +396,7 @@ mod live {
 }
 
 fn prepare(args: &Args) -> Result<Payload> {
+    validate_metadata_args(args)?;
     let unlock = find_unlock(args);
     if let Some(save) = &args.save
         && save.try_exists()?
@@ -327,6 +410,14 @@ fn prepare(args: &Args) -> Result<Payload> {
     }
     let unlock_raw = unlock.as_deref().map(read_json).transpose()?;
     let compat_raw = args.compat_json.as_deref().map(read_json).transpose()?;
+    if let Some(raw) = &unlock_raw {
+        preflight_nvuu_unlock_v1(raw, args.gpu_index.map(|i| i as usize))?;
+    }
+    let preflight_compat = compat_raw
+        .as_deref()
+        .map(load_compat_profile_v2)
+        .transpose()?;
+    let has_report = unlock_raw.is_some() || preflight_compat.is_some();
     let (mut p, bdf) = if let Some(path) = &args.from_receipt {
         (import(&read_json(path)?)?, None)
     } else {
@@ -342,14 +433,17 @@ fn prepare(args: &Args) -> Result<Payload> {
         };
         #[cfg(any(feature = "cuda11", feature = "cuda12", feature = "cuda13"))]
         {
+            if !has_report {
+                nvoc_bench::collect::preflight_nvml()?;
+            }
             let mut payload = payload;
-            let bdf = live::measure(args, &mut payload)?;
+            let bdf = live::measure(args, &mut payload, has_report)?;
             (payload, bdf)
         }
         #[cfg(not(any(feature = "cuda11", feature = "cuda12", feature = "cuda13")))]
         {
             ensure!(
-                unlock_raw.is_some() || compat_raw.is_some(),
+                has_report,
                 "nvbench was built without CUDA support. Use --from-receipt or build with --features cuda12"
             );
             (payload, None::<String>)
@@ -366,10 +460,8 @@ fn prepare(args: &Args) -> Result<Payload> {
                 args.gpu_index.map(|i| i as usize),
             )?)
         }
-    } else if let Some(raw) = &compat_raw {
-        Some(load_compat_profile_v2(raw)?)
     } else {
-        None
+        preflight_compat
     };
     let has_import = evidence.is_some();
     if let Some(card) = evidence {
@@ -401,6 +493,7 @@ fn prepare(args: &Args) -> Result<Payload> {
         u.status = result.status;
         u.evidence = result.evidence;
     }
+    normalize_payload(&mut p);
     Ok(p)
 }
 
@@ -601,12 +694,36 @@ mod tests {
     fn only_matching_evidence_can_supplement_a_saved_measurement() {
         let mut p = import(SAVED).unwrap();
         let json = r#"{"schema":"nvuu-unlock/v1","gpus":[{"pci_id":"10de:2216",
-          "pci_bdf":"0000:01:00.0","ss0":"0x88888888","ss1":"0x00000008","active_tpc":null}]}"#;
+          "pci_bdf":"0000:01:00.0","feat_plm":"0xffffffff",
+          "ss0":"0x88888888","ss1":"0x00000008","active_tpc":null}]}"#;
         let card = load_nvuu_unlock_v1(json, None).unwrap();
         assert!(merge(&mut p.clone(), card.clone(), Some("0000:02:00.0")).is_err());
         merge(&mut p, card.clone(), Some("00000000:01:00.0")).unwrap();
         assert_eq!(p.unlock.active_tpc, 34);
         assert_eq!(p.unlock.evidence.as_deref(), Some("register_verified"));
+        assert_eq!(p.unlock.status, "unlocked");
+        let chip_only_json = r#"{"schema":"nvuu-unlock/v1","gpus":[{"pci_id":"10de:2216",
+          "pci_bdf":"01:00.0","pmc_boot_0":"0xb72000a1","bar1_mib":16384}]}"#;
+        let chip_only = load_nvuu_unlock_v1(chip_only_json, None).unwrap();
+        merge(&mut p, chip_only, Some("0000:01:00.0")).unwrap();
+        assert_eq!(p.unlock.evidence.as_deref(), Some("register_verified"));
+        assert_eq!(p.unlock.status, "unlocked");
+        assert_eq!(p.unlock.ss0, "0x88888888");
+        assert_eq!(p.unlock.feat_plm, "0xffffffff");
+        assert_eq!(p.unlock.pmc_boot_0, "0xb72000a1");
+        assert_eq!(p.unlock.bar1_mib, 16384);
+        let conflict_reg = load_nvuu_unlock_v1(
+            r#"{"schema":"nvuu-unlock/v1","gpus":[{"pci_id":"10de:2216","ss0":"0x11111111"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(merge(&mut p.clone(), conflict_reg, None).is_err());
+        let conflict_arch = load_nvuu_unlock_v1(
+            r#"{"schema":"nvuu-unlock/v1","gpus":[{"pci_id":"10de:2216","pmc_boot_0":"0x192000a1"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(merge(&mut p.clone(), conflict_arch, None).is_err());
         let stale_json = r#"{"schema":"nvuu-unlock/v1","gpus":[{"pci_id":"10de:2216",
           "pci_bdf":"0000:01:00.0","ss0":"0x88888888","ss1":"0x00000008","active_tpc":38}]}"#;
         let stale = load_nvuu_unlock_v1(stale_json, None).unwrap();

@@ -74,8 +74,8 @@ fn median(samples: &mut [f64]) -> f64 {
 #[cfg(any(feature = "cuda", test))]
 fn sm_per_tpc(major: i32, minor: i32) -> Option<u32> {
     match (major, minor) {
-        (6, 0) | (7, 5..) | (8.., _) => Some(2), // GP100 and Turing or newer
-        (6, 1) => Some(1),                       // GP102 through GP108
+        (6, 0) | (7, 0 | 2 | 5..) | (8.., _) => Some(2), // GP100, Volta, and Turing or newer
+        (6, 1) => Some(1),                               // GP102 through GP108
         _ => None,
     }
 }
@@ -122,22 +122,25 @@ mod cuda {
         Backend, BackendError, PrecisionKind, PrecisionSpec, Telemetry, TelemetrySample,
         VerifyConfig, make_random_host_matrix, parse_precision_list,
     };
-    use cudarc::driver::{CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits};
+    use cudarc::driver::{
+        CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PushKernelArg,
+        ValidAsZeroBits,
+    };
+    use cudarc::nvrtc::Ptx;
     use half::{bf16, f16};
+    #[cfg(target_os = "linux")]
     use libloading::Library;
-    use std::ffi::{CString, c_char, c_void};
-    use std::ptr::{from_mut, from_ref, null_mut};
+    use std::ptr::from_ref;
     use std::sync::Arc;
     use std::time::Instant;
 
     const N: usize = GEMM4K_MATRIX_N;
 
-    // Run in the backend's current CUDA context. One writer per block records
-    // its SM, not a mask indexed by %smid (IDs can be sparse). Encode id + 1
-    // so an unwritten zero never counts as an observation of SM 0.
-    fn probe_sms(stream: &Arc<CudaStream>, target: i32) -> Option<u32> {
+    // One writer per block records its SM (IDs can be sparse); encode id + 1
+    // so unwritten zero never counts as SM 0.
+    fn probe_sms(stream: &Arc<CudaStream>, target: i32) -> Result<u32, String> {
         const BLOCKS: u32 = 16384;
-        let ptx = CString::new(format!(
+        let ptx = format!(
             r#".version 6.4
 .target sm_{target}
 .address_size 64
@@ -159,75 +162,40 @@ mod cuda {
     ret;
 }}
 "#
-        ))
-        .ok()?;
-        type Handle = *mut c_void;
-        type Load = unsafe extern "system" fn(*mut Handle, *const c_void) -> i32;
-        type Get = unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> i32;
-        type Launch = unsafe extern "system" fn(
-            Handle,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            Handle,
-            *mut Handle,
-            *mut Handle,
-        ) -> i32;
-        type Unload = unsafe extern "system" fn(Handle) -> i32;
-
-        let mut ids = stream.alloc_zeros::<u32>(BLOCKS as usize).ok()?;
-        let driver = if cfg!(windows) {
-            "nvcuda.dll"
-        } else {
-            "libcuda.so.1"
+        );
+        let ctx = stream.context();
+        ctx.bind_to_thread().map_err(|e| e.to_string())?;
+        let module = ctx
+            .load_module(Ptx::from_src(ptx))
+            .map_err(|e| e.to_string())?;
+        let func = module
+            .load_function("sample_sms")
+            .map_err(|e| e.to_string())?;
+        let mut ids = stream
+            .alloc_zeros::<u32>(BLOCKS as usize)
+            .map_err(|e| e.to_string())?;
+        let cfg = LaunchConfig {
+            grid_dim: (BLOCKS, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
         };
-        // SAFETY: driver API signatures use CUDAAPI, CUresult and opaque
-        // handles. All symbols outlive the launches. The sole kernel argument
-        // is a device pointer to BLOCKS words, held until the stream finishes.
+        // SAFETY: `sample_sms` takes one `.u64` device pointer covering BLOCKS u32 words,
+        // and each block writes only its own slot before `stream.synchronize()`.
         unsafe {
-            let lib = Library::new(driver).ok()?;
-            let load = lib.get::<Load>(b"cuModuleLoadData\0").ok()?;
-            let get = lib.get::<Get>(b"cuModuleGetFunction\0").ok()?;
-            let launch = lib.get::<Launch>(b"cuLaunchKernel\0").ok()?;
-            let unload = lib.get::<Unload>(b"cuModuleUnload\0").ok()?;
-            let mut module = null_mut();
-            let mut function = null_mut();
-            if load(&mut module, ptx.as_ptr().cast()) != 0 {
-                return None;
-            }
-            let (mut ptr, _guard) = ids.device_ptr_mut(stream);
-            let mut args = [from_mut(&mut ptr).cast()];
-            let ok = get(&mut function, module, c"sample_sms".as_ptr()) == 0
-                && launch(
-                    function,
-                    BLOCKS,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    stream.cu_stream().cast(),
-                    args.as_mut_ptr(),
-                    null_mut(),
-                ) == 0
-                && stream.synchronize().is_ok();
-            unload(module);
-            if !ok {
-                return None;
-            }
+            stream
+                .launch_builder(&func)
+                .arg(&mut ids)
+                .launch(cfg)
+                .map_err(|e| e.to_string())?;
         }
-        let mut ids = stream.clone_dtoh(&ids).ok()?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let mut ids = stream.clone_dtoh(&ids).map_err(|e| e.to_string())?;
         ids.sort_unstable();
         ids.dedup();
         if ids.first() == Some(&0) {
-            None
+            Err("SM probe buffer contained unwritten slot".into())
         } else {
-            Some(ids.len() as u32)
+            Ok(ids.len() as u32)
         }
     }
 
@@ -498,7 +466,13 @@ mod cuda {
             .compute_capability
             .ok_or("missing CUDA compute capability")?;
         let sm_per_tpc = sm_per_tpc(major, minor);
-        let active_sm_count = probe_sms(&backend.stream_handle(), ptx_target(major, minor));
+        let active_sm_count = match probe_sms(&backend.stream_handle(), ptx_target(major, minor)) {
+            Ok(count) => Some(count),
+            Err(err) => {
+                eprintln!("nvbench: active-SM probe failed: {err}");
+                None
+            }
+        };
         let active_tpc_count = active_sm_count
             .zip(sm_per_tpc)
             .and_then(|(sms, per)| sms.is_multiple_of(per).then_some(sms / per));
@@ -689,7 +663,7 @@ mod tests {
         assert_eq!(sm_per_tpc(5, 2), None);
         assert_eq!(sm_per_tpc(6, 0), Some(2));
         assert_eq!(sm_per_tpc(6, 1), Some(1));
-        for (major, minor) in [(7, 5), (8, 6), (8, 9), (12, 0)] {
+        for (major, minor) in [(7, 0), (7, 2), (7, 5), (8, 6), (8, 9), (12, 0)] {
             assert_eq!(sm_per_tpc(major, minor), Some(2));
         }
     }
@@ -697,6 +671,7 @@ mod tests {
     #[test]
     fn ptx_64_target_caps_at_turing() {
         assert_eq!(ptx_target(6, 1), 61);
+        assert_eq!(ptx_target(7, 0), 70);
         assert_eq!(ptx_target(7, 5), 75);
         assert_eq!(ptx_target(8, 9), 75);
         assert_eq!(ptx_target(12, 0), 75);

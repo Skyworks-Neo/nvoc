@@ -1,11 +1,12 @@
-//! Read-only, best-effort observations. CUDA ordinals need not match NVML.
+//! Read-only hardware observations. CUDA ordinals need not match NVML.
+use anyhow::{Context, Result, ensure};
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState};
-use nvoc_core::{PciAddress, gpu_id_from_nvml_device, nvml};
+use nvoc_core::{gpu_id_from_nvml_device, nvml};
 use nvoc_vbios::families;
 
 use crate::proto::{GPU, OC, public_model, valid_driver, valid_vbios};
-use crate::unlock::pci_arch;
+use crate::unlock::{parse_pci_bdf, pci_arch, product_arch};
 
 #[derive(Default)]
 pub struct Hardware {
@@ -37,24 +38,35 @@ fn live_oc(
     })
 }
 
-/// Never borrow readings from another GPU if a CUDA BDF fails to resolve.
-/// With no BDF, an ordinal is unambiguous only on a single-device system.
-pub fn collect(gpu_index: u32, pci_bdf: Option<&str>) -> Hardware {
-    read_hardware(gpu_index, pci_bdf).unwrap_or_default()
+pub fn preflight_nvml() -> Result<()> {
+    let nvml = Nvml::init().context("failed to initialize NVML")?;
+    let count = nvml
+        .device_count()
+        .context("failed to query NVML devices")?;
+    ensure!(count > 0, "NVML reported no NVIDIA GPUs");
+    Ok(())
 }
 
-fn read_hardware(gpu_index: u32, pci_bdf: Option<&str>) -> Option<Hardware> {
-    let nvml = Nvml::init().ok()?;
+/// Never borrow readings from another GPU if a CUDA BDF fails to resolve.
+/// With no BDF, an ordinal is unambiguous only on a single-device system.
+pub fn collect(gpu_index: u32, pci_bdf: Option<&str>) -> Result<Hardware> {
+    let nvml = Nvml::init().context("failed to initialize NVML")?;
     let device = if let Some(bdf) = pci_bdf {
-        let address: PciAddress = bdf.parse().ok()?;
-        nvml.device_by_pci_bus_id(address.to_string()).ok()?
+        let address = parse_pci_bdf(bdf).context("invalid CUDA PCI BDF")?;
+        nvml.device_by_pci_bus_id(address.to_string())
+            .with_context(|| format!("NVML could not find GPU at {address}"))?
     } else {
-        if nvml.device_count().ok()? != 1 {
-            return None;
-        }
-        nvml.device_by_index(gpu_index).ok()?
+        let count = nvml
+            .device_count()
+            .context("failed to query NVML devices")?;
+        ensure!(
+            count == 1,
+            "cannot resolve GPU ordinal {gpu_index} without a PCI BDF on a {count}-GPU system"
+        );
+        nvml.device_by_index(gpu_index)
+            .with_context(|| format!("NVML could not open GPU {gpu_index}"))?
     };
-    let pci = device.pci_info().ok()?;
+    let pci = device.pci_info().context("failed to read NVML PCI info")?;
     let pci_id = pci_pair(pci.pci_device_id);
     let subsys_id = pci
         .pci_sub_system_id
@@ -73,8 +85,9 @@ fn read_hardware(gpu_index: u32, pci_bdf: Option<&str>) -> Option<Hardware> {
         .filter(|v| valid_driver(v))
         .unwrap_or_default();
     let info = families::architecture((pci.pci_device_id >> 16) as u16, &[&vbios]);
-    let mut name = public_model(&device.name().unwrap_or_default());
-    if name.is_empty() {
+    let raw_name = device.name().unwrap_or_default();
+    let mut name = public_model(&raw_name);
+    if name.is_empty() && info.product != "unknown PCI device" {
         name = public_model(&info.product);
     }
     let mut arch = pci_arch(&pci_id);
@@ -82,6 +95,14 @@ fn read_hardware(gpu_index: u32, pci_bdf: Option<&str>) -> Option<Hardware> {
         && let Some(family) = info.family.filter(|f| f.in_scope())
     {
         arch = family.name();
+    }
+    if arch.is_empty() {
+        let hint = if !raw_name.is_empty() {
+            raw_name.as_str()
+        } else {
+            info.product.as_str()
+        };
+        arch = product_arch(hint);
     }
     let bar1_mib = device
         .bar1_memory_info()
@@ -95,7 +116,7 @@ fn read_hardware(gpu_index: u32, pci_bdf: Option<&str>) -> Option<Hardware> {
         offset(Clock::Graphics),
         offset(Clock::Memory),
     );
-    Some(Hardware {
+    Ok(Hardware {
         gpu: GPU {
             pci_id,
             subsys_id,
