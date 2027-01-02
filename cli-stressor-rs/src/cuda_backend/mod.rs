@@ -19,7 +19,7 @@ mod atomic;
 mod backend;
 mod device;
 mod gemm;
-mod gemm_lt;
+pub(crate) mod gemm_lt;
 mod gpu_fill;
 mod int_alu;
 mod kernels;

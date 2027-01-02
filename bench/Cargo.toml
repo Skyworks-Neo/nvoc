@@ -1,0 +1,29 @@
+[package]
+name = "nvoc-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "NVOC GPU benchmark and skyw-bench/v1 client"
+
+[[bin]]
+name = "nvbench"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda11 = ["dep:cli-stressor-rs", "cli-stressor-rs/cuda11"]
+cuda12 = ["dep:cli-stressor-rs", "cli-stressor-rs/cuda12"]
+cuda13 = ["dep:cli-stressor-rs", "cli-stressor-rs/cuda13"]
+
+[dependencies]
+nvoc-core = { workspace = true, default-features = false }
+nvoc-vbios = { workspace = true }
+nvoc-cli-common = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+nvml-wrapper = { workspace = true }
+anyhow = { workspace = true }
+cli-stressor-rs = { path = "../cli-stressor-rs", optional = true, default-features = false }

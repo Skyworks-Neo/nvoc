@@ -67,6 +67,9 @@ jobs:
       # cli-stressor-rs links against CUDA even without --all-features; exclude it here.
       # The Rust stressor is compiled separately in ci.yml when files change.
       - run: cargo clippy --workspace --exclude cli-stressor-rs --all-targets -- -D warnings
+      # Build separately so other workspace members cannot enable core/full.
+      - run: cargo test --locked -p nvoc-bench --all-targets
+      - run: cargo check --locked -p nvoc-bench --features cuda12
 
   changes:
     name: detect changed components

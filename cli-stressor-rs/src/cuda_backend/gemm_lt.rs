@@ -29,7 +29,7 @@ use super::backend::CudaBackend;
 /// GEMM dtype routed through cublasLt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(dead_code)] // FP8/FP4 variants are constructed only on the cuda12 build
-pub(super) enum LtDtype {
+pub(crate) enum LtDtype {
     F32,
     /// TF32 via the desc-level `CUBLAS_COMPUTE_32F_FAST_TF32` compute type —
     /// the Lt equivalent of the classic `CUBLAS_TF32_TENSOR_OP_MATH` math
@@ -188,7 +188,7 @@ impl LtDtype {
 
 /// Plan key: everything that changes the descriptor or the heuristic output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct LtShapeKey {
+pub(crate) struct LtShapeKey {
     pub dtype: LtDtype,
     pub size: u32,
     pub ta: bool,
@@ -242,7 +242,7 @@ pub(super) struct EnumCandidate {
     pub cfg: String,
 }
 
-pub(super) struct LtLane {
+pub(crate) struct LtLane {
     handle: lt_sys::cublasLtHandle_t,
     pref: lt_sys::cublasLtMatmulPreference_t,
     workspace: CudaSlice<u8>,
@@ -290,7 +290,7 @@ impl LtLane {
     /// empty list means the descriptor has no supported algo on this
     /// driver/device (e.g. FP4 on a pre-12.8 cublasLt) — callers fall back
     /// (NVFP4 → MXFP4) or fail with a clear message.
-    pub(super) fn heuristic_count(&mut self, key: LtShapeKey) -> Result<usize, BackendError> {
+    pub(crate) fn heuristic_count(&mut self, key: LtShapeKey) -> Result<usize, BackendError> {
         self.heuristic_count_ext(key, None)
     }
 
@@ -480,7 +480,7 @@ impl LtLane {
     /// One cublasLt matmul launch using candidate `algo_index` of the shape's
     /// heuristic list (the normal path pins `options.algo_index` or 0).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch(
+    pub(crate) fn launch(
         &mut self,
         stream: &Arc<CudaStream>,
         key: LtShapeKey,
@@ -927,7 +927,7 @@ impl CudaBackend {
         }
     }
 
-    pub(super) fn lt_for_lane_mut(&mut self, lane: usize) -> &mut LtLane {
+    pub(crate) fn lt_for_lane_mut(&mut self, lane: usize) -> &mut LtLane {
         match lane {
             0 => &mut self.lt,
             1 => &mut self.aux_lt[0],

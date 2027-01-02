@@ -35,6 +35,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub mod bench;
+pub use bench::{BenchReceipt, BenchSuiteConfig, GEMM4K_MATRIX_N, GEMM4K_SUITE, run_gemm4k_v1};
+
 pub mod verify;
 pub use verify::{
     DetectorStats, GemmStats, SampleStats, SdcEvent, SdcTickEvent, SelfTestCheck, SelfTestReport,
