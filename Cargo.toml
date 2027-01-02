@@ -70,7 +70,7 @@ nvapi = { path = "./nvapi-rs", default-features = false, features = [
 ] }
 quick-error = "2.0.1"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
-tiny_http = "0.12"
+tiny_http = "0.12.4"
 toml = "1"
 serde = { version = "1.0", features = ["derive"] }
 capstone = { version = "0.14", default-features = false, features = [
